@@ -1,0 +1,710 @@
+"""The window: watch the hive, change its speed, and interfere with its life."""
+
+import time
+from collections import deque
+from pathlib import Path
+
+import numpy as np
+import pygame
+import torch.nn.functional as F
+from .chronicle import Chronicle, Frame, describe
+
+from . import world as w
+
+PANEL = 362
+FPS = 30
+SPEEDS = [("Slow", 4), ("1x", 12), ("4x", 48), ("MAX", None)]
+AUTOSAVE_SECONDS = 300
+SNAPSHOT_TICKS = 50_000
+
+INK, DIM, FAINT = (238, 241, 250), (177, 188, 206), (58, 63, 78)
+PANEL_BG, BUTTON, BUTTON_ON = (19, 23, 33), (34, 41, 56), (90, 71, 162)
+HIVE, GRAZER, STALKER = (204, 165, 255), (245, 205, 110), (255, 92, 92)
+
+TOOLS = ["Look", "Food", "Wall", "Water", "Erase", "Grazer", "Stalker", "Smite",
+         "Spore", "Trail R", "Trail G", "Trail B"]
+OVERLAYS = ["Terrain", "Trails", "Mood", "Memory", "Impact"]
+IMPACT = 4
+
+SPRITES = {
+    "unit": (HIVE, ["..##..", ".####.", "##..##", "######", ".####.", ".#..#."]),
+    "grazer": (GRAZER, ["......", ".###.#", "######", "#####.", "#..#..", "#..#.."]),
+    "stalker": (STALKER, ["#....#", "##..##", "######", "#.##.#", ".####.", ".#..#."]),
+}
+
+
+MINT, GOLD = (96, 228, 192), (255, 202, 117)
+TRAILS = [(255, 112, 119), (94, 234, 150), (116, 173, 255)]
+EVENT_COLORS = [GOLD, STALKER, STALKER, MINT, HIVE, HIVE, (209, 212, 227), INK, DIM]
+BRUSHES = {1: 3, 2: 0, 3: 1, 4: 2, 7: 4, 9: 1, 10: 1, 11: 1}
+CLIP_FPS = 7
+DETAILS = {
+    1: ((61, 118, 151), ["....##", "####..", "......", "..##.."]),
+    2: ((102, 156, 84), ["..#...", "#.#..#", ".#.##.", "..##.."]),
+    3: ((151, 202, 84), ["..#..#", "#.#.#.", "##.##.", "..#...", "..#..."]),
+    4: ((247, 140, 98), [".###..", "#####.", ".####.", "....##"]),
+}
+
+
+class Viewer:
+    def __init__(self, hive, save_dir: Path):
+        pygame.init()
+        pygame.display.set_caption("Overmind")
+        desktop = pygame.display.get_desktop_sizes()[0]
+        side = min(896, desktop[1] - 110, desktop[0] - PANEL - 20)
+        self.screen = pygame.display.set_mode((side + PANEL, side), pygame.RESIZABLE)
+        self.font = pygame.font.SysFont("segoeui", 15)
+        self.small = pygame.font.SysFont("segoeui", 14)
+        self.big = pygame.font.SysFont("segoeui", 26, bold=True)
+        self.hive, self.save_dir = hive, save_dir
+        self.log = Chronicle()
+        self.shown_clips = ()
+        self.frame = Frame.capture(hive.world, False)
+        self.log.frames.append(self.frame)
+        self.effects = deque(maxlen=128)
+        self.watch = 0
+        self.last_action = ""
+        self.clip = None
+        self.mini = pygame.Rect(0, 0, 0, 0)
+        self.radii = BRUSHES.copy()
+        self.painting = False
+        self.scroll = 0
+        self.panel_height = 0
+        self.step_once = False
+        self.comparison = {}
+        self.title = pygame.font.SysFont("segoeui", 17, bold=True)
+        self.history = deque(maxlen=1500)
+        self.speed, self.paused, self.tool, self.overlay = 1, False, 0, 0
+        self.zoom, self.cam = 1.0, [w.SIZE / 2, w.SIZE / 2]
+        self.buttons, self.sprites = [], {}
+        self.owed, self.tps = 0.0, 0.0
+        self.message, self.message_until = "", 0.0
+        self.last_save = time.perf_counter()
+        self.running = True
+
+    # --- main loop -----------------------------------------------------------
+
+    def run(self):
+        clock = pygame.time.Clock()
+        last = time.perf_counter()
+        while self.running:
+            now = time.perf_counter()
+            elapsed, last = now - last, now
+            for event in pygame.event.get():
+                self.handle(event)
+            if not self.running:
+                break
+            self.drag_tool()
+            self.live(elapsed)
+            self.draw()
+            pygame.display.flip()
+            if time.perf_counter() - self.last_save > AUTOSAVE_SECONDS:
+                self.save()
+            clock.tick(FPS)
+        self.hive.save(self.save_dir / "latest.pt")
+        pygame.quit()
+
+    def live(self, elapsed):
+        if self.clip:
+            self.playhead += elapsed * CLIP_FPS
+            if self.playhead >= len(self.clip.frames) + CLIP_FPS:
+                self.end_clip()
+            return
+        if self.paused and not self.step_once:
+            self.owed = self.tps = 0
+            return
+        rate = SPEEDS[self.speed][1]
+        start, done = time.perf_counter(), 0
+        self.owed = 1 if self.step_once else (1e9 if rate is None else min(self.owed + rate * min(elapsed, 0.2), 20))
+        self.step_once = False
+        budget = 0.075 if rate is None else 0.028
+        while self.owed >= 1 and time.perf_counter() - start < budget:
+            self.advance()
+            self.owed -= 1
+            done += 1
+        self.tps += 0.1 * (done / max(elapsed, 1e-3) - self.tps)
+
+    def advance(self):
+        self.hive.tick()
+        s = self.hive.world
+        self.frame = Frame.capture(s)
+        self.log.record(self.frame)
+        tick = self.frame.tick
+        self.observe_events(self.frame.events)
+        if self.watch:
+            self.center(*self.location(self.watch))
+            if self.watch > 0:
+                self.last_action = w.ACTION_NAMES[self.hive.actions[self.watch - 1]]
+        if tick % 20 == 0:
+            self.history.append(tuple(len(ys) for ys, _ in self.frame.bodies))
+        if tick % SNAPSHOT_TICKS == 0:
+            self.hive.save_brain(self.save_dir / f"brain_{tick:09d}.pt")
+
+    def observe_events(self, events):
+        for event in events:
+            self.effects.append((self.frame.tick, event))
+            if self.watch and event[2] == self.watch and event[-1]:
+                self.center(event[5], event[6])
+                self.watch = 0
+                self.say(describe(event))
+
+    def location(self, entity):
+        s = self.hive.world
+        if entity > 0:
+            return s.u_y[entity - 1], s.u_x[entity - 1]
+        return s.c_y[-entity - 1], s.c_x[-entity - 1]
+
+    def center(self, y, x):
+        self.cam = [y + 0.5, x + 0.5]
+        self.clamp_camera()
+
+    def replay(self, clip):
+        if not self.clip:
+            self.live_camera = self.zoom, self.cam.copy()
+        self.clip, self.playhead = clip, 0.0
+        self.path = clip.track()
+        self.painting = False
+        points = np.array([p for p in self.path if p is not None])
+        lo, hi = points.min(0), points.max(0)
+        self.zoom = min(5.0, w.SIZE / (max(hi - lo) + 6))
+        self.center(*((lo + hi) / 2))
+
+    def end_clip(self):
+        self.clip = None
+        self.zoom, self.cam = self.live_camera
+
+    def save(self):
+        self.hive.save(self.save_dir / "latest.pt")
+        self.last_save = time.perf_counter()
+        self.say("Saved")
+
+    def say(self, text):
+        self.message, self.message_until = text, time.perf_counter() + 2.5
+
+    # --- input ---------------------------------------------------------------
+
+    def select_tool(self, k):
+        self.tool, self.watch, self.painting = k, 0, False
+        if k >= 9:
+            self.overlay = 1
+
+    def set_speed(self, k):
+        self.owed = 0
+        if k == 0:
+            self.paused = not self.paused
+        else:
+            self.speed, self.paused = k - 1, False
+
+    def home(self):
+        self.watch, self.zoom = 0, 1.0
+        self.clamp_camera()
+
+    def step(self):
+        self.paused = self.step_once = True
+
+    def challenge(self, mode):
+        s = self.hive.world
+        w.set_challenge(s, mode)
+        self.frame = Frame.capture(s, False)
+        self.say(w.CHALLENGES[mode] + " selected")
+
+    def handle(self, e):
+        if e.type == pygame.QUIT:
+            self.running = False
+            return
+        if self.clip:
+            if e.type == pygame.MOUSEBUTTONDOWN or (e.type == pygame.KEYDOWN and e.key in (pygame.K_ESCAPE, pygame.K_SPACE)):
+                self.end_clip()
+            return
+        if e.type == pygame.KEYDOWN:
+            if e.key == pygame.K_SPACE:
+                self.set_speed(0)
+            elif e.key == pygame.K_n:
+                self.step()
+            elif e.key in (pygame.K_ESCAPE, pygame.K_HOME):
+                self.select_tool(0)
+                self.home()
+            elif pygame.K_1 <= e.key <= pygame.K_9:
+                self.select_tool(e.key - pygame.K_1)
+            elif e.key == pygame.K_TAB:
+                self.overlay = (self.overlay + 1) % len(OVERLAYS)
+            elif e.key == pygame.K_i:
+                self.overlay = 0 if self.overlay == IMPACT else IMPACT
+            elif e.key == pygame.K_c:
+                self.challenge((int(self.hive.world.challenge[0]) + 1) % len(w.CHALLENGES))
+            elif e.key in (pygame.K_PERIOD, pygame.K_COMMA):
+                step = 1 if e.key == pygame.K_PERIOD else -1
+                self.set_speed(max(1, min(len(SPEEDS), self.speed + 1 + step)))
+            elif e.key == pygame.K_d:
+                w.toggle_drought(self.hive.world)
+            elif e.key == pygame.K_l:
+                self.hive.set_learning(not self.hive.learning)
+            elif e.key == pygame.K_o:
+                self.hive.set_overmind(not self.hive.overmind_on)
+            elif e.key == pygame.K_F5:
+                self.save()
+            elif self.tool in self.radii and e.key in (pygame.K_LEFTBRACKET, pygame.K_RIGHTBRACKET):
+                self.resize_brush(1 if e.key == pygame.K_RIGHTBRACKET else -1)
+        elif e.type == pygame.MOUSEWHEEL:
+            mouse = pygame.mouse.get_pos()
+            if self.on_map(mouse):
+                before = self.tile_at(mouse)
+                self.zoom = max(1.0, min(8.0, self.zoom * 1.2 ** e.y))
+                after = self.tile_at(mouse)
+                self.cam[0] += before[0] - after[0]
+                self.cam[1] += before[1] - after[1]
+                if self.watch:
+                    self.center(*self.location(self.watch))
+                self.clamp_camera()
+            else:
+                self.scroll -= e.y * 42
+        elif e.type == pygame.MOUSEMOTION and (e.buttons[1] or e.buttons[2]):
+            self.watch = 0
+            self.cam[0] -= e.rel[1] / self.scale
+            self.cam[1] -= e.rel[0] / self.scale
+            self.clamp_camera()
+        elif e.type == pygame.MOUSEBUTTONUP and e.button == 1:
+            self.painting = False
+        elif e.type == pygame.MOUSEBUTTONDOWN and e.button == 1:
+            if self.mini.collidepoint(e.pos):
+                self.watch = 0
+                self.center((e.pos[1] - self.mini.y) * w.SIZE / self.mini.h,
+                            (e.pos[0] - self.mini.x) * w.SIZE / self.mini.w)
+                return
+            for rect, action in self.buttons:
+                if rect.collidepoint(e.pos):
+                    action()
+                    return
+            if self.on_map(e.pos):
+                self.painting = self.tool in self.radii and self.tool != 7
+                self.use_tool_once(*map(int, self.tile_at(e.pos)))
+
+    def resize_brush(self, delta):
+        self.radii[self.tool] = max(0, min(10, self.radii[self.tool] + delta))
+
+    def use_tool_once(self, y, x):
+        s, k = self.hive.world, self.tool
+        if k == 0:
+            self.watch = int(s.occ[y, x])
+            if self.watch:
+                self.last_action = ""
+                self.zoom = max(3.5, self.zoom)
+                self.center(y, x)
+            return
+        if k in (5, 6):
+            if not w.place_wild_critter(s, w.GRAZER if k == 5 else w.STALKER, y, x):
+                self.say("Choose an empty land tile")
+        elif k == 7:
+            self.hive.smite(y, x, self.radii[k])
+            self.observe_events(s.events[1:1 + s.events[0, 0]].tolist())
+        elif k == 8:
+            if not w.seed_drone(s, y, x):
+                self.say("Spore needs open land and a free drone slot")
+        elif k >= 9:
+            r = self.radii[k]
+            yy, xx = np.ogrid[:w.SIZE, :w.SIZE]
+            s.pher[k - 9, (yy - y)**2 + (xx - x)**2 <= r*r] = 1
+        else:
+            w.paint(s, y, x, self.radii[k], k - 1)
+        self.frame = Frame.capture(s, False)
+
+    def drag_tool(self):
+        mouse = pygame.mouse.get_pos()
+        if self.painting and pygame.mouse.get_pressed()[0] and self.on_map(mouse) and not self.mini.collidepoint(mouse):
+            self.use_tool_once(*map(int, self.tile_at(mouse)))
+
+    # --- camera --------------------------------------------------------------
+
+    @property
+    def map_size(self):
+        return max(100, min(self.screen.get_width() - PANEL, self.screen.get_height()))
+
+    @property
+    def scale(self):
+        return self.map_size / w.SIZE * self.zoom
+
+    def on_map(self, p):
+        return 0 <= p[0] < self.map_size and 0 <= p[1] < self.map_size
+
+    def tile_at(self, p):
+        half = w.SIZE / self.zoom / 2
+        y = self.cam[0] - half + p[1] / self.scale
+        x = self.cam[1] - half + p[0] / self.scale
+        return max(0, min(w.SIZE - 1e-6, y)), max(0, min(w.SIZE - 1e-6, x))
+
+    def clamp_camera(self):
+        half = w.SIZE / self.zoom / 2
+        self.cam = [max(half, min(w.SIZE - half, c)) for c in self.cam]
+
+    # --- drawing ---------------------------------------------------------------
+
+    def sprite(self, name, px):
+        if (name, px) not in self.sprites:
+            if len(self.sprites) > 60:
+                self.sprites.clear()
+            color, rows = DETAILS[name] if name in DETAILS else SPRITES[name]
+            art = pygame.Surface((8, 8), pygame.SRCALPHA)
+            for y, row in enumerate(rows):
+                for x, c in enumerate(row):
+                    if c == "#":
+                        art.set_at((x + 1, y + 1), color)
+            if name not in DETAILS and px >= 8:
+                shadow = pygame.mask.from_surface(art).to_surface(setcolor=(13, 15, 29), unsetcolor=(0, 0, 0, 0))
+                outlined = pygame.Surface((8, 8), pygame.SRCALPHA)
+                for offset in ((0, 1), (1, 0), (-1, 0), (0, -1)):
+                    outlined.blit(shadow, offset)
+                outlined.blit(art, (0, 0))
+                art = outlined
+            elif name not in DETAILS:
+                art = art.subsurface((1, 1, 6, 6))
+            self.sprites[name, px] = pygame.transform.scale(art, (px, px))
+        return self.sprites[name, px]
+
+    def draw(self):
+        s = self.hive.world
+        self.screen.fill(PANEL_BG)
+        if self.clip:
+            index = min(int(self.playhead), len(self.clip.frames) - 1)
+            frame = self.clip.frames[index]
+            events = [(f.tick, event) for f in self.clip.frames[:index + 1] for event in f.events]
+        else:
+            frame, events = self.frame, self.effects
+        self.ground = frame.ground.copy()
+        if not self.clip:
+            self.apply_overlay()
+
+        size, scale = self.map_size, self.scale
+        half = w.SIZE / self.zoom / 2
+        top, left = self.cam[0] - half, self.cam[1] - half
+        y0, x0 = int(top), int(left)
+        span = min(w.SIZE, int(2 * half) + 2)
+        y1, x1 = min(w.SIZE, y0 + span), min(w.SIZE, x0 + span)
+        view = pygame.Rect(0, 0, size, size)
+        self.screen.set_clip(view)
+
+        surface = pygame.surfarray.make_surface(self.ground[x0:x1, y0:y1])
+        surface = pygame.transform.scale(surface, (round((x1 - x0) * scale), round((y1 - y0) * scale)))
+        self.screen.blit(surface, (round((x0 - left) * scale), round((y0 - top) * scale)))
+
+        def put(ys, xs, name):
+            px = max(3, round(scale))
+            art = self.sprite(name, px)
+            sx, sy = np.rint((xs - left) * scale), np.rint((ys - top) * scale)
+            show = (sx > -px) & (sx < size) & (sy > -px) & (sy < size)
+            self.screen.blits([(art, p) for p in zip(sx[show].tolist(), sy[show].tolist())], False)
+
+        cy, cx = (s.core[0] + 0.5 - top) * scale, (s.core[1] + 0.5 - left) * scale
+        pygame.draw.circle(self.screen, HIVE, (cx, cy), max(5, scale * 1.4), 2)
+        if scale >= 13 and (self.clip or self.overlay == 0):
+            tiles = frame.details[y0:y1, x0:x1]
+            for key in DETAILS:
+                ys, xs = np.nonzero(tiles == key)
+                put(ys + y0, xs + x0, key)
+        for (ys, xs), name in zip(frame.bodies, SPRITES):
+            put(ys, xs, name)
+
+        def point(y, x):
+            return round((x + 0.5 - left) * scale), round((y + 0.5 - top) * scale)
+
+        if self.overlay == IMPACT and not self.clip:
+            self.draw_impact(point)
+
+        for tick, event in events:
+            kind, actor, target, y, x, ty, tx, killed = event
+            age = frame.tick - tick
+            if age > (7 if killed else 3):
+                continue
+            color = EVENT_COLORS[kind]
+            end = point(ty, tx)
+            r = max(3, round(scale * (0.45 + 0.09 * age)))
+            if actor and age < 2:
+                pygame.draw.line(self.screen, color, point(y, x), end, max(1, int(scale * 0.13)))
+            if killed:
+                a, b = end
+                for d in (-1, 1):
+                    pygame.draw.line(self.screen, color, (a - r, b - d*r), (a + r, b + d*r), 2)
+            elif kind in (w.SPLIT, w.HATCH, w.GIFT) or age <= 1:
+                pygame.draw.circle(self.screen, color, end, r, 1 if scale < 12 else 2)
+
+        mouse = pygame.mouse.get_pos()
+        if self.clip:
+            trail = [point(*p) for p in self.path[:index + 1] if p is not None]
+            if len(trail) > 1:
+                pygame.draw.lines(self.screen, GOLD, False, trail, 2)
+            if trail:
+                pygame.draw.circle(self.screen, GOLD, trail[-1], int(scale * 0.88), 2)
+            self.card(["REPLAY   /   " + self.clip.title, f"Tick {frame.tick:,}    Click or press Esc to return"],
+                      14, 14, GOLD)
+            pygame.draw.rect(self.screen, GOLD, (0, size - 4, size * (index + 1) / len(self.clip.frames), 4))
+        elif self.watch:
+            y, x = self.location(self.watch)
+            pos = point(y, x)
+            if self.watch > 0:
+                extent = (2 * w.VIEW + 1) * scale
+                box = pygame.Rect(0, 0, extent, extent)
+                box.center = pos
+                pygame.draw.rect(self.screen, (170, 147, 219), box, 1)
+            pygame.draw.circle(self.screen, INK, pos, max(6, int(scale * 0.76)), 2)
+            lines = self.inspect(y, x)
+            if self.last_action:
+                lines.append("Last action   " + self.last_action)
+            lines.append("Click empty ground to unfollow   /   Esc for map")
+            self.card(lines, 14, 14, HIVE if self.watch > 0 else GOLD)
+        elif self.on_map(mouse) and not self.mini.collidepoint(mouse):
+            y, x = map(int, self.tile_at(mouse))
+            if self.tool in self.radii:
+                r = self.radii[self.tool]
+                color = TRAILS[self.tool - 9] if self.tool >= 9 else INK
+                if self.tool == 7:
+                    a, b = point(y, x)
+                    span = (r + 0.5) * scale
+                    pygame.draw.rect(self.screen, STALKER, (a - span, b - span, 2*span, 2*span), 2)
+                else:
+                    pygame.draw.circle(self.screen, color, point(y, x), max(3, round((r + 0.5) * scale)), 1)
+            elif self.tool == 0:
+                self.card(self.inspect(y, x), mouse[0] + 14, mouse[1] + 14, MINT)
+        self.mini = pygame.Rect(0, 0, 0, 0)
+        if self.zoom > 1.2 and not self.clip and size > 380:
+            side = min(w.SIZE, size // 5)
+            self.mini = pygame.Rect(size - side - 14, size - side - 14, side, side)
+            overview = frame.ground.copy()
+            for (ys, xs), color in zip(frame.bodies, (HIVE, GRAZER, STALKER)):
+                overview[xs, ys] = color
+            pygame.draw.rect(self.screen, PANEL_BG, self.mini.inflate(8, 8), border_radius=4)
+            self.screen.blit(pygame.transform.scale(pygame.surfarray.make_surface(overview), self.mini.size), self.mini)
+            pygame.draw.rect(self.screen, INK, (self.mini.x + left * side / w.SIZE, self.mini.y + top * side / w.SIZE,
+                                                side / self.zoom, side / self.zoom), 1)
+        if time.perf_counter() < self.message_until and not self.clip:
+            self.card([self.message], 12, size - (166 if self.overlay == IMPACT else 54), GOLD)
+        self.screen.set_clip(None)
+        self.draw_panel(size + 16)
+
+    def apply_overlay(self):
+        g = self.ground
+        if self.overlay == 1:
+            p = np.clip(self.hive.world.pher.transpose(2, 1, 0), 0, 1)
+            g[:] = np.minimum(255, g * 0.35 + 255 * np.sqrt(p) * 0.8).astype(np.uint8)
+        elif self.overlay == 2:
+            mood = F.interpolate(self.hive.moods[:, :3], size=(w.SIZE, w.SIZE), mode="bilinear", align_corners=False)
+            rgb = (mood[0].permute(2, 1, 0).cpu().numpy() + 1) / 2
+            g[:] = (g * 0.35 + rgb * 255 * 0.6).astype(np.uint8)
+        elif self.overlay == 3:
+            fresh = self.hive.known[-1].cpu().numpy().T[:, :, None]
+            known = self.hive.known.cpu().numpy()
+            # Show remembered food and obstacles, never unseen current terrain.
+            food, blocked = known[1].T, known[0].T
+            memory = np.stack([71 - 44*blocked, 70 + 100*food, 65 + 63*blocked], axis=2)
+            g[:] = (memory * (0.18 + 0.82 * fresh)).astype(np.uint8)
+        elif self.overlay == IMPACT:
+            g[:] = (g * 0.55).astype(np.uint8)
+
+    def draw_impact(self, point):
+        """Show probability changes with identical inputs, without sampling an action."""
+        s = self.hive.world
+        alive, live, quiet = self.hive.compare_actions()
+        self.comparison = dict(zip(alive, zip(live, quiet)))
+        delta = live - quiet
+        shifts = np.abs(delta).sum(1) / 2
+        changed = live.argmax(1) != quiet.argmax(1)
+        for i, action, shift, flip in zip(alive, delta.argmax(1), shifts, changed):
+            if shift < 0.001 and not flip:
+                continue
+            x, y = point(s.u_y[i], s.u_x[i])
+            radius = max(5, round(self.scale * 0.55)) + int(min(10, shift * 80))
+            color = GOLD if flip else MINT
+            pygame.draw.circle(self.screen, color, (x, y), radius, 2 if flip else 1)
+            if w.UP <= action <= w.RIGHT:
+                dx, dy = ((0, -1), (0, 1), (-1, 0), (1, 0))[action - 1]
+                a, b = x + radius * dx, y + radius * dy
+                pygame.draw.polygon(self.screen, color, [(a + 6*dx, b + 6*dy),
+                                    (a - 3*dy, b + 3*dx), (a + 3*dy, b - 3*dx)])
+        mean = shifts.mean() if len(alive) else 0.0
+        heading = "OVERMIND   /   " + ("LIVE" if self.hive.overmind_on else "MUTED")
+        self.card([heading, f"Gold   {changed.sum()} of {len(alive)} changed top action",
+                   f"Mean probability shift   {mean:.2%}", "Arrow   Movement gained the most"],
+                  12, self.map_size - 118, MINT)
+
+    def inspect(self, y, x):
+        s = self.hive.world
+        o = int(s.occ[y, x])
+        if o > 0:
+            i = o - 1
+            act, signal, _ = self.hive.explain(i)
+            wants = sorted(zip(act, w.ACTION_NAMES), reverse=True)[:3]
+            lines = [
+                f"Drone {o}    /    age {s.u_age[i]:,}",
+                f"Energy {s.u_energy[i]:.2f}    Health {s.u_hp[i]:.0%}",
+                "Intent    " + "    ".join(f"{n} {p:.0%}" for p, n in wants),
+                "Signal    " + "    ".join(f"{n} {p:.0%}" for p, n in zip(signal, ("quiet", "R", "G", "B"))),
+            ]
+            if self.overlay == IMPACT and i in self.comparison:
+                live, quiet = self.comparison[i]
+                k = int((live - quiet).argmax())
+                lines.append(f"Muted   {w.ACTION_NAMES[quiet.argmax()]}    /    Live   {w.ACTION_NAMES[live.argmax()]}")
+                lines.append(f"{w.ACTION_NAMES[k].title()}    {quiet[k]:.1%} to {live[k]:.1%}")
+            return lines
+        if o < 0:
+            j = -o - 1
+            name = "Grazer" if s.c_kind[j] == w.GRAZER else "Stalker"
+            return [
+                f"{name} {-o}",
+                f"Energy {s.c_energy[j]:.2f}    Health {s.c_hp[j]:.2f}",
+                f"Speed {s.c_speed[j]:.2f}    Sight {s.c_vision[j]:.1f}    Boldness {s.c_bold[j]:.2f}",
+            ]
+        if self.overlay == 0 and w.pressure(s) > 0 and s.terrain[y, x] == w.LAND:
+            rain, storm = s.weather[:, y, x]
+            return [f"Rain {rain:.0%}    Storm {storm:.0%}", f"Plants {s.food[y,x]:.2f}    Meat {s.meat[y,x]:.2f}"]
+        if self.overlay == 1:
+            return ["Pheromones", "    ".join(f"{c} {v:.0%}" for c, v in zip("RGB", s.pher[:, y, x]))]
+        return []
+
+    def card(self, lines, px, py, accent):
+        if not lines:
+            return
+        art = [(self.title if k == 0 else self.small).render(line, True, accent if k == 0 else INK)
+               for k, line in enumerate(lines)]
+        width, height = max(a.get_width() for a in art) + 26, 20 * len(art) + 22
+        px = max(0, min(px, self.map_size - width - 6))
+        py = max(0, min(py, self.map_size - height - 6))
+        pygame.draw.rect(self.screen, PANEL_BG, (px, py, width, height), border_radius=7)
+        pygame.draw.rect(self.screen, accent, (px, py + 8, 3, height - 16), border_radius=2)
+        for k, a in enumerate(art):
+            self.screen.blit(a, (px + 13, py + 7 + 20*k + (4 if k else 0)))
+
+    def text(self, text, at, font=None, color=INK):
+        art = (font or self.font).render(text, True, color)
+        self.screen.blit(art, at)
+        return art.get_width()
+
+    def button_row(self, x, y, labels, chosen, action, per_row=4):
+        gap, width = 6, PANEL - 32
+        bw = (width - gap * (per_row - 1)) // per_row
+        for k, label in enumerate(labels):
+            rect = pygame.Rect(x + (k % per_row) * (bw + gap), y + (k // per_row) * 32, bw, 27)
+            pygame.draw.rect(self.screen, BUTTON_ON if chosen(k) else FAINT if rect.collidepoint(pygame.mouse.get_pos()) else BUTTON, rect, border_radius=5)
+            art = self.small.render(label, True, INK)
+            self.screen.blit(art, art.get_rect(center=rect.center))
+            self.buttons.append((rect, lambda k=k: action(k)))
+        return y + ((len(labels) - 1) // per_row + 1) * 32
+
+    def draw_panel(self, x):
+        hive, s = self.hive, self.hive.world
+        self.buttons = []
+        tick, width = self.frame.tick, PANEL - 32
+        self.scroll = min(max(0, self.scroll), max(0, self.panel_height - self.screen.get_height()))
+        y = 12 - self.scroll
+        year, part = tick // w.YEAR + 1, (tick % w.YEAR) / w.YEAR
+        season = ("Spring", "Summer", "Autumn", "Winter")[int(part * 4)]
+        drought = tick < s.clock[w.DROUGHT_UNTIL]
+        self.text(f"{season}   /   Year {year}", (x, y), self.big)
+        status = "REPLAY" if self.clip else "PAUSED" if self.paused else f"{self.tps:.0f} ticks/s"
+        self.text(status, (x + width - self.small.size(status)[0], y + 12), self.small, MINT)
+        detail = f"Drought   {s.clock[w.DROUGHT_UNTIL] - tick} ticks left" if drought else f"Plant growth   {w.growth_factor(s):.2f}x"
+        self.text(f"Tick {tick:,}     {detail}", (x, y + 36), self.small, GOLD if drought else DIM)
+        y += 61
+        for k, (name, color) in enumerate((("Drones", HIVE), ("Grazers", GRAZER), ("Stalkers", STALKER))):
+            cx = x + k * width // 3
+            self.screen.blit(self.sprite(tuple(SPRITES)[k], 19), (cx, y + 9))
+            self.text(str(len(self.frame.bodies[k][0])), (cx + 23, y), self.big, color)
+            self.text(name, (cx + 24, y + 31), self.small, DIM)
+        y += 56
+        chart = max(56, min(95, self.screen.get_height() - 716))
+        self.draw_graph(pygame.Rect(x, y, width, chart))
+        y += chart + 6
+        c = s.counters
+        self.text(f"Born {c[w.BORN]:,}    Starved {c[w.STARVED]:,}    Hunted {c[w.HUNTED]:,}", (x, y), self.small, DIM)
+        self.text(f"Spores {c[w.SPORES]:,}    Kills   {c[w.KILLED_GRAZERS]:,} grazers   {c[w.KILLED_STALKERS]:,} stalkers",
+                  (x, y + 18), self.small, DIM)
+        y += 46
+        y = self.button_row(x, y, ["Play" if self.paused else "Pause"] + [n for n, _ in SPEEDS],
+                            lambda k: self.paused if k == 0 else not self.paused and self.speed == k - 1,
+                            self.set_speed, 5)
+        y = self.button_row(x, y, ["Step  N", "Full map", "Save  F5"], lambda k: False,
+                            lambda k: (self.step, self.home, self.save)[k](), 3)
+        y += 5
+        self.text("HIGHLIGHTS", (x, y), self.small, MINT)
+        self.text("Click to replay", (x + width - self.small.size("Click to replay")[0], y), self.small, DIM)
+        y += 22
+        # Keep the target still under the mouse, even at MAX speed.
+        hovering = pygame.Rect(x, y, width, 96).collidepoint(pygame.mouse.get_pos())
+        if not self.shown_clips or not hovering:
+            self.shown_clips = tuple(self.log.clips)
+        if not self.shown_clips:
+            self.text("Watching for births, hunts and rescues...", (x, y + 6), self.small, DIM)
+        for i, clip in enumerate(self.shown_clips):
+            rect = pygame.Rect(x, y + i * 24, width, 23)
+            if rect.collidepoint(pygame.mouse.get_pos()) or clip is self.clip:
+                pygame.draw.rect(self.screen, BUTTON, rect, border_radius=4)
+            color = EVENT_COLORS[clip.event[0]]
+            pygame.draw.polygon(self.screen, color, [(x+5, rect.y+7), (x+5, rect.y+16), (x+12, rect.y+11)])
+            self.text(clip.title, (x + 20, rect.y + 2), self.small)
+            stamp = f"{clip.tick:,}"
+            self.text(stamp, (rect.right - self.small.size(stamp)[0] - 4, rect.y + 2), self.small, DIM)
+            self.buttons.append((rect, lambda clip=clip: self.replay(clip)))
+        y += 106
+        self.text("TOOLS", (x, y), self.small, MINT)
+        if self.tool in self.radii:
+            self.text(f"Radius   {self.radii[self.tool]}     [  ]", (x + 73, y), self.small, DIM)
+            for n, label in enumerate(("-", "+")):
+                rect = pygame.Rect(x + width - 62 + n * 33, y - 2, 29, 22)
+                pygame.draw.rect(self.screen, BUTTON, rect, border_radius=4)
+                self.text(label, (rect.x + 10, rect.y + 1), self.small)
+                self.buttons.append((rect, lambda n=n: self.resize_brush(2*n - 1)))
+        else:
+            tip = "Click a creature to follow" if self.tool == 0 else "Click an empty land tile"
+            self.text(tip, (x + 73, y), self.small, DIM)
+        y = self.button_row(x, y + 25, TOOLS, lambda k: k == self.tool, self.select_tool)
+        self.text("MAP   /   TAB", (x, y + 5), self.small, MINT)
+        self.text("I   Compare actions", (x + 192, y + 5), self.small, DIM)
+        y = self.button_row(x, y + 27, OVERLAYS, lambda k: k == self.overlay, lambda k: setattr(self, "overlay", k), 5)
+        y = self.button_row(x, y + 4, w.CHALLENGES, lambda k: k == s.challenge[0], self.challenge, 3)
+        if s.challenge[0] != w.CLASSIC:
+            if tick < 1600:
+                label = f"Weather ramps up from tick 600 to 1,600   /   {w.pressure(s):.0%}"
+            elif s.challenge[0] == w.TEMPEST:
+                label = "Teal rain feeds plants   /   Amber drains energy"
+            else:
+                label = "Follow the rain   /   Dry land loses food"
+            self.text(label, (x, y), self.small, GOLD if s.challenge[0] == w.TEMPEST else MINT)
+            y += 21
+        switches = [
+            ("Drought", drought, lambda: w.toggle_drought(s)),
+            ("Learning", hive.learning, lambda: hive.set_learning(not hive.learning)),
+            ("Overmind", hive.overmind_on, lambda: hive.set_overmind(not hive.overmind_on)),
+        ]
+        y = self.button_row(x, y + 4, [n for n, _, _ in switches], lambda k: switches[k][1], lambda k: switches[k][2](), 3)
+        y += 9
+        info = hive.info
+        self.text("BRAIN", (x, y), self.small, MINT)
+        self.text(f"{hive.rounds:,} rounds    Reward {info['reward']:+.4f}", (x + 72, y), self.small, DIM)
+        y += 22
+        for label, value, full, shown in (
+            ("Action entropy", info["act_entropy"], 1.0, f"{info['act_entropy']:.0%}"),
+            ("Signal entropy", info["signal_entropy"], 1.0, f"{info['signal_entropy']:.0%}"),
+            ("FiLM strength", float(info["influence"]), 0.5, f"{float(info['influence']):.3f}"),
+        ):
+            self.text(label, (x, y), self.small, DIM)
+            pygame.draw.rect(self.screen, FAINT, (x + 115, y + 6, width - 170, 7), border_radius=3)
+            fill = int((width - 170) * max(0, min(1, value / full)))
+            pygame.draw.rect(self.screen, HIVE, (x + 115, y + 6, fill, 7), border_radius=3)
+            self.text(shown, (x + width - 45, y), self.small)
+            y += 20
+        self.text("Wheel zoom   /   Right-drag pan   /   Space pause", (x, y + 4), self.small, DIM)
+        self.panel_height = y + self.scroll + 35
+        h = self.screen.get_height()
+        if h < self.panel_height:
+            pygame.draw.rect(self.screen, FAINT, (x + width + 9, self.scroll * h / self.panel_height,
+                                                   3, h * h / self.panel_height))
+
+    def draw_graph(self, rect):
+        pygame.draw.rect(self.screen, (16, 18, 24), rect, border_radius=5)
+        if len(self.history) < 2:
+            self.text("Population sampled every 20 ticks", (rect.x + 12, rect.centery - 10), self.small, DIM)
+            return
+        data = np.array(self.history)
+        high = max(50, data.max())
+        xs = np.linspace(rect.left + 4, rect.right - 4, len(data))
+        for k, color in ((1, GRAZER), (2, STALKER), (0, HIVE)):
+            ys = rect.bottom - 5 - data[:, k] / high * (rect.height - 12)
+            pygame.draw.aalines(self.screen, color, False, np.stack([xs, ys], 1).tolist())
+        self.text(str(high), (rect.left + 6, rect.top + 2), self.small, DIM)

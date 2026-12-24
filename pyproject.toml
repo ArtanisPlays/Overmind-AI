@@ -1,0 +1,29 @@
+[project]
+name = "overmind-ml"
+version = "0.1.0"
+description = "A hive mind that lives, learns and starves in a 2D sandbox."
+requires-python = ">=3.13,<3.14"
+dependencies = [
+    "numba",
+    "numpy",
+    "pygame-ce",
+    "torch",
+]
+
+[dependency-groups]
+dev = ["pytest"]
+
+[tool.uv]
+package = false
+
+[tool.uv.sources]
+torch = { index = "pytorch-cuda" }
+
+[[tool.uv.index]]
+name = "pytorch-cuda"
+url = "https://download.pytorch.org/whl/cu132"
+explicit = true
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
