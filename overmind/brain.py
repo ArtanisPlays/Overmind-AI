@@ -221,7 +221,7 @@ class Overmind(nn.Module):
         self.split = nn.Linear(WIDTH, 2 * w.STRAINS, bias=False)
         offset = coords.view(1, -1, 2) - coords.view(-1, 1, 2)
         distance = offset.norm(dim=-1, keepdim=True)
-        kernel = offset / distance.clamp_min(1e-6) * torch.exp(-distance / 0.38)
+        kernel = offset / distance.clamp_min(1e-6) * torch.exp(-distance / 0.55)
         kernel = kernel / kernel.abs().sum(dim=1, keepdim=True)
         self.register_buffer("bearing", kernel.transpose(1, 2).reshape(-1, REGIONS**2), persistent=False)
 

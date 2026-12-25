@@ -34,32 +34,33 @@ MORPH_NAMES = ("Harvester", "Scout", "Hunter", "Brute")
 LAND, WATER, WALL = 0, 1, 2
 
 # --- unit economics (indexed by morph = kind * STRAINS + strain: Harvester, Scout, Hunter, Brute) ---
-UNIT_UPKEEP = (0.0040, 0.0035, 0.0036, 0.0055)
-MOVE_COST = (0.0014, 0.0007, 0.0008, 0.0022)
+UNIT_UPKEEP = (0.0040, 0.0035, 0.0034, 0.0044)
+MOVE_COST = (0.0014, 0.0007, 0.0007, 0.0014)
 ATTACK_COST = 0.003
 SIGNAL_COST = 0.0003
 BITE = 0.15  # food a drone eats per action
-FOOD_ENERGY = 0.4  # energy per unit of food
-MEAT_ENERGY = 0.8  # fighters live on meat or store; workers can eat both plants and meat
+FOOD_ENERGY = 0.4  # energy per unit of plant food
+MEAT_ENERGY = 0.8  # energy per unit of meat or stored hive food
+STORE_ENERGY = 0.8  # concentrated pantry food feeds hungry drones at home efficiently
 MAX_ENERGY = (1.2, 1.2, 2.4, 2.8)
 UNIT_REGEN = 0.004
-UNIT_HP = (1.1, 0.85, 1.6, 2.8)
-UNIT_DAMAGE = (0.15, 0.13, 0.48, 0.62)
+UNIT_HP = (1.1, 0.85, 1.5, 3.0)
+UNIT_DAMAGE = (0.15, 0.13, 0.45, 0.65)
 PACK_WEIGHT = (1, 1, 2, 3)  # how intimidating each morph is to stalkers
 
 # --- hauling: food only counts for the hive once it is carried home ---------
 CARGO = (1.6, 0.55, 0.0, 0.0)  # Harvesters haul heavy loads; Scouts travel light
 GATHER_BITE = (0.40, 0.15, 0.0, 0.0)
 MEAT_VALUE = 1.6  # stored food per unit of meat a worker brings back
-PLANT_VALUE = 0.22  # ...and per unit of plants. Grazing keeps you alive; hunting builds an empire
+PLANT_VALUE = 0.18  # ...and per unit of plants. Grazing keeps you alive; hunting builds an empire
 DROP_RADIUS = 2  # cargo drops off by itself this close to the Overmind or an outpost
 START_STORE = 6.0
 STORE_CAP = 80.0
-RESERVE = 3.0  # drones may eat from the store beyond this; keeps enough for a clutch without starving the hive
+RESERVE = 0.5  # hungry drones at a nest can snack whenever the pantry isn't empty
 
 # --- eggs --------------------------------------------------------------------
 MAX_EGGS = 160
-EGG_COST = (1.0, 1.0, 1.4, 2.0, 2.0)  # Harvester, Scout, Hunter, Brute, Outpost
+EGG_COST = (1.0, 1.0, 1.3, 1.8, 2.0)  # Harvester, Scout, Hunter, Brute, Outpost
 OUTPOST_FEED = 0.02  # an outpost egg also eats this much per tick while it grows, or waits
 EGG_TICKS = (150.0, 200.0, 300.0)
 HATCH_ENERGY = (0.75, 0.75, 2.0, 2.3)
@@ -97,7 +98,8 @@ REWARD_HOMEWARD = 0.03  # per tile closer to a nest, times cargo; walking away c
 # it. Neither can be farmed: a full drone has to deliver first, and walking away costs the same.
 NUDGE_GATHER, NUDGE_HOMEWARD = 0.7, 0.05  # on top of the above, at first
 NUDGE_FADES = (10_000, 30_000)  # ticks between which that praise fades to nothing
-REWARD_DAMAGE = 0.5  # per point of damage to anything wild
+REWARD_DAMAGE = 0.15  # modest hit reward: solo suicide into a behemoth loses net reward
+REWARD_KILL = (0.0, 0.5, 1.5, 3.0, 2.5)  # big kill payoff (shared with packmates) for finishing prey
 REWARD_GUARD = 0.01  # the same moment, as the fighter feels it
 REWARD_DEATH = -1.0
 REWARD_SHARING = 0.4  # how much of a unit's reward is its neighbours' average
@@ -106,7 +108,7 @@ SHARING_RADIUS = 5
 # --- plants ----------------------------------------------------------------
 GROWTH = 0.006
 SEEDING = 0.0003
-MEAT_DECAY = 0.999  # a carcass feeds the hive for as long as it can keep hauling
+MEAT_DECAY = 0.9995  # a behemoth carcass lasts long enough for freight trains of Harvesters
 YEAR = 4000
 SEASON_STRENGTH = 0.65
 DROUGHT_GROWTH = 0.12
@@ -133,7 +135,7 @@ NONE, GRAZER, STALKER, GUARDIAN, BEHEMOTH = range(5)
 CRITTER_NAMES = ("", "Grazer", "Stalker", "Guardian", "Behemoth")
 CRITTER_SIZE = (0.0, 0.3, 0.6, 1.0, 0.8)
 CRITTER_HP = (0.0, 0.6, 1.0, 6.0, 8.0)
-CRITTER_MEAT = (0.0, 1.8, 2.5, 7.0, 12.0)
+CRITTER_MEAT = (0.0, 1.8, 2.5, 7.0, 18.0)
 MAX_GRAZERS = 100
 MAX_STALKERS = 18
 MUTATION = 0.08
@@ -899,7 +901,7 @@ def _drop_meat(s, y, x, amount):
     for yy in range(max(0, y - 1), min(SIZE, y + 2)):
         for xx in range(max(0, x - 1), min(SIZE, x + 2)):
             if s.terrain[yy, xx] == LAND:
-                s.meat[yy, xx] = min(2.0, s.meat[yy, xx] + amount / 9)
+                s.meat[yy, xx] = min(3.0, s.meat[yy, xx] + amount / 9)
 
 
 @njit(cache=True)
@@ -962,9 +964,9 @@ def _unit_act(s, i, action, signal, reward):
             take += t_food
             gain += t_food * FOOD_ENERGY
         if take < BITE and _at_nest(s, y, x) and room - gain > 1e-6:  # nothing here to eat: turn to the store
-            more = max(0.0, min(s.store[0] - RESERVE, BITE - take, (room - gain) / FOOD_ENERGY))
+            more = max(0.0, min(s.store[0] - RESERVE, BITE - take, (room - gain) / STORE_ENERGY))
             s.store[0] -= more
-            gain += more * FOOD_ENERGY
+            gain += more * STORE_ENERGY
         s.u_energy[i] += gain
         reward[i] += REWARD_FOOD * gain
 
@@ -993,7 +995,7 @@ def _unit_act(s, i, action, signal, reward):
             damage = min(UNIT_DAMAGE[m], s.c_hp[target])
             s.c_hp[target] -= damage
             killed = s.c_hp[target] <= 1e-6
-            reward[i] += REWARD_DAMAGE * damage
+            reward[i] += REWARD_DAMAGE * damage + (REWARD_KILL[prey] * _bulk(s, target) if killed else 0.0)
             if s.u_age[i] <= JUDGE_TICKS:
                 _credit(s, s.u_brood[i], KILL_VALUE[prey] * damage / CRITTER_HP[prey])
             _event(s, HIT, i + 1, -target - 1, y, x, s.c_y[target], s.c_x[target], prey if killed else 0)
@@ -1620,7 +1622,7 @@ def survey(s, maps):
             py, px = y + VIEW, x + VIEW
             maps[0, py, px] = 0 if s.terrain[y, x] == LAND else 255
             maps[1, py, px] = int(min(1.0, s.food[y, x]) * 255)
-            maps[2, py, px] = int(min(1.0, s.meat[y, x] / 2.0) * 255)
+            maps[2, py, px] = int(min(1.0, s.meat[y, x] / 3.0) * 255)
             for c in range(PHEROMONES):
                 maps[9 + c, py, px] = int(min(1.0, s.pher[c, y, x]) * 255)
             if s.egg[y, x] > 0:

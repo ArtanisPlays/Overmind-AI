@@ -190,7 +190,7 @@ def test_one_worker_can_take_a_calf():
         w._unit_act(s, 0, w.ATTACK, 0, r)
         w._critters_live(s, r, d)
     assert not s.c_kind.any() and s.u_hp[0] > 0.4
-    assert 2 < s.meat.sum() * w.MEAT_VALUE < 5
+    assert 2 < s.meat.sum() * w.MEAT_VALUE < 8
     assert w._join_herd(s, 0, 80, 80, w.CALF)
     for _ in range(w.GROWING_UP + 50):
         w._critters_live(s, r, d)
