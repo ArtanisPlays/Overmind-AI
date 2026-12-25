@@ -139,6 +139,41 @@ def test_each_caste_follows_its_own_call(hive):
     assert hive.brain(stats, message)[0].argmax(1).tolist() == [w.UP, w.RIGHT, w.DOWN]
 
 
+def test_home_can_be_anywhere_so_the_overmind_has_to_look():
+    worlds = [w.new_world(seed) for seed in range(24)]
+    cores = np.array([s.core for s in worlds])
+    assert (cores.std(0) > 15).all() and (np.ptp(cores, 0) > 60).all()
+    for s in worlds:
+        assert s.terrain[tuple(s.core)] == w.LAND and s.u_alive.sum() > 10
+
+
+def test_one_nest_and_one_stalker_stand_out_on_the_map(hive):
+    s = hive.world
+    s.c_kind[:] = 0
+    s.occ[s.occ < 0] = 0
+    y, x = map(int, s.core)
+    spot = next((y + a, x + c) for a in range(-5, 6) for c in range(-5, 6) if w._free(s, y + a, x + c))
+    assert w.place_critter(s, w.STALKER, *spot, 1.0, 8.0, 0.0, 1.0)
+    hive.tick()
+    region = lambda p: (int(p[0]) // b.REGION, int(p[1]) // b.REGION)
+    nests = hive.view[0, w.NEST_CHANNEL]
+    assert nests[region(s.core)] > 0.6 and (nests > 0).sum() == 1
+    assert hive.view[0, 5][region(spot)] > 0.4
+
+
+def test_looking_around_works_the_same_everywhere():
+    if not b.GEOMETRY:
+        return
+    look = b.Geometry()
+    torch.nn.init.normal_(look.mix.weight)
+    bias = look(torch.randn(1, b.TOKENS, b.WIDTH)).view(b.HEADS, b.TOKENS, b.TOKENS)
+    assert (bias[:, 0] == 0).all() and (bias[:, :, 0] == 0).all()
+    at = lambda y, x: 1 + y * b.REGIONS + x
+    assert torch.equal(bias[:, at(2, 3), at(5, 9)], bias[:, at(9, 6), at(12, 12)])  # both 3 down, 6 right
+    assert not torch.equal(bias[:, at(2, 3), at(5, 9)], bias[:, at(5, 9), at(2, 3)])
+    assert sum(p.numel() for p in look.parameters()) < 100_000
+
+
 def test_a_region_worth_visiting_pulls_from_all_sides():
     mind = b.Overmind()
     score = torch.zeros(1, 1, b.REGIONS**2)

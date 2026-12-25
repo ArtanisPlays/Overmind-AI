@@ -147,6 +147,7 @@ GUARDIANS_AFTER = 10  # stalkers the hive must kill before guardians appear
 
 # --- arrivals --------------------------------------------------------------
 START_GRAZERS = 40
+ELBOW_ROOM = 14  # the Overmind settles anywhere fertile, with this many tiles around it mostly land
 SPORE_FLOOR = 64  # below this many drones and eggs, free emergency eggs appear
 SPORE_RADIUS = 5  # inside the sanctuary, so raiders can't farm the emergency eggs
 SPORE_TICKS = 60
@@ -293,9 +294,23 @@ def new_world(seed=0):
     fertility = np.clip(_noise(rng, (6, 12, 24)) * 1.5 - 0.25, 0.05, 1.0).astype(np.float32)
     fertility[terrain != LAND] = 0
 
-    # The core goes on fertile mainland near the middle.
-    score = fertility - 0.8 * np.sqrt(axis[:, None] ** 2 + axis[None, :] ** 2)
-    core = np.array(np.unravel_index(np.argmax(np.where(main, score, -9)), score.shape), np.int64)
+    # The core settles anywhere on the mainland with food and room around it. If it were always
+    # in the same area, the Overmind could learn where home is without ever looking.
+    total = np.pad(np.where(main, fertility, 0), ((1, 0), (1, 0))).cumsum(0).cumsum(1)
+    land = np.pad(main.astype(float), ((1, 0), (1, 0))).cumsum(0).cumsum(1)
+    side, inside = 2 * ELBOW_ROOM + 1, slice(ELBOW_ROOM, SIZE - ELBOW_ROOM)
+
+    def around(t):
+        return (t[side:, side:] - t[:-side, side:] - t[side:, :-side] + t[:-side, :-side]) / side**2
+
+    good = np.zeros_like(main)
+    good[inside, inside] = main[inside, inside] & (around(land) > 0.75)
+    if not good.any():
+        good = main
+    plenty = np.zeros((SIZE, SIZE))
+    plenty[inside, inside] = around(total)
+    good = good & (plenty >= np.median(plenty[good]))
+    core = np.argwhere(good)[rng.integers(good.sum())].astype(np.int64)
 
     def units(dtype):
         return np.zeros(MAX_UNITS, dtype)

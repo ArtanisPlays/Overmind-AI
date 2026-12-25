@@ -90,7 +90,8 @@ It cannot tell you whether the drones use pheromones to communicate.
 ## How it works
 
 **World** (`overmind/world.py`, CPU, numba). A 128x128 map with regrowing food, seasons,
-wandering rain and three pheromone channels.
+wandering rain and three pheromone channels. The Overmind settles anywhere fertile with room
+around it, so no two hives can use the same directions home.
 
 **The nest.** Workers eat plants to stay alive and gather food as cargo. It drops off by
 itself within 2 tiles of the Overmind or an outpost. Stored food pays for eggs. Drones
@@ -136,6 +137,11 @@ and remember what it was thinking. A looped transformer then lets the regions co
 two layers, applied four times over, so it thinks longer without more weights to train. Each
 pass starts from an attention-weighted mix of the input and all earlier passes
 ([Attention Residuals](https://arxiv.org/abs/2603.15031)), which keeps the loop steady.
+Regions know each other only by where they lie from one another, never by a fixed address:
+each thought picks its own mix of 32 learned ways to look around, a small take on Leela Chess
+Zero's [smolgen](https://lczero.org/blog/2024/02/transformer-progress/). So what it learns
+around one home holds for any other.
+
 Season, stores and forecasts belong to one extra "whole hive" token. Anything all regions
 have in common moves there too, so it can't drown out what makes each region different.
 

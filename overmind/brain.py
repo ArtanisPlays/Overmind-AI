@@ -37,7 +37,8 @@ from . import world as w
 
 torch.set_float32_matmul_precision("high")  # plenty for this, and noticeably faster
 
-SAVE_VERSION = 5  # 1: the hive that split in two. 2, 3: early Overminds. 4: smart drones
+SAVE_VERSION = 6  # 1: the hive that split in two. 2, 3: early Overminds. 4: smart drones. 5: an Overmind that
+# barely saw its nests
 
 DREAMS = 7  # hidden worlds lived alongside the real one
 SPARRING = 3  # how many of them are training grounds for fighters
@@ -74,8 +75,13 @@ TEACHER = 64
 WIDTH = 256
 LAYERS = 2  # distinct transformer layers in the Overmind...
 LOOPS = 4  # ...and how many times each thought passes through them
+HEADS = 8
+GEOMETRY = True  # regions know each other by where they lie from one another, not by fixed addresses
+PATTERNS = 32  # ways of looking around that each thought can mix
 RECALL = 128  # numbers each region carries from one thought to the next
 KNOWN = w.N_CHANNELS + 1  # the remembered map plus how fresh each memory is
+# Things that fill one tile. Averaged over a region they would fade to nothing, so they are counted.
+SINGLES = [3, 4, 5, 6, 7, 8, w.EGG_CHANNEL, w.NEST_CHANNEL, w.FIGHTER_CHANNEL]
 HORIZONS = (w.YEAR // 4, w.YEAR)  # ticks each forecast looks ahead
 GLOBALS = 9 + 2 * len(HORIZONS)  # season x2, population, store, eggs, fighters, outposts, stalkers,
 # guardians, then its last forecasts and how wrong the ones before turned out
@@ -103,6 +109,39 @@ FORESIGHT = 0.25  # say of the hive's future in judging when and what to lay; th
 SURPRISE = 20.0  # forecast errors are small per thought; scale them to be noticed
 
 
+class Geometry(nn.Module):
+    """Decides, from the whole situation, which way every attention head looks.
+
+    A small take on Leela Chess Zero's smolgen. It holds a set of patterns over offsets
+    ("right around me", "far to the west"), and each thought mixes its own bias from them. An
+    offset means the same everywhere, so what is learned about one home holds for any other.
+    """
+
+    def __init__(self):
+        super().__init__()
+        span = 2 * REGIONS - 1
+        axis = torch.arange(REGIONS)
+        y, x = (t.flatten() for t in torch.meshgrid(axis, axis, indexing="ij"))
+        dy, dx = y[None] - y[:, None] + REGIONS - 1, x[None] - x[:, None] + REGIONS - 1
+        self.register_buffer("offset", dy * span + dx, persistent=False)
+        # Patterns start as soft spots of all sizes, spread over every direction.
+        step = torch.arange(span) - (REGIONS - 1.0)
+        aim, size = torch.rand(PATTERNS, 2) * 2 - 1, torch.linspace(1, REGIONS / 2, PATTERNS)
+        aim = aim * torch.linspace(0, REGIONS - 1, PATTERNS)[torch.randperm(PATTERNS)][:, None]
+        far = (step[None, :, None] - aim[:, :1, None]) ** 2 + (step[None, None] - aim[:, 1:, None]) ** 2
+        self.patterns = nn.Parameter(torch.exp(-far / (2 * size[:, None, None] ** 2)).flatten(1))
+        self.hive, self.regions = nn.Linear(WIDTH, 64), nn.Linear(WIDTH, 64)
+        self.mix = nn.Linear(64, HEADS * PATTERNS)
+        nn.init.zeros_(self.mix.weight)  # a newborn looks everywhere alike
+        nn.init.zeros_(self.mix.bias)
+
+    def forward(self, x):
+        gist = self.hive(x[:, 0]) + self.regions(x[:, 1:]).amax(1)
+        mix = self.mix(F.gelu(gist)).unflatten(1, (HEADS, PATTERNS))
+        bias = (mix @ self.patterns)[:, :, self.offset]
+        return F.pad(bias, (1, 0, 1, 0)).flatten(0, 1)  # the hive's own token sees all alike
+
+
 class LoopedThinker(nn.Module):
     """A small transformer block applied over and over: longer thinking, no extra weights.
 
@@ -119,12 +158,14 @@ class LoopedThinker(nn.Module):
     def __init__(self):
         super().__init__()
         self.block = nn.ModuleList([
-            nn.TransformerEncoderLayer(WIDTH, 8, WIDTH * 2, dropout=0.0, activation="gelu",
+            nn.TransformerEncoderLayer(WIDTH, HEADS, WIDTH * 2, dropout=0.0, activation="gelu",
                                        batch_first=True, norm_first=True)
             for _ in range(LAYERS)
         ])
         self.key = nn.LayerNorm(WIDTH, elementwise_affine=False)
         self.queries = nn.Parameter(torch.zeros(LOOPS + 1, WIDTH))  # zero: start as a plain average
+        if GEOMETRY:
+            self.geometry = Geometry()
 
     @staticmethod
     def settle(x):
@@ -140,10 +181,11 @@ class LoopedThinker(nn.Module):
 
     def forward(self, x):
         past, keys = [x], [self.key(x)]
+        look = self.geometry(x).to(x.dtype) if GEOMETRY else None
         for step in range(LOOPS):
             start = h = self.settle(self.gather(step, past, keys))
             for layer in self.block:
-                h = layer(h)
+                h = layer(h, src_mask=look)
             past.append(h - start)
             keys.append(self.key(past[-1]))
         return self.settle(self.gather(LOOPS, past, keys))
@@ -157,9 +199,10 @@ class Overmind(nn.Module):
         axis = torch.linspace(-1, 1, REGIONS)
         coords = torch.stack(torch.meshgrid(axis, axis, indexing="ij"), dim=-1).view(-1, 2)
         self.register_buffer("coords", coords, persistent=False)
-        self.embed = nn.Linear(OVERMIND_CHANNELS - GLOBALS + 2, WIDTH)
+        self.embed = nn.Linear(OVERMIND_CHANNELS - GLOBALS + (0 if GEOMETRY else 2), WIDTH)
         self.embed_hive = nn.Linear(GLOBALS, WIDTH)
-        self.place = nn.Parameter(torch.randn(REGIONS**2, WIDTH) * 0.02)
+        if not GEOMETRY:
+            self.place = nn.Parameter(torch.randn(REGIONS**2, WIDTH) * 0.02)
         self.recall = nn.GRU(WIDTH, RECALL)
         self.recollect = nn.Linear(RECALL, WIDTH)
         self.think = LoopedThinker()
@@ -194,7 +237,10 @@ class Overmind(nn.Module):
         time, batch = views.shape[:2]
         seen = views.flatten(3).transpose(2, 3)
         near, hive, said = seen.split((KNOWN + 2, GLOBALS, MESSAGES), -1)
-        x = self.embed(torch.cat((near, said, self.coords.expand(time, batch, -1, -1)), -1)) + self.place
+        if GEOMETRY:
+            x = self.embed(torch.cat((near, said), -1))
+        else:
+            x = self.embed(torch.cat((near, said, self.coords.expand(time, batch, -1, -1)), -1)) + self.place
         x = torch.cat((self.embed_hive(hive[:, :, :1]), x), 2)
         memory, recall = self.recall(x.flatten(1, 2), recall.reshape(1, -1, RECALL).contiguous())
         memory = memory.view(time, batch, TOKENS, RECALL)
@@ -530,6 +576,8 @@ class Hive:
         self.crowd[:], self.crowd_ticks = 0, 0
         v = self.view
         v[:, :KNOWN] = F.avg_pool2d(self.all_known, REGION)
+        count = v[:, SINGLES] * REGION**2
+        v[:, SINGLES] = count.sign() * count.abs().log1p()
         weather = torch.from_numpy(np.stack([s.weather for s in self.worlds])).to(self.device)
         v[:, KNOWN:KNOWN + 2] = F.avg_pool2d(weather * seen, REGION)
         situation = np.array([self._situation(s) for s in self.worlds], float)
