@@ -15,40 +15,36 @@ def viewer(monkeypatch, tmp_path):
     monkeypatch.setenv("SDL_VIDEODRIVER", "dummy")
     monkeypatch.setenv("SDL_AUDIODRIVER", "dummy")
     try:
-        yield Viewer(Hive(8), tmp_path)
+        yield Viewer(Hive(8, dreams=0), tmp_path)
     finally:
         pygame.quit()
 
 
 def test_wipeout_before_first_thought_and_recovery():
-    hive = Hive(1)
+    hive = Hive(1, dreams=0)
     hive.smite(64, 64, w.SIZE)
-    hive.tick()
-    assert hive.t == 0
-    assert hive.world.u_alive.sum() == 2
-    hive.tick()
-    assert hive.t == 1
+    for _ in range(3):
+        hive.tick()
+    assert hive.world.u_alive.sum() == 0 and hive.world.e_alive.sum() > 0
+    for _ in range(100):
+        hive.tick()
+    assert hive.world.u_alive.sum() > 0
 
 
-def test_events_capture_transfers_and_actual_hits():
+def test_events_capture_actual_hits():
     s = w.new_world(5)
     s.u_alive[:] = False
     s.c_kind[:] = s.occ[:] = 0
     s.terrain[:] = w.LAND
     assert w.seed_drone(s, 10, 10)
-    assert w.seed_drone(s, 10, 11)
-    assert not w.seed_drone(s, 10, 11)
-    s.u_energy[0] = 0.9
+    assert not w.seed_drone(s, 10, 10)
     assert w.place_wild_critter(s, w.GRAZER, 11, 10)
     s.c_hp[0] = 0.1
     reward = np.zeros(w.MAX_UNITS, np.float32)
-    w._unit_act(s, 0, w.SHARE, 0, reward)
-    w._unit_act(s, 1, w.ATTACK, 0, reward)
-    w._unit_act(s, 1, w.ATTACK, 0, reward)  # no target, no second hit
-    assert s.events[0, 0] == 2
-    assert s.events[1].tolist() == [w.GIFT, 1, 2, 10, 10, 10, 11, 0]
-    assert s.events[2].tolist() == [w.HIT, 2, -1, 10, 11, 11, 10, w.GRAZER]
-    assert s.u_energy[1] > 0.5
+    w._unit_act(s, 0, w.ATTACK, 0, reward)
+    w._unit_act(s, 0, w.ATTACK, 0, reward)  # no target, no second hit
+    assert s.events[0, 0] == 1
+    assert s.events[1].tolist() == [w.HIT, 1, -1, 10, 10, 11, 10, w.GRAZER]
     assert s.c_kind[0] == w.NONE
 
 
@@ -56,8 +52,6 @@ def test_replay_freezes_world_and_restores_camera(viewer, monkeypatch):
     v = viewer
     s = v.hive.world
     # Arrange a starvation with a known position and a two-frame history.
-    # Keep population above the spore threshold and prevent a random gift
-    # from outranking starvation in the highlight list.
     y, x = np.argwhere((s.occ == 0) & (s.terrain == w.LAND))[0]
     assert w.seed_drone(s, int(y), int(x))
     monkeypatch.setattr(v.hive, "_sample", lambda logp: logp.argmax(1) * 0)
@@ -88,7 +82,7 @@ def test_follow_brush_and_outpost(viewer):
     y, x = map(int, np.argwhere((s.occ == 0) & (s.terrain == w.LAND))[0])
     v.select_tool(8)
     v.use_tool_once(y, x)
-    assert s.occ[y, x] > 0 and s.counters[w.SPORES] == 1
+    assert s.occ[y, x] > 0
     v.select_tool(0)
     v.use_tool_once(y, x)
     assert v.watch == s.occ[y, x]
@@ -98,10 +92,11 @@ def test_follow_brush_and_outpost(viewer):
     v.select_tool(11)
     v.use_tool_once(y, x)
     assert s.pher[2, y, x] == 1 and v.overlay == 1
-    for v.overlay in range(5):
+    for v.overlay in range(6):
         v.draw()
     v.handle(pygame.event.Event(pygame.KEYDOWN, key=pygame.K_c))
     assert s.challenge[0] == w.TEMPEST
+    v.overlay = 4
     v.handle(pygame.event.Event(pygame.KEYDOWN, key=pygame.K_i))
     assert v.overlay == 0
     v.home()
@@ -114,8 +109,33 @@ def test_highlights_are_bounded_and_do_not_reference_live_world():
     for tick in range(24):
         s.clock[w.TICK] = tick * 130
         s.events[0, 0] = 1
-        s.events[1] = [w.GIFT, 1, 2, 10, 10, 10, 11, 0]
+        s.events[1] = [w.HIT, 1, -2, 10, 10, 10, 11, 0]
         log.record(Frame.capture(s))
     s.events[:] = 0
     assert len(log.clips) == 4 and len(log.clips[0].frames) == 19
-    assert log.clips[0].event[0] == w.GIFT
+    assert log.clips[0].event[0] == w.HIT
+
+
+def test_every_body_and_the_brood_panel_draw(viewer):
+    v = viewer
+    s = v.hive.world
+    s.clock[w.STALKERS_ON] = s.clock[w.OUTPOSTS_ON] = s.clock[w.GUARDIANS_ON] = 1
+    s.store[0] = 30
+    spots = iter(np.argwhere((s.occ == 0) & (s.terrain == w.LAND)).tolist())
+    for kind in range(3):
+        assert w._add_egg(s, kind, *next(spots), 100.0, 0)
+    assert w.seed_drone(s, *next(spots), w.FIGHTER)
+    for kind in (w.STALKER, w.GUARDIAN):
+        assert w.place_wild_critter(s, kind, *next(spots))
+    s.n_alive[1], s.n_hp[1] = True, w.OUTPOST_HP
+    s.n_y[1], s.n_x[1] = next(spots)
+    s.u_cargo[np.flatnonzero(s.u_alive)[0]] = 1
+    v.advance()
+    assert all(len(v.frame.bodies[name][0]) for name in ("egg", "fighter egg", "outpost egg", "outpost", "worker",
+                                                        "hauler", "fighter", "grazer", "stalker", "guardian"))
+    for v.zoom in (1.0, 6.0):
+        for v.overlay in range(6):
+            v.draw()
+    for y, x in ((s.e_y[0], s.e_x[0]), tuple(s.core), (s.n_y[1], s.n_x[1])):
+        assert v.inspect(int(y), int(x))
+    assert "Guardians" in v.message or "outposts" in v.message or "Stalkers" in v.message

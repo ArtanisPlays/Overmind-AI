@@ -7,7 +7,6 @@
 """
 
 import argparse
-import shutil
 import time
 from pathlib import Path
 
@@ -23,20 +22,24 @@ def main():
     args = parser.parse_args()
 
     print("Waking the hive (the first start after a rules change compiles for up to a minute)...", flush=True)
-    from overmind.brain import Hive
+    from overmind.brain import SAVE_VERSION, Hive, save_version
 
     latest = SAVES / "latest.pt"
     seed = args.seed if args.seed is not None else int(time.time()) % 100_000
     hive = Hive(seed)
-    if latest.exists() and args.new:
-        backup = SAVES / f"world_{time.strftime('%Y%m%d_%H%M%S')}.pt"
+    outdated = latest.exists() and save_version(latest) != SAVE_VERSION
+    if latest.exists() and (args.new or outdated):
+        version = save_version(latest)
+        name = {1: "splitting_hive", SAVE_VERSION: "world"}.get(version, f"hive_v{version}")
+        backup = SAVES / f"{name}_{time.strftime('%Y%m%d_%H%M%S')}.pt"
         latest.rename(backup)
         print(f"Previous world kept as {backup.name}")
+        if outdated:
+            print("It comes from an older kind of hive that can't run here, so a new one begins.")
+        if version == 1:
+            print("To revisit it: git checkout v1-splitting-hive, then rename the file back to latest.pt")
     elif latest.exists():
-        if hive.load(latest):
-            backup = SAVES / f"before_migration_{time.time_ns()}.pt"
-            shutil.copy2(latest, backup)
-            print(f"Kept the original two-layer world as {backup.name}")
+        hive.load(latest)
         print("Continuing the saved world")
     if args.brain:
         hive.load(args.brain)

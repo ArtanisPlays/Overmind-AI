@@ -3,6 +3,10 @@
 A hive mind that lives, learns and starves in a 2D sandbox. One brain, many bodies, no
 episodes: it starts with random weights and rewrites them while the world keeps running.
 
+Workers carry food home. The Overmind turns it into eggs, and decides when to lay, what
+hatches and where. Stalkers raid the nest, guardians hold the richest food, and outposts
+let the hive reach further.
+
 ## Run it
 
 Double-click `run.bat`, or:
@@ -17,9 +21,9 @@ uv run main.py --headless 20000    live 20,000 ticks without a window, then save
 The first start after changing `world.py` recompiles the rules, which takes up to a minute.
 The world saves every 5 minutes and when you close the window. A brain snapshot is kept
 every 50,000 ticks. Everything lands in `saves/`.
-On the first launch with an original two-layer save, the launcher keeps a copy
-as `before_migration_*.pt`. It transfers the trained weights, remembered map
-and Adam optimizer history. The new outputs start at zero.
+A save from the older hive, whose drones split in two instead of hatching, can't be
+continued. The launcher keeps it as `splitting_hive_*.pt` and starts a new world. To
+revisit it, run `git checkout v1-splitting-hive` and rename that file to `latest.pt`.
 
 ## Give the Overmind a challenge
 
@@ -29,9 +33,9 @@ Mature saves start with the full effect.
 
 | Mode | What changes |
 |---|---|
-| Classic | Original seasons, food growth and predators. |
-| Migration (default) | A teal rain belt moves east and west. Food grows faster beneath it and withers on dry land. |
-| Tempest | An amber storm crosses the rain belt every 800 ticks. It damages crops and costs a drone up to twice its normal upkeep in extra energy each tick. |
+| Classic | Seasons only. No rain, so no guardians either. |
+| Migration (default) | Six teal rain clouds appear at random, drift and fade. Food blooms beneath them and withers on dry land. No clock predicts where. |
+| Tempest | An amber storm also sweeps the map every 800 ticks. It damages crops and costs a drone up to twice its normal upkeep in extra energy each tick. |
 
 Changing modes affects future growth and energy costs. Earlier losses remain.
 The drought switch still works in every mode.
@@ -53,15 +57,17 @@ measures influence on the next decision. A survival benefit needs separate testi
 2. Open a **Highlight** to see up to 18 ticks leading into an event. The gold line
    traces the subject. The live world and training wait until the replay finishes.
    Click or press Esc to return early. The four highlights live in memory only.
-3. Pause, find an island and place several **Spores** on open ground. These drones
+3. Pause and place several **Spores** on open ground. These are grown workers that
    share the current brain. Give them food, introduce a stalker, then press N to
    watch the encounter one tick at a time.
-4. Draw a red, green or blue trail near the island colony. These are the same
+4. Open the **Brood** overlay. It shows where the Overmind would lay right now: purple
+   for workers, pink for fighters, mint for outposts. The sidebar shows its last clutch
+   and the average payback of each kind of egg.
+5. Draw a red, green or blue trail near some drones. These are the same
    signals the drones can leave. Each channel has whatever meaning the hive has
    learned so far. A trail may have no effect.
 
-Lines mark hits and energy transfers. Rings mark births, hatches and other
-interactions. Crosses mark deaths. Creature numbers are reusable population slots.
+Lines mark hits. Rings mark hatchings, new outposts and other interactions. Crosses mark deaths. Creature numbers are reusable population slots.
 The camera stops following a creature when it dies.
 
 | Control | |
@@ -70,7 +76,7 @@ The camera stops following a creature when it dies.
 | 1-9 | look, food, wall, water, erase, grazer, stalker, smite, spore |
 | `[` `]` | shrink or grow the current brush |
 | Trail R, G, B | paint pheromones with the sidebar buttons |
-| Tab | terrain, pheromone trails, Overmind mood, remembered terrain and food, impact |
+| Tab | terrain, pheromone trails, Overmind mood, remembered terrain and food, impact, brood |
 | C, I | cycle challenges, toggle the action comparison |
 | D, L, O | toggle drought, learning, the Overmind |
 | Wheel, right-drag | zoom over the map, scroll over the sidebar, pan with right-drag |
@@ -83,42 +89,93 @@ It cannot tell you whether the drones use pheromones to communicate.
 
 ## How it works
 
-**World** (`overmind/world.py`, CPU, numba). A 128x128 map with regrowing food, seasons and
-three pheromone channels. Drones can eat, move, attack, or share energy, and may leave a
-pheromone. They split in two when well fed. A spore bank keeps the hive from going extinct.
+**World** (`overmind/world.py`, CPU, numba). A 128x128 map with regrowing food, seasons,
+wandering rain and three pheromone channels.
 
-**Critters** follow hand-written rules, but speed, sight and boldness mutate at birth.
-Grazers eat the hive's plants and flee. Stalkers arrive once the hive has held 150 drones for
-1,500 ticks; they hunt loners and back away from groups. Drones see size, speed and motion,
-never a label saying "enemy".
+**The nest.** Workers eat plants to stay alive and gather food as cargo. It drops off by
+itself within 2 tiles of the Overmind or an outpost. Stored food pays for eggs. Drones
+can also eat at a nest, but never the last 5 units, which are reserved for eggs.
 
-**Drones** (`overmind/brain.py`, GPU). One small network shared by every unit. It sees an
-11x11 window plus its own energy, health, the season, the hive's size and the way home.
+| Egg | Cost | Hatches in | What it does |
+|---|---|---|---|
+| Worker | 1.0 | 150 ticks | Eats plants, hauls food and meat, weak bite |
+| Fighter | 1.8 | 200 ticks | Can't graze: it hunts for meat or eats from the store. Twice the health, three times the bite |
+| Outpost | 2.0, then 6.0 as it grows | 300 ticks | A second drop-off that also sees. Costs food to maintain, and withers unpaid |
 
-**Overmind** (same file). Every 8 ticks it processes 256 regions of the shared
-map. The original two 64-wide transformer layers supply a three-number mood
-that scales and shifts each drone's hidden activations (FiLM). Four additional
-128-wide layers with eight attention heads each receive the original features,
-coordinates, remembered map and weather within current drone vision.
-They learn regional preferences for all seven actions and how strongly each
-region should attract or repel drones elsewhere. Distant regions have less pull.
-Messages blend between neighboring regions. Press O to mute both mechanisms.
+An egg 40 tiles from the nearest nest costs double. Eggs crowded together hatch slower.
+Fighters unlock when stalkers arrive, outposts when the hive reaches 80 drones. If the hive
+falls below 64 drones and eggs, the spore bank adds free emergency eggs near the Overmind.
 
-**Learning.** Continuous PPO collects 64 ticks of experience and spreads the
-updates over the next 64 ticks. It reinforces choices that turned out better
-than the value network expected, including their later consequences. Both the
-drone policy and the Overmind learn from the same outcomes.
+**Critters** follow hand-written rules, but the speed, sight and boldness of grazers and
+stalkers mutate at birth.
 
-- Eating earns the actual energy gained. A full plant bite earns 0.06 and a
-  full meat bite earns 0.12.
-- A parent earns 0.5 when it splits. Starvation or predation costs 1. A manual
-  smite ends the drone's experience without the death penalty.
-- If other drones that acted are in the surrounding 11×11 square, the final
-  reward is 60% personal and 40% their average. Alone, it is entirely personal.
-- There is no direct reward for following the rain, hunting, sharing or sending
-  signals. Movement, attacks and signals consume energy. An entropy bonus
-  encourages exploration, and every 25 rounds the weights drift 0.2% toward
-  a fresh random network.
+- **Grazers** eat the hive's plants and flee.
+- **Stalkers** arrive once the hive can feed itself. They pick off loners, eggs and
+  outposts, and back away from groups. A fighter counts as two.
+- **Guardians** settle on the two richest blooms once the hive has killed 10 stalkers. One
+  beats a lone fighter and loses to a pack.
+
+Drones see size, speed and motion, never a label saying "enemy".
+
+**Drones** (`overmind/brain.py`, GPU). One small network shared by every unit, with separate
+instincts for workers and fighters. It sees an 11x11 window and feels its energy, health,
+cargo, the season, the hive's size and stores, and the way to the nearest nest. It is only
+offered actions that could do something: no attacking thin air, no eating bare ground.
+
+**Overmind** (same file). Every 8 ticks it looks at a 16x16 grid of regions. It only knows
+what drones and nests have seen, and old sightings go stale. Each region carries its own
+recurrent memory (a GRU) from one thought to the next, so the Overmind can notice change
+and remember what it was thinking. A looped transformer then lets the regions compare notes:
+two layers, applied four times over, so it thinks longer without more weights to train. Each
+pass starts from an attention-weighted mix of the input and all earlier passes
+([Attention Residuals](https://arxiv.org/abs/2603.15031)), which keeps the loop steady.
+Season, stores and forecasts belong to one extra "whole hive" token. Anything all regions
+have in common moves there too, so it can't drown out what makes each region different.
+
+It does two things with the result:
+
+- **It speaks.** Each region gets a three-number mood that warps the drones' hidden
+  activations (FiLM), plus a push on their action probabilities. The pushes start at zero.
+- **It lays.** It picks wait, worker, fighter or outpost, then a region it can see and
+  afford. With a well-filled store it can go a season without laying, no longer. Press O to mute the Overmind: eggs are then laid by instinct, workers at home.
+
+**The Seer** (same file, CPU). A tiny network that only forecasts the average number of
+drones over the next season and the next year, and keeps restudying the last three years of
+every world. Its forecasts, and how wrong they turned out, are part of the Overmind's next
+thought. The **dread** meter shows how far below today it expects the season to be, and
+the dim line in the graph is its season forecast.
+
+**Dream worlds.** One colony is too little experience to learn all this from. The same brain
+also lives in 7 hidden worlds on other maps, and learns from all 8 at once. Three of them
+are sparring grounds with early predators and free fighters. You only ever see the real one. Set `DREAMS` in `brain.py` to change it.
+
+**Learning.** Continuous PPO turns 64 ticks of experience into a few gradient steps, spread
+over the next 64 ticks. Drones learn from what they feel:
+
+- Energy eaten, food picked up (0.3 per unit) and food delivered (1.5 per unit)
+- Each step homeward with cargo. A step away costs the same, so pacing earns nothing
+- Damage to stalkers and guardians
+- A small nudge for a fighter when a hungry stalker is turned away only because of it
+- Death costs 1. A manual smite ends a drone's story without that penalty
+- 40% of each reward is the average of nearby drones
+
+The Overmind learns with an optimizer of its own. To find its voice, it varies every message a
+little at random. If the drones who heard a variation did better than they expected, it says
+more of that.
+
+Eggs are judged separately. After 800 ticks, or as soon as nothing of it is left alive,
+every clutch is compared with what it cost: food its drones delivered, damage they did to
+predators, stalkers they turned away, and how long they lived. Eaten eggs and starved
+drones cost a little extra, so laying into a famine is a bad deal. An outpost earns a
+quarter of what is dropped off there. That payback teaches the Overmind what to lay and where.
+
+A wait is worth what its savings later earned: the payback of the next clutch, minus 20% for
+every season of delay. So saving up is right exactly when laying later beats laying now.
+
+A clutch can pay for itself and still strip the map for everyone. So when and what to lay is
+also graded, with a quarter of the weight, by whether the hive then fared better or worse than
+forecast. Each of these lessons relives the 32 thoughts that led up to the choice, which
+teaches the Overmind's memory what is worth keeping.
 
 ## Known limits
 
@@ -127,8 +184,8 @@ drone policy and the Overmind learn from the same outcomes.
 
 ## Ideas for later
 
-- Den beasts guarding rich food, and a blight that spreads through crowds
+- A blight that spreads through crowds
 - Stalkers that follow pheromone trails
-- Curiosity, once the hive gets too comfortable
+- An apex beast that marches on the Overmind
 
 Tunable numbers sit at the top of `world.py` and `brain.py`. Tests: `uv run pytest`.

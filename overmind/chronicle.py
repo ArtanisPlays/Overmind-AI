@@ -53,30 +53,43 @@ def landscape(terrain, food, meat, fertility, weather):
     return img, details
 
 
+def bodies(s):
+    """Where everything is, by sprite name, in drawing order."""
+    drones, critters = s.u_alive, s.c_kind
+    hauling, fighter = s.u_cargo >= 0.5, s.u_kind == w.FIGHTER
+    places = {"egg": s.e_alive & (s.e_kind == w.WORKER), "fighter egg": s.e_alive & (s.e_kind == w.FIGHTER),
+              "outpost egg": s.e_alive & (s.e_kind == w.OUTPOST)}
+    out = {name: (s.e_y[mask], s.e_x[mask]) for name, mask in places.items()}
+    outposts = s.n_alive.copy()
+    outposts[0] = False
+    out["outpost"] = s.n_y[outposts], s.n_x[outposts]
+    for name, mask in (("worker", drones & ~fighter & ~hauling), ("hauler", drones & ~fighter & hauling),
+                       ("fighter", drones & fighter)):
+        out[name] = s.u_y[mask], s.u_x[mask]
+    for name, kind in (("grazer", w.GRAZER), ("stalker", w.STALKER), ("guardian", w.GUARDIAN)):
+        out[name] = s.c_y[critters == kind], s.c_x[critters == kind]
+    return out
+
+
 @dataclass
 class Frame:
     tick: int
     ground: np.ndarray
     details: np.ndarray
-    bodies: tuple
+    bodies: dict
     events: list
     positions: np.ndarray
 
     @classmethod
     def capture(cls, s, events=True):
-        bodies = []
-        for mask, ys, xs in ((s.u_alive, s.u_y, s.u_x),
-                             (s.c_kind == w.GRAZER, s.c_y, s.c_x),
-                             (s.c_kind == w.STALKER, s.c_y, s.c_x)):
-            bodies.append((ys[mask], xs[mask]))
         # Indexed by signed occupancy ID. The negative indices run backwards.
         positions = np.full((1 + w.MAX_UNITS + w.MAX_CRITTERS, 2), -1, np.int16)
-        positions[1:w.MAX_UNITS + 1][s.u_alive] = np.column_stack(bodies[0])
+        positions[1:w.MAX_UNITS + 1][s.u_alive] = np.column_stack((s.u_y[s.u_alive], s.u_x[s.u_alive]))
         critters = np.flatnonzero(s.c_kind)
         positions[-1 - critters, 0] = s.c_y[critters]
         positions[-1 - critters, 1] = s.c_x[critters]
         return cls(int(s.clock[w.TICK]), *landscape(s.terrain, s.food, s.meat, s.fertility, s.weather),
-                   tuple(bodies), s.events[1:1 + s.events[0, 0]].tolist() if events else [], positions)
+                   bodies(s), s.events[1:1 + s.events[0, 0]].tolist() if events else [], positions)
 
 
 @dataclass
@@ -91,11 +104,10 @@ class Clip:
 
     def track(self):
         """Follow this life back from the event, stopping at a reused slot."""
-        kind, actor, target, _, _, y, x, _ = self.event
-        subject = actor if kind == w.SPLIT else target
+        kind, _, subject, _, _, y, x, _ = self.event
         path = [None] * len(self.frames)
         path[-1] = (y, x)
-        if kind != w.HATCH:
+        if kind != w.HATCH and subject:
             for i in range(len(self.frames) - 2, -1, -1):
                 frame = self.frames[i]
                 if frame.positions[subject, 0] < 0 or any(e[2] == subject and e[-1] for e in frame.events):
@@ -108,23 +120,24 @@ def describe(event):
     kind, actor, target, _, _, _, _, killed = event
     if kind == w.HIT:
         if killed:
-            prey = "stalker" if killed == w.STALKER else "grazer"
-            return f"Drone {actor} killed a {prey}"
+            return f"Drone {actor} killed a {w.CRITTER_NAMES[killed].lower()}"
         return f"Drone {actor} hit a critter"
     if kind == w.BITE_DRONE:
-        return f"Stalker took drone {target}" if killed else f"Drone {target} was bitten"
+        return f"Drone {target} was killed" if killed else f"Drone {target} was bitten"
     if kind == w.BITE_GRAZER:
         return "Stalker caught a grazer" if killed else "Stalker bit a grazer"
-    if kind == w.GIFT:
-        return f"Drone {actor} fed drone {target}"
-    if kind == w.SPLIT:
-        return f"Drone {actor} split in two"
     if kind == w.HATCH:
-        return "A spore hatched"
+        return f"Drone {target} hatched"
+    if kind == w.EGG_EATEN:
+        return "A stalker ate an egg"
+    if kind == w.FOUNDED:
+        return "An outpost took root"
+    if kind == w.OUTPOST_LOST:
+        return "An outpost fell"
     if kind == w.FAMINE:
         return f"Drone {target} starved"
     if kind == w.WILD_DEATH:
-        return ("Stalker" if killed == w.STALKER else "Grazer") + " starved"
+        return w.CRITTER_NAMES[killed] + " starved"
     return "Lightning struck"
 
 
@@ -145,11 +158,11 @@ class Chronicle:
             if kind == w.LIGHTNING or (kind in (w.BITE_DRONE, w.BITE_GRAZER) and not killed):
                 continue
             key = kind, killed
-            gap = 36 if kind in (w.GIFT, w.HIT) else 120
+            gap = 0 if kind == w.HIT and killed == w.GUARDIAN else 36 if kind == w.HIT else 120
             if frame.tick - self.last.get(key, -gap) < gap:
                 continue
-            priority = {w.HIT: 6, w.GIFT: 5, w.BITE_DRONE: 4, w.BITE_GRAZER: 3,
-                        w.HATCH: 2, w.SPLIT: 1}.get(kind, 0)
+            priority = {w.OUTPOST_LOST: 9, w.FOUNDED: 8, w.HIT: 6, w.EGG_EATEN: 5, w.BITE_DRONE: 4,
+                        w.BITE_GRAZER: 3, w.HATCH: 2}.get(kind, 0) + (4 if kind == w.HIT and killed == w.GUARDIAN else 0)
             if best is None or priority > best[0]:
                 best = priority, key, event
         if best is not None:

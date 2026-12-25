@@ -17,32 +17,79 @@ VIEW = 5  # units see an 11x11 window
 PHEROMONES = 3
 
 # --- unit actions ----------------------------------------------------------
-EAT, UP, DOWN, LEFT, RIGHT, ATTACK, SHARE = range(7)
-ACTION_NAMES = ["eat", "up", "down", "left", "right", "attack", "share"]
+EAT, UP, DOWN, LEFT, RIGHT, ATTACK, GATHER = range(7)
+ACTION_NAMES = ["eat", "up", "down", "left", "right", "attack", "gather"]
 N_ACTIONS = 7
 N_SIGNALS = PHEROMONES + 1  # 0 is silence
+
+# --- what an egg can become -------------------------------------------------
+WORKER, FIGHTER, OUTPOST = range(3)
+BROOD_NAMES = ("worker", "fighter", "outpost")
+N_BROODS = 3
 
 # --- terrain ---------------------------------------------------------------
 LAND, WATER, WALL = 0, 1, 2
 
 # --- unit economics --------------------------------------------------------
-UNIT_UPKEEP = 0.005
-MOVE_COST = 0.002
+UNIT_UPKEEP = 0.004
+MOVE_COST = 0.0015
 ATTACK_COST = 0.003
 SIGNAL_COST = 0.0003
-BITE = 0.15  # food removed from a tile per eat action
+BITE = 0.15  # food a worker eats per action
 FOOD_ENERGY = 0.4  # energy per unit of food
-MEAT_ENERGY = 0.8
-MAX_ENERGY = 1.5
-BIRTH_ENERGY = 1.0
-NEWBORN_ENERGY = 0.45
-SHARE_AMOUNT = 0.15
-UNIT_DAMAGE = 0.25
+MEAT_ENERGY = 0.8  # fighters can't graze: they live on meat, or on the store at a nest
+MAX_ENERGY = 1.2
 UNIT_REGEN = 0.004
+UNIT_HP = (1.0, 2.0)  # worker, fighter
+UNIT_DAMAGE = (0.15, 0.45)
 
-# --- rewards: only food, survival and reproduction --------------------------
+# --- hauling: food only counts for the hive once it is carried home ---------
+CARGO = 1.0
+GATHER_BITE = 0.25
+MEAT_VALUE = 1.5  # stored food per unit of meat a worker brings back
+DROP_RADIUS = 2  # cargo drops off by itself this close to the Overmind or an outpost
+START_STORE = 6.0
+STORE_CAP = 40.0
+RESERVE = 5.0  # drones may only eat what is stored beyond this; the rest is for eggs
+
+# --- eggs --------------------------------------------------------------------
+MAX_EGGS = 160
+EGG_COST = (1.0, 1.8, 2.0)  # stored food: worker, fighter, outpost
+OUTPOST_FEED = 0.02  # an outpost egg also eats this much per tick while it grows, or waits
+EGG_TICKS = (150.0, 200.0, 300.0)
+HATCH_ENERGY = (0.7, 1.1)
+CLUTCH = 3  # eggs per laying decision; outposts come one at a time
+DISTANCE_COST = 1 / 40  # an egg 40 tiles from the nearest nest costs twice as much
+CROWD_RADIUS = 2
+CROWDING = 0.15  # each egg this close slows hatching by 15%
+
+# --- outposts ------------------------------------------------------------------
+MAX_NODES = 6  # slot 0 is the Overmind itself and can't be destroyed
+OUTPOST_HP = 4.0
+OUTPOST_UPKEEP = 0.004  # stored food per tick; an unpaid outpost withers
+OUTPOST_SPACING = 16
+OUTPOST_HIVE_SIZE = 80
+
+# --- the ledger: every clutch is judged by what came out of it ----------------
+LEDGER = 4096
+JUDGE_TICKS = 500  # how much of a drone's life counts
+LIFE_VALUE = 1.0  # living through all of it repays a worker's egg
+KILL_VALUE = (0.0, 0.3, 3.0, 8.0)  # nothing, grazer, stalker, guardian
+OUTPOST_SHARE = 0.25  # an outpost's part of the food dropped off there
+# Fighters protect everyone, which their own clutch would never show. So each tick a hungry
+# stalker is turned away only because of a fighter, that fighter earns this. It is about
+# what one stalker costs an unguarded hive per tick, in drones and eggs.
+GUARD_VALUE = 0.05
+STARVE_LOSS = 0.5  # hatching drones into a famine costs their clutch this much each
+RAID_LOSS = 0.25  # an eaten egg costs its clutch this much on top of the wasted food
+
+# --- rewards the drones feel ----------------------------------------------------
 REWARD_FOOD = 1.0  # per unit of energy eaten
-REWARD_BIRTH = 0.5
+REWARD_GATHER = 0.3  # per unit picked up, a hint that hauling leads somewhere
+REWARD_DELIVER = 1.5  # per unit brought home
+REWARD_HOMEWARD = 0.03  # per tile closer to a nest, times cargo; walking away costs the same
+REWARD_DAMAGE = 0.5  # per point of damage to a predator
+REWARD_GUARD = 0.01  # the same moment, as the fighter feels it
 REWARD_DEATH = -1.0
 REWARD_SHARING = 0.4  # how much of a unit's reward is its neighbours' average
 SHARING_RADIUS = 5
@@ -56,8 +103,13 @@ SEASON_STRENGTH = 0.65
 DROUGHT_GROWTH = 0.12
 DROUGHT_TICKS = 1500
 
-# A fertile belt crosses the map twice per year. Tempest adds a faster,
-# perpendicular storm front. The first year eases newborn hives into both.
+# Rain clouds appear at random, drift, and fade. Food blooms under them, and no
+# clock predicts where. Tempest adds a storm front. The first ticks ease a
+# newborn hive in.
+N_BLOOMS = 6
+GUARDED_BLOOMS = 2  # the first two are the richest, and guardians settle there
+BLOOM_RADIUS = 17
+BLOOM_LIFE = (1200, 2800)
 CLASSIC, MIGRATION, TEMPEST = range(3)
 CHALLENGES = ("Classic", "Migration", "Tempest")
 STORM_COST = 0.010
@@ -68,44 +120,59 @@ PHER_DECAY = 0.985
 PHER_SPREAD = 0.06
 
 # --- critters --------------------------------------------------------------
-NONE, GRAZER, STALKER = 0, 1, 2
-CRITTER_SIZE = (0.0, 0.4, 0.8)
-MAX_GRAZERS = 140
-MAX_STALKERS = 24
+NONE, GRAZER, STALKER, GUARDIAN = 0, 1, 2, 3
+CRITTER_NAMES = ("", "Grazer", "Stalker", "Guardian")
+CRITTER_SIZE = (0.0, 0.3, 0.6, 1.0)
+CRITTER_HP = (0.0, 0.6, 1.0, 6.0)
+CRITTER_MEAT = (0.0, 1.8, 2.5, 7.0)
+MAX_GRAZERS = 100
+MAX_STALKERS = 18
 MUTATION = 0.08
-GRAZER_HP, STALKER_HP = 0.6, 1.5
-GRAZER_UPKEEP, STALKER_UPKEEP = 0.004, 0.003
+GRAZER_UPKEEP, STALKER_UPKEEP = 0.004, 0.0035
 GRAZER_BITE = 0.08
 GRAZER_FOOD_ENERGY = 0.3
-GRAZER_MEAT, STALKER_MEAT = 1.8, 2.5
 STALKER_DAMAGE = 0.35
 STALKER_BITE_CHANCE = 0.6
-STALKER_MEAL = 0.55
+STALKER_MEAL = 0.45
+EGG_MEAL = 0.2
 STALKER_HUNGRY = 1.1
 PACK_RADIUS = 2
-PACK_SIZE = 3  # stalkers respect groups this big
-SANCTUARY = 8  # stalkers stay this far from the core
+PACK_SIZE = 3  # stalkers respect groups this big; a fighter counts as two
+SANCTUARY = 6  # stalkers never come this close to the Overmind itself
+
+GUARDIAN_DAMAGE = 0.6
+GUARDIAN_BITE_CHANCE = 0.5
+GUARDIAN_LEASH = 9  # how far from its bloom's heart a guardian will chase
+GUARDIANS_AFTER = 10  # stalkers the hive must kill before guardians appear
 
 # --- arrivals --------------------------------------------------------------
 START_GRAZERS = 40
-SPORE_FLOOR = 48  # the spore bank refills the hive up to this many units
-SPORE_RADIUS = 14
-STALKER_HIVE_SIZE = 150  # stalkers come once the hive holds this size...
-STALKER_PATIENCE = 1500  # ...for this many ticks
+SPORE_FLOOR = 64  # below this many drones and eggs, free emergency eggs appear
+SPORE_RADIUS = 5  # inside the sanctuary, so raiders can't farm the emergency eggs
+SPORE_TICKS = 60
+STALKER_HIVE_SIZE = 90  # stalkers come once the hive holds this size...
+STALKER_DELIVERIES = 500  # ...has learned to feed itself...
+STALKER_PATIENCE = 1000  # ...for this many ticks
 RETURN_TICKS = 2500  # an extinct species wanders back in after this long
 
 # --- clock slots -----------------------------------------------------------
-TICK, DROUGHT_UNTIL, STABLE, STALKERS_ON, NO_GRAZERS, NO_STALKERS = range(6)
+TICK, DROUGHT_UNTIL, STABLE, STALKERS_ON, NO_GRAZERS, NO_STALKERS, GUARDIANS_ON, OUTPOSTS_ON = range(8)
 # --- counters ---------------------------------------------------------------
-BORN, STARVED, HUNTED, SPORES, KILLED_GRAZERS, KILLED_STALKERS, SMITTEN = range(7)
-COUNTER_NAMES = ["born", "starved", "hunted", "spores", "grazers killed", "stalkers killed", "smitten"]
+(HATCHED, STARVED, HUNTED, SPORES, KILLED_GRAZERS, KILLED_STALKERS, SMITTEN, KILLED_GUARDIANS,
+ LAID_WORKERS, LAID_FIGHTERS, LAID_OUTPOSTS, EGGS_EATEN, FOUNDED_OUTPOSTS, LOST_OUTPOSTS, DELIVERIES) = range(15)
+COUNTER_NAMES = ["hatched", "starved", "hunted", "spores", "grazers killed", "stalkers killed", "smitten",
+                 "guardians killed", "workers laid", "fighters laid", "outposts laid", "eggs eaten",
+                 "outposts founded", "outposts lost", "deliveries"]
 
 # Observed outcomes for the viewer. Positive actor IDs are drones, negative IDs
 # are critters, just like occ. No policy inputs or rewards depend on this log.
-HIT, BITE_DRONE, BITE_GRAZER, GIFT, SPLIT, HATCH, FAMINE, LIGHTNING, WILD_DEATH = range(9)
+(HIT, BITE_DRONE, BITE_GRAZER, LAID, HATCH, EGG_EATEN, FAMINE, LIGHTNING, WILD_DEATH,
+ FOUNDED, OUTPOST_LOST) = range(11)
 
-N_CHANNELS = 9 + PHEROMONES
-N_STATS = 10
+EGG_CHANNEL, NEST_CHANNEL, FIGHTER_CHANNEL = 9 + PHEROMONES, 10 + PHEROMONES, 11 + PHEROMONES
+N_CHANNELS = 12 + PHEROMONES
+CAN_EAT, CAN_ATTACK, CAN_GATHER = 13, 14, 15  # stats that say which actions could do anything
+N_STATS = 16
 PADDED = SIZE + 2 * VIEW
 
 
@@ -125,6 +192,9 @@ class State(NamedTuple):
     u_energy: np.ndarray
     u_hp: np.ndarray
     u_age: np.ndarray
+    u_kind: np.ndarray
+    u_cargo: np.ndarray
+    u_brood: np.ndarray  # which laying decision this drone came from
     c_kind: np.ndarray
     c_y: np.ndarray
     c_x: np.ndarray
@@ -136,6 +206,24 @@ class State(NamedTuple):
     c_acc: np.ndarray
     c_dy: np.ndarray
     c_dx: np.ndarray
+    c_home: np.ndarray  # the bloom a guardian watches
+    e_alive: np.ndarray
+    e_y: np.ndarray
+    e_x: np.ndarray
+    e_kind: np.ndarray
+    e_left: np.ndarray
+    e_brood: np.ndarray
+    egg: np.ndarray  # 0 empty, i+1 egg i; eggs lie on the ground and block nothing
+    n_alive: np.ndarray
+    n_y: np.ndarray
+    n_x: np.ndarray
+    n_hp: np.ndarray
+    n_brood: np.ndarray
+    n_age: np.ndarray
+    store: np.ndarray
+    ledger: np.ndarray  # per laying decision: value gained, food spent
+    blooms: np.ndarray  # y, x, dy, dx, age, lifetime
+    drill: np.ndarray  # free fighters kept up in a sparring dream; 0 in the real world
     events: np.ndarray
     challenge: np.ndarray
     weather: np.ndarray  # local rain and storm intensity for the upcoming tick
@@ -206,6 +294,12 @@ def new_world(seed=0):
     def critters(dtype):
         return np.zeros(MAX_CRITTERS, dtype)
 
+    def eggs(dtype):
+        return np.zeros(MAX_EGGS, dtype)
+
+    def nodes(dtype):
+        return np.zeros(MAX_NODES, dtype)
+
     s = State(
         terrain=terrain,
         fertility=fertility,
@@ -214,14 +308,17 @@ def new_world(seed=0):
         pher=np.zeros((PHEROMONES, SIZE, SIZE), np.float32),
         occ=np.zeros((SIZE, SIZE), np.int32),
         core=core,
-        clock=np.zeros(6, np.int64),
-        counters=np.zeros(7, np.int64),
+        clock=np.zeros(8, np.int64),
+        counters=np.zeros(len(COUNTER_NAMES), np.int64),
         u_alive=units(np.bool_),
         u_y=units(np.int64),
         u_x=units(np.int64),
         u_energy=units(np.float32),
         u_hp=units(np.float32),
         u_age=units(np.int64),
+        u_kind=units(np.int64),
+        u_cargo=units(np.float32),
+        u_brood=units(np.int64),
         c_kind=critters(np.uint8),
         c_y=critters(np.int64),
         c_x=critters(np.int64),
@@ -233,22 +330,45 @@ def new_world(seed=0):
         c_acc=critters(np.float32),
         c_dy=critters(np.int64),
         c_dx=critters(np.int64),
-        # At most one action and one birth/death per drone, plus critter
-        # actions, starvation and spores. Row zero holds the write cursor.
-        events=np.zeros((1 + 2 * MAX_UNITS + 2 * MAX_CRITTERS + SPORE_FLOOR, 8), np.int32),
+        c_home=critters(np.int64),
+        e_alive=eggs(np.bool_),
+        e_y=eggs(np.int64),
+        e_x=eggs(np.int64),
+        e_kind=eggs(np.int64),
+        e_left=eggs(np.float32),
+        e_brood=eggs(np.int64),
+        egg=np.zeros((SIZE, SIZE), np.int32),
+        n_alive=nodes(np.bool_),
+        n_y=nodes(np.int64),
+        n_x=nodes(np.int64),
+        n_hp=nodes(np.float32),
+        n_brood=nodes(np.int64),
+        n_age=nodes(np.int64),
+        store=np.array([START_STORE], np.float64),
+        ledger=np.zeros((LEDGER, 2), np.float64),
+        blooms=np.zeros((N_BLOOMS, 6), np.float64),
+        drill=np.zeros(1, np.int64),
+        # At most one action and one death per drone, plus critter actions,
+        # starvation, eggs and outposts. Row zero holds the write cursor.
+        events=np.zeros((1 + 2 * MAX_UNITS + 2 * MAX_CRITTERS + 3 * MAX_EGGS, 8), np.int32),
         challenge=np.array([MIGRATION], np.int64),
         weather=np.zeros((2, SIZE, SIZE), np.float32),
     )
+    s.n_alive[0], s.n_hp[0] = True, 1.0
+    s.n_y[0], s.n_x[0] = core
     seed_rng(seed)
+    for i in range(N_BLOOMS):
+        _new_bloom(s, i)
+        s.blooms[i, 4] = rng.uniform(200, 900)  # don't let them all fade together
     update_weather(s)
     immigrate(s, GRAZER, START_GRAZERS)
-    refill_from_spores(s, np.zeros(MAX_UNITS, np.bool_), SPORE_FLOOR)
+    _scatter_drones(s, SPORE_FLOOR)
     s.counters[:] = 0
     s.events[0, 0] = 0
     return s
 
 
-@njit(cache=True)
+@njit(cache=True, nogil=True)
 def seed_rng(seed):
     np.random.seed(seed)
 
@@ -291,18 +411,43 @@ def _direction(k):
 
 @njit(cache=True)
 def _pack_count(s, y, x):
-    """How many units are standing around this tile."""
+    """How intimidating the drones around this tile are."""
     n = 0
     for yy in range(max(0, y - PACK_RADIUS), min(SIZE, y + PACK_RADIUS + 1)):
         for xx in range(max(0, x - PACK_RADIUS), min(SIZE, x + PACK_RADIUS + 1)):
-            if s.occ[yy, xx] > 0:
-                n += 1
+            o = s.occ[yy, xx]
+            if o > 0:
+                n += 2 if s.u_kind[o - 1] == FIGHTER else 1
     return n
 
 
 @njit(cache=True)
 def _near_core(s, y, x, radius):
     return max(abs(y - s.core[0]), abs(x - s.core[1])) <= radius
+
+
+@njit(cache=True)
+def nearest_node(s, y, x):
+    """The closest place to drop food: the Overmind or an outpost. Returns slot, distance."""
+    best, best_d = 0, 1e9
+    for n in range(MAX_NODES):
+        if s.n_alive[n]:
+            d = np.sqrt(float((s.n_y[n] - y) ** 2 + (s.n_x[n] - x) ** 2))
+            if d < best_d:
+                best, best_d = n, d
+    return best, best_d
+
+
+@njit(cache=True)
+def _at_nest(s, y, x):
+    n, _ = nearest_node(s, y, x)
+    return max(abs(s.n_y[n] - y), abs(s.n_x[n] - x)) <= DROP_RADIUS
+
+
+@njit(cache=True)
+def _credit(s, brood, value):
+    if brood > 0:
+        s.ledger[brood, 0] += value
 
 
 @njit(cache=True)
@@ -320,22 +465,74 @@ def pressure(s):
 
 
 @njit(cache=True)
-def update_weather(s):
-    # Weather is deterministic from the clock. Loading or changing modes
-    # doesn't reroll any of the animals or reveal unobserved terrain.
-    t = s.clock[TICK]
-    strength = pressure(s)
-    if strength == 0:
-        s.weather[:] = 0
+def _new_bloom(s, i):
+    """Somewhere on land, not on top of the Overmind, for a random while."""
+    y, x = s.core[0], s.core[1]
+    for _ in range(300):
+        yy, xx = np.random.randint(8, SIZE - 8), np.random.randint(8, SIZE - 8)
+        if s.terrain[yy, xx] == LAND and not _near_core(s, yy, xx, 24 if i < GUARDED_BLOOMS else 14):
+            y, x = yy, xx
+            break
+    angle = np.random.random() * 2 * np.pi
+    s.blooms[i, 0], s.blooms[i, 1] = y, x
+    s.blooms[i, 2], s.blooms[i, 3] = 0.012 * np.sin(angle), 0.012 * np.cos(angle)
+    s.blooms[i, 4] = 0
+    s.blooms[i, 5] = BLOOM_LIFE[0] + np.random.random() * (BLOOM_LIFE[1] - BLOOM_LIFE[0])
+
+
+@njit(cache=True)
+def _blooms_drift(s):
+    if pressure(s) == 0:
         return
-    rain_x = SIZE / 2 + 38 * np.sin(2 * np.pi * t / YEAR)
-    storm_y = (t % 800) / 800 * (SIZE + 24) - 12
-    for y in range(SIZE):
-        storm = max(0.0, 1 - abs(y - storm_y) / 12) if s.challenge[0] == TEMPEST else 0.0
-        center = rain_x + 8 * np.sin(y / 18)
-        for x in range(SIZE):
-            s.weather[0, y, x] = strength * max(0.0, 1 - abs(x - center) / 30)
-            s.weather[1, y, x] = strength * storm
+    for i in range(N_BLOOMS):
+        b = s.blooms[i]
+        b[4] += 1
+        if b[4] >= b[5]:
+            for j in range(MAX_CRITTERS):
+                if s.c_kind[j] == GUARDIAN and s.c_home[j] == i:  # it leaves with the rain
+                    s.occ[s.c_y[j], s.c_x[j]] = 0
+                    s.c_kind[j] = NONE
+            _new_bloom(s, i)
+            if i < GUARDED_BLOOMS and s.clock[GUARDIANS_ON]:
+                _settle_guardian(s, i)
+            continue
+        for k in range(2):
+            b[2 + k] = min(0.03, max(-0.03, b[2 + k] + np.random.normal(0, 0.0008)))
+            b[k] += b[2 + k]
+            if b[k] < 6 or b[k] > SIZE - 7:
+                b[k] = min(SIZE - 7.0, max(6.0, b[k]))
+                b[2 + k] *= -1
+
+
+@njit(cache=True)
+def _settle_guardian(s, i):
+    for _ in range(60):
+        y = int(s.blooms[i, 0]) + np.random.randint(-3, 4)
+        x = int(s.blooms[i, 1]) + np.random.randint(-3, 4)
+        if place_critter(s, GUARDIAN, y, x, 0.6, 6.0, 1.0, 1.0):
+            s.c_home[-s.occ[y, x] - 1] = i
+            return
+
+
+@njit(cache=True)
+def update_weather(s):
+    """Paint the clouds where they are now. Moves nothing and rolls no dice."""
+    strength = pressure(s)
+    s.weather[:] = 0
+    if strength == 0:
+        return
+    for i in range(N_BLOOMS):
+        cy, cx, age, life = s.blooms[i, 0], s.blooms[i, 1], s.blooms[i, 4], s.blooms[i, 5]
+        peak = strength * (1.0 if i < GUARDED_BLOOMS else 0.7) * max(0.0, min(1.0, age / 200, (life - age) / 200))
+        for y in range(max(0, int(cy) - BLOOM_RADIUS), min(SIZE, int(cy) + BLOOM_RADIUS + 2)):
+            for x in range(max(0, int(cx) - BLOOM_RADIUS), min(SIZE, int(cx) + BLOOM_RADIUS + 2)):
+                d = np.sqrt((y - cy) ** 2 + (x - cx) ** 2)
+                rain = peak * min(1.0, max(0.0, 1.4 * (1 - d / BLOOM_RADIUS)))
+                s.weather[0, y, x] = max(s.weather[0, y, x], rain)
+    if s.challenge[0] == TEMPEST:
+        storm_y = (s.clock[TICK] % 800) / 800 * (SIZE + 24) - 12
+        for y in range(SIZE):
+            s.weather[1, y, :] = strength * max(0.0, 1 - abs(y - storm_y) / 12)
 
 
 def set_challenge(s, mode):
@@ -363,7 +560,7 @@ def place_critter(s, kind, y, x, speed, vision, bold, energy):
             s.c_kind[i] = kind
             s.c_y[i], s.c_x[i] = y, x
             s.c_energy[i] = energy
-            s.c_hp[i] = GRAZER_HP if kind == GRAZER else STALKER_HP
+            s.c_hp[i] = CRITTER_HP[kind]
             s.c_speed[i] = min(1.8, max(0.4, speed))
             s.c_vision[i] = min(12.0, max(2.0, vision))
             s.c_bold[i] = min(1.0, max(0.0, bold))
@@ -380,6 +577,8 @@ def place_wild_critter(s, kind, y, x):
     if kind == GRAZER:
         return place_critter(s, kind, y, x, np.random.normal(1.0, 0.08), np.random.normal(4.0, 0.5),
                              np.random.random() * 0.6, 0.6)
+    if kind == GUARDIAN:
+        return place_critter(s, kind, y, x, 0.6, 6.0, 1.0, 1.0)
     return place_critter(s, kind, y, x, np.random.normal(1.0, 0.08), np.random.normal(8.0, 0.8),
                          np.random.random() * 0.6, 0.9)
 
@@ -399,44 +598,225 @@ def immigrate(s, kind, count):
 
 
 @njit(cache=True)
-def _place_unit(s, acted, y, x, energy):
+def _place_unit(s, acted, y, x, kind, brood):
     # Slots that acted this tick stay reserved so their last reward isn't mixed up.
     for i in range(MAX_UNITS):
         if not s.u_alive[i] and not acted[i]:
             s.u_alive[i] = True
             s.u_y[i], s.u_x[i] = y, x
-            s.u_energy[i] = energy
-            s.u_hp[i] = 1.0
+            s.u_kind[i] = kind
+            s.u_energy[i] = HATCH_ENERGY[kind]
+            s.u_hp[i] = UNIT_HP[kind]
             s.u_age[i] = 0
+            s.u_cargo[i] = 0
+            s.u_brood[i] = brood
             s.occ[y, x] = i + 1
             return True
     return False
 
 
 @njit(cache=True)
-def seed_drone(s, y, x):
-    """Manually start an outpost with a spore, without counting it as a birth."""
+def seed_drone(s, y, x, kind=WORKER):
+    """Manually place a grown drone, without counting it as hatched."""
     if not _free(s, y, x):
         return False
-    if not _place_unit(s, np.zeros(MAX_UNITS, np.bool_), y, x, 0.5):
+    if not _place_unit(s, np.zeros(MAX_UNITS, np.bool_), y, x, kind, 0):
         return False
     s.counters[SPORES] += 1
     return True
 
 
 @njit(cache=True)
-def refill_from_spores(s, acted, limit):
-    """The spore bank: the hive can crash, but never go extinct."""
-    missing = min(limit, SPORE_FLOOR - s.u_alive.sum())
-    for _ in range(missing):
+def _scatter_drones(s, count):
+    """The first generation."""
+    for _ in range(count):
         for _try in range(60):
             y = s.core[0] + np.random.randint(-SPORE_RADIUS, SPORE_RADIUS + 1)
             x = s.core[1] + np.random.randint(-SPORE_RADIUS, SPORE_RADIUS + 1)
-            if _free(s, y, x):
-                if _place_unit(s, acted, y, x, 0.5):
-                    s.counters[SPORES] += 1
-                    _event(s, HATCH, 0, s.occ[y, x], y, x, y, x)
+            if seed_drone(s, y, x):
                 break
+
+
+# ---------------------------------------------------------------------------
+# Eggs and outposts
+# ---------------------------------------------------------------------------
+
+
+@njit(cache=True)
+def egg_cost(s, kind, y, x):
+    return EGG_COST[kind] * (1 + DISTANCE_COST * nearest_node(s, y, x)[1])
+
+
+@njit(cache=True)
+def _open_for_egg(s, y, x):
+    return _inside(y, x) and s.terrain[y, x] == LAND and s.egg[y, x] == 0
+
+
+@njit(cache=True)
+def _add_egg(s, kind, y, x, left, brood):
+    for i in range(MAX_EGGS):
+        if not s.e_alive[i]:
+            s.e_alive[i] = True
+            s.e_y[i], s.e_x[i] = y, x
+            s.e_kind[i], s.e_left[i], s.e_brood[i] = kind, left, brood
+            s.egg[y, x] = i + 1
+            return True
+    return False
+
+
+@njit(cache=True)
+def _remove_egg(s, i):
+    s.e_alive[i] = False
+    s.egg[s.e_y[i], s.e_x[i]] = 0
+
+
+@njit(cache=True)
+def _unlocked(s, kind):
+    if kind == FIGHTER:
+        return s.clock[STALKERS_ON] == 1
+    if kind == OUTPOST:
+        if s.clock[OUTPOSTS_ON] == 0:
+            return False
+        used = s.n_alive.sum()
+        for i in range(MAX_EGGS):
+            if s.e_alive[i] and s.e_kind[i] == OUTPOST:
+                used += 1
+        return used < MAX_NODES
+    return True
+
+
+@njit(cache=True, nogil=True)
+def lay_options(s, seen, region):
+    """Which regions the Overmind could lay each kind of egg in: visible, open and affordable."""
+    n = SIZE // region
+    out = np.zeros((N_BROODS, n, n), np.bool_)
+    if s.e_alive.sum() > MAX_EGGS - CLUTCH - SPORE_FLOOR:  # leave slots for emergency eggs
+        return out
+    unlocked = [_unlocked(s, k) for k in range(N_BROODS)]
+    for ry in range(n):
+        for rx in range(n):
+            room = False
+            for y in range(ry * region, (ry + 1) * region):
+                for x in range(rx * region, (rx + 1) * region):
+                    if seen[y, x] and _open_for_egg(s, y, x):
+                        room = True
+                        break
+                if room:
+                    break
+            if not room:
+                continue
+            cy, cx = ry * region + region // 2, rx * region + region // 2
+            for k in range(N_BROODS):
+                if unlocked[k] and s.store[0] >= egg_cost(s, k, cy, cx):
+                    out[k, ry, rx] = k != OUTPOST or nearest_node(s, cy, cx)[1] >= OUTPOST_SPACING
+    return out
+
+
+@njit(cache=True)
+def lay(s, kind, ry, rx, region, seen, brood):
+    """Lay a clutch on random visible open tiles of one region. Returns how many eggs were laid."""
+    laid = 0
+    for _ in range(1 if kind == OUTPOST else CLUTCH):
+        n, ty, tx = 0, -1, -1
+        for y in range(ry * region, (ry + 1) * region):
+            for x in range(rx * region, (rx + 1) * region):
+                if seen[y, x] and _open_for_egg(s, y, x):
+                    n += 1
+                    if np.random.randint(n) == 0:
+                        ty, tx = y, x
+        if n == 0:
+            break
+        cost = egg_cost(s, kind, ty, tx)
+        # The region's centre was affordable; its far corner may be slightly dearer.
+        if s.store[0] < cost and (laid > 0 or s.store[0] < 0.75 * cost):
+            break
+        cost = min(cost, s.store[0])
+        if not _add_egg(s, kind, ty, tx, EGG_TICKS[kind], brood):
+            break
+        s.store[0] -= cost
+        s.ledger[brood, 1] += cost
+        s.counters[LAID_WORKERS + kind] += 1
+        laid += 1
+    return laid
+
+
+@njit(cache=True)
+def _brood_lives(s, acted):
+    """Eggs ripen, slower in a crowd, and hatch where there is room."""
+    for i in range(MAX_EGGS):
+        if not s.e_alive[i]:
+            continue
+        y, x, kind = s.e_y[i], s.e_x[i], s.e_kind[i]
+        crowd = -1
+        for yy in range(max(0, y - CROWD_RADIUS), min(SIZE, y + CROWD_RADIUS + 1)):
+            for xx in range(max(0, x - CROWD_RADIUS), min(SIZE, x + CROWD_RADIUS + 1)):
+                crowd += s.egg[yy, xx] > 0
+        if kind == OUTPOST:
+            if s.store[0] < OUTPOST_FEED:
+                continue
+            s.store[0] -= OUTPOST_FEED
+            s.ledger[s.e_brood[i], 1] += OUTPOST_FEED
+        s.e_left[i] -= 1 / (1 + CROWDING * crowd)
+        if s.e_left[i] > 0:
+            continue
+        if kind == OUTPOST:
+            for n in range(1, MAX_NODES):
+                if not s.n_alive[n]:
+                    s.n_alive[n] = True
+                    s.n_y[n], s.n_x[n], s.n_hp[n] = y, x, OUTPOST_HP
+                    s.n_brood[n], s.n_age[n] = s.e_brood[i], 0
+                    s.counters[FOUNDED_OUTPOSTS] += 1
+                    _event(s, FOUNDED, 0, 0, y, x, y, x)
+                    break
+            _remove_egg(s, i)
+            continue
+        spot = np.random.randint(9)
+        for k in range(10):
+            dy, dx = (0, 0) if k == 0 else ((spot + k) % 9 // 3 - 1, (spot + k) % 9 % 3 - 1)
+            if _free(s, y + dy, x + dx):
+                if _place_unit(s, acted, y + dy, x + dx, kind, s.e_brood[i]):
+                    s.counters[HATCHED] += 1
+                    _event(s, HATCH, 0, s.occ[y + dy, x + dx], y, x, y + dy, x + dx)
+                    _remove_egg(s, i)
+                break
+
+
+@njit(cache=True)
+def living_broods(s):
+    """Which laying decisions still have an egg, a drone or an outpost to show for themselves."""
+    out = np.zeros(LEDGER, np.bool_)
+    for i in range(MAX_EGGS):
+        if s.e_alive[i]:
+            out[s.e_brood[i]] = True
+    for i in range(MAX_UNITS):
+        if s.u_alive[i]:
+            out[s.u_brood[i]] = True
+    for n in range(MAX_NODES):
+        if s.n_alive[n]:
+            out[s.n_brood[n]] = True
+    return out
+
+
+@njit(cache=True)
+def _lose_outpost(s, n):
+    s.n_alive[n] = False
+    s.counters[LOST_OUTPOSTS] += 1
+    _event(s, OUTPOST_LOST, 0, 0, s.n_y[n], s.n_x[n], s.n_y[n], s.n_x[n], 1)
+
+
+@njit(cache=True)
+def _outposts_live(s):
+    for n in range(1, MAX_NODES):
+        if not s.n_alive[n]:
+            continue
+        s.n_age[n] += 1
+        if s.store[0] >= OUTPOST_UPKEEP:
+            s.store[0] -= OUTPOST_UPKEEP
+            s.n_hp[n] = min(OUTPOST_HP, s.n_hp[n] + 0.01)
+        else:
+            s.n_hp[n] -= 0.02
+        if s.n_hp[n] <= 0:
+            _lose_outpost(s, n)
 
 
 @njit(cache=True)
@@ -450,7 +830,7 @@ def _drop_meat(s, y, x, amount):
 @njit(cache=True)
 def kill_critter(s, i):
     s.occ[s.c_y[i], s.c_x[i]] = 0
-    _drop_meat(s, s.c_y[i], s.c_x[i], GRAZER_MEAT if s.c_kind[i] == GRAZER else STALKER_MEAT)
+    _drop_meat(s, s.c_y[i], s.c_x[i], CRITTER_MEAT[s.c_kind[i]])
     s.c_kind[i] = NONE
 
 
@@ -461,6 +841,9 @@ def _kill_unit(s, i, reward, done, counter):
         _event(s, FAMINE if counter == STARVED else LIGHTNING, 0, i + 1, y, x, y, x, 1)
     s.u_alive[i] = False
     s.occ[s.u_y[i], s.u_x[i]] = 0
+    # Whatever it carried spills where it fell.
+    s.food[s.u_y[i], s.u_x[i]] = min(1.0, s.food[s.u_y[i], s.u_x[i]] + s.u_cargo[i])
+    s.u_cargo[i] = 0
     reward[i] += REWARD_DEATH
     done[i] = True
     s.counters[counter] += 1
@@ -473,20 +856,23 @@ def _kill_unit(s, i, reward, done, counter):
 
 @njit(cache=True)
 def _unit_act(s, i, action, signal, reward):
-    y, x = s.u_y[i], s.u_x[i]
+    y, x, kind = s.u_y[i], s.u_x[i], s.u_kind[i]
     cost = UNIT_UPKEEP
 
     if action == EAT:
         room = max(0.0, MAX_ENERGY - s.u_energy[i])
-        gain = 0.0
-        if s.meat[y, x] > 0.02:
+        if kind == FIGHTER:
             take = min(s.meat[y, x], BITE, room / MEAT_ENERGY)
             s.meat[y, x] -= take
             gain = take * MEAT_ENERGY
-        elif s.food[y, x] > 0:
+        else:
             take = min(s.food[y, x], BITE, room / FOOD_ENERGY)
             s.food[y, x] -= take
             gain = take * FOOD_ENERGY
+        if take < BITE and _at_nest(s, y, x):  # nothing here to eat: turn to the store
+            more = max(0.0, min(s.store[0] - RESERVE, BITE - take, (room - gain) / FOOD_ENERGY))
+            s.store[0] -= more
+            gain += more * FOOD_ENERGY
         s.u_energy[i] += gain
         reward[i] += REWARD_FOOD * gain
 
@@ -494,6 +880,9 @@ def _unit_act(s, i, action, signal, reward):
         cost += MOVE_COST
         dy, dx = _direction(action - 1)
         if _free(s, y + dy, x + dx):
+            if s.u_cargo[i] > 0:
+                closer = nearest_node(s, y, x)[1] - nearest_node(s, y + dy, x + dx)[1]
+                reward[i] += REWARD_HOMEWARD * s.u_cargo[i] * closer
             s.occ[y, x] = 0
             y, x = y + dy, x + dx
             s.occ[y, x] = i + 1
@@ -508,24 +897,44 @@ def _unit_act(s, i, action, signal, reward):
                 if j >= 0 and s.c_hp[j] < weakest:
                     target, weakest = j, s.c_hp[j]
         if target >= 0:
-            s.c_hp[target] -= UNIT_DAMAGE
-            _event(s, HIT, i + 1, -target - 1, y, x, s.c_y[target], s.c_x[target],
-                   s.c_kind[target] if s.c_hp[target] <= 1e-6 else 0)
-            if s.c_hp[target] <= 1e-6:
-                s.counters[KILLED_GRAZERS if s.c_kind[target] == GRAZER else KILLED_STALKERS] += 1
+            prey = s.c_kind[target]
+            damage = min(UNIT_DAMAGE[kind], s.c_hp[target])
+            s.c_hp[target] -= damage
+            killed = s.c_hp[target] <= 1e-6
+            if prey != GRAZER:
+                reward[i] += REWARD_DAMAGE * damage
+            if s.u_age[i] <= JUDGE_TICKS:
+                _credit(s, s.u_brood[i], KILL_VALUE[prey] * damage / CRITTER_HP[prey])
+            _event(s, HIT, i + 1, -target - 1, y, x, s.c_y[target], s.c_x[target], prey if killed else 0)
+            if killed:
+                s.counters[KILLED_GRAZERS if prey == GRAZER else KILLED_STALKERS if prey == STALKER
+                           else KILLED_GUARDIANS] += 1
                 kill_critter(s, target)
 
-    else:  # SHARE
-        target, poorest = -1, s.u_energy[i] - SHARE_AMOUNT
-        for yy in range(max(0, y - 1), min(SIZE, y + 2)):
-            for xx in range(max(0, x - 1), min(SIZE, x + 2)):
-                j = s.occ[yy, xx] - 1
-                if j >= 0 and j != i and s.u_energy[j] < poorest:
-                    target, poorest = j, s.u_energy[j]
-        if target >= 0:
-            s.u_energy[i] -= SHARE_AMOUNT
-            s.u_energy[target] += SHARE_AMOUNT
-            _event(s, GIFT, i + 1, target + 1, y, x, s.u_y[target], s.u_x[target])
+    elif kind == WORKER:  # GATHER
+        room = CARGO - s.u_cargo[i]
+        if s.meat[y, x] > 0.02:
+            take = min(s.meat[y, x], GATHER_BITE, room / MEAT_VALUE)
+            s.meat[y, x] -= take
+            take *= MEAT_VALUE
+        else:
+            take = min(s.food[y, x], GATHER_BITE, room)
+            s.food[y, x] -= take
+        s.u_cargo[i] += take
+        reward[i] += REWARD_GATHER * take
+
+    if s.u_cargo[i] > 0:
+        if _at_nest(s, y, x):
+            n, _ = nearest_node(s, y, x)
+            load = s.u_cargo[i]
+            s.counters[DELIVERIES] += 1
+            s.u_cargo[i] = 0
+            s.store[0] = min(STORE_CAP, s.store[0] + load)
+            reward[i] += REWARD_DELIVER * load
+            if s.u_age[i] <= JUDGE_TICKS:
+                _credit(s, s.u_brood[i], load)
+            if s.n_age[n] <= JUDGE_TICKS:
+                _credit(s, s.n_brood[n], OUTPOST_SHARE * load)
 
     if signal > 0:
         cost += SIGNAL_COST
@@ -575,7 +984,7 @@ def _flee(s, i, vision, from_units, from_stalkers):
         for yy in range(max(0, y - r), min(SIZE, y + r + 1)):
             for xx in range(max(0, x - r), min(SIZE, x + r + 1)):
                 o = s.occ[yy, xx]
-                if (o > 0 and from_units) or (o < 0 and from_stalkers and s.c_kind[-o - 1] == STALKER):
+                if (o > 0 and from_units) or (o < 0 and from_stalkers and s.c_kind[-o - 1] >= STALKER):
                     d2 = (yy - y - dy) ** 2 + (xx - x - dx) ** 2
                     fear += 1.0 / (d2 + 0.1)
         if fear < best_fear:
@@ -593,7 +1002,7 @@ def _grazer_act(s, i):
     for yy in range(max(0, y - r), min(SIZE, y + r + 1)):
         for xx in range(max(0, x - r), min(SIZE, x + r + 1)):
             o = s.occ[yy, xx]
-            if o > 0 or (o < 0 and s.c_kind[-o - 1] == STALKER):
+            if o > 0 or (o < 0 and s.c_kind[-o - 1] >= STALKER):
                 nearest = min(nearest, max(abs(yy - y), abs(xx - x)))
     # Bold grazers let things get closer; all of them zone out now and then.
     if nearest <= s.c_vision[i] * (1 - 0.5 * s.c_bold[i]) and np.random.random() > 0.08:
@@ -623,70 +1032,171 @@ def _grazer_act(s, i):
 
 
 @njit(cache=True)
+def _thank_guards(s, y, x, respected, reward):
+    """A stalker was just turned away here. Thank each fighter without whom it would not have been."""
+    if _pack_count(s, y, x) - 2 >= respected:
+        return  # guarded well enough without any one of them
+    for yy in range(max(0, y - PACK_RADIUS), min(SIZE, y + PACK_RADIUS + 1)):
+        for xx in range(max(0, x - PACK_RADIUS), min(SIZE, x + PACK_RADIUS + 1)):
+            j = s.occ[yy, xx] - 1
+            if j >= 0 and s.u_kind[j] == FIGHTER:
+                reward[j] += REWARD_GUARD
+                if s.u_age[j] <= JUDGE_TICKS:
+                    _credit(s, s.u_brood[j], GUARD_VALUE)
+
+
+@njit(cache=True)
 def _stalker_act(s, i, reward, done):
     y, x = s.c_y[i], s.c_x[i]
     respected = PACK_SIZE + int(s.c_bold[i] * 2)
     s.c_acc[i] += s.c_speed[i]
 
     if _pack_count(s, y, x) >= respected:
+        if s.c_energy[i] < STALKER_HUNGRY:
+            _thank_guards(s, y, x, respected, reward)
         while s.c_acc[i] >= 1:
             s.c_acc[i] -= 1
             _flee(s, i, s.c_vision[i], True, False)
         return
 
-    target, best = 0, 1e9
+    # What to hunt: 1 drone, 2 grazer, 3 egg, 4 outpost. Guarded prey is left alone.
+    prey, j, best, spared = 0, 0, 1e9, False
     if s.c_energy[i] < STALKER_HUNGRY:
         r = int(s.c_vision[i])
         for yy in range(max(0, y - r), min(SIZE, y + r + 1)):
             for xx in range(max(0, x - r), min(SIZE, x + r + 1)):
                 o = s.occ[yy, xx]
-                if o == 0 or (o < 0 and s.c_kind[-o - 1] != GRAZER):
-                    continue
-                if o > 0 and (_near_core(s, yy, xx, SANCTUARY) or _pack_count(s, yy, xx) >= respected):
+                found, slot = 0, 0
+                if o > 0:
+                    found, slot = 1, o - 1
+                elif o < 0 and s.c_kind[-o - 1] == GRAZER:
+                    found, slot = 2, -o - 1
+                elif s.egg[yy, xx] > 0:
+                    found, slot = 3, s.egg[yy, xx] - 1
+                if found == 0:
                     continue
                 d = abs(yy - y) + abs(xx - x)
-                if d < best:
-                    target, best = o, d
+                if d >= best:
+                    continue
+                if found != 2:
+                    if _near_core(s, yy, xx, SANCTUARY):
+                        continue
+                    if _pack_count(s, yy, xx) >= respected:
+                        if not spared:  # one thank-you per stalker per tick
+                            spared = True
+                            _thank_guards(s, yy, xx, respected, reward)
+                        continue
+                prey, j, best = found, slot, d
+        for n in range(1, MAX_NODES):
+            if s.n_alive[n]:
+                d = abs(s.n_y[n] - y) + abs(s.n_x[n] - x)
+                if d <= r and d < best:
+                    if _pack_count(s, s.n_y[n], s.n_x[n]) < respected:
+                        prey, j, best = 4, n, d
+                    elif not spared:
+                        spared = True
+                        _thank_guards(s, s.n_y[n], s.n_x[n], respected, reward)
 
     while s.c_acc[i] >= 1:
         s.c_acc[i] -= 1
         y, x = s.c_y[i], s.c_x[i]
-        if target == 0:
+        if prey == 0:
             if np.random.random() < 0.4:
                 _wander(s, i)
             continue
-        j = target - 1 if target > 0 else -target - 1
-        ty, tx = (s.u_y[j], s.u_x[j]) if target > 0 else (s.c_y[j], s.c_x[j])
+        if prey == 1:
+            ty, tx = s.u_y[j], s.u_x[j]
+        elif prey == 2:
+            ty, tx = s.c_y[j], s.c_x[j]
+        elif prey == 3:
+            ty, tx = s.e_y[j], s.e_x[j]
+        else:
+            ty, tx = s.n_y[j], s.n_x[j]
         if max(abs(ty - y), abs(tx - x)) <= 1:
             if np.random.random() < STALKER_BITE_CHANCE:
-                if target > 0:
-                    s.u_hp[j] -= STALKER_DAMAGE
-                    dead = s.u_hp[j] <= 0
-                    if dead:
-                        _kill_unit(s, j, reward, done, HUNTED)
-                else:
-                    s.c_hp[j] -= STALKER_DAMAGE
-                    dead = s.c_hp[j] <= 0
-                    if dead:
-                        s.occ[ty, tx] = 0
-                        s.c_kind[j] = NONE
-                _event(s, BITE_DRONE if target > 0 else BITE_GRAZER, -i - 1, target,
-                       y, x, ty, tx, int(dead))
-                if dead:
-                    s.c_energy[i] += STALKER_MEAL
-                    target = 0
+                _stalker_bite(s, i, prey, j, ty, tx, reward, done)
             s.c_acc[i] = 0  # one lunge per tick, however fast it is
             return
-        vertical = abs(ty - y) > abs(tx - x) or (abs(ty - y) == abs(tx - x) and np.random.random() < 0.5)
-        sy, sx = np.sign(ty - y), np.sign(tx - x)
-        moved = _critter_move(s, i, sy, 0) if vertical else _critter_move(s, i, 0, sx)
-        if not moved:
-            if vertical and sx != 0:
-                moved = _critter_move(s, i, 0, sx)
-            elif not vertical and sy != 0:
-                moved = _critter_move(s, i, sy, 0)
-        if not moved:
-            _wander(s, i)
+        _approach(s, i, ty, tx)
+
+
+@njit(cache=True)
+def _approach(s, i, ty, tx):
+    y, x = s.c_y[i], s.c_x[i]
+    vertical = abs(ty - y) > abs(tx - x) or (abs(ty - y) == abs(tx - x) and np.random.random() < 0.5)
+    sy, sx = np.sign(ty - y), np.sign(tx - x)
+    moved = _critter_move(s, i, sy, 0) if vertical else _critter_move(s, i, 0, sx)
+    if not moved:
+        if vertical and sx != 0:
+            moved = _critter_move(s, i, 0, sx)
+        elif not vertical and sy != 0:
+            moved = _critter_move(s, i, sy, 0)
+    if not moved:
+        _wander(s, i)
+
+
+@njit(cache=True)
+def _bite_drone(s, i, j, damage, reward, done):
+    ty, tx = s.u_y[j], s.u_x[j]
+    s.u_hp[j] -= damage
+    dead = s.u_hp[j] <= 0
+    if dead:
+        _kill_unit(s, j, reward, done, HUNTED)
+    _event(s, BITE_DRONE, -i - 1, j + 1, s.c_y[i], s.c_x[i], ty, tx, int(dead))
+    return dead
+
+
+@njit(cache=True)
+def _stalker_bite(s, i, prey, j, ty, tx, reward, done):
+    y, x = s.c_y[i], s.c_x[i]
+    if prey == 1:
+        if _bite_drone(s, i, j, STALKER_DAMAGE, reward, done):
+            s.c_energy[i] += STALKER_MEAL
+    elif prey == 2:
+        s.c_hp[j] -= STALKER_DAMAGE
+        dead = s.c_hp[j] <= 0
+        if dead:
+            s.occ[ty, tx] = 0
+            s.c_kind[j] = NONE
+            s.c_energy[i] += STALKER_MEAL
+        _event(s, BITE_GRAZER, -i - 1, -j - 1, y, x, ty, tx, int(dead))
+    elif prey == 3:
+        _credit(s, s.e_brood[j], -RAID_LOSS)
+        _remove_egg(s, j)
+        s.c_energy[i] += EGG_MEAL
+        s.counters[EGGS_EATEN] += 1
+        _event(s, EGG_EATEN, -i - 1, 0, y, x, ty, tx, 1)
+    else:
+        s.n_hp[j] -= STALKER_DAMAGE
+        s.c_energy[i] += 0.1
+        if s.n_hp[j] <= 0:
+            _lose_outpost(s, j)
+
+
+@njit(cache=True)
+def _guardian_act(s, i, reward, done):
+    """Slow and deadly. Holds the heart of its bloom and never runs."""
+    y, x = s.c_y[i], s.c_x[i]
+    hy, hx = int(s.blooms[s.c_home[i], 0]), int(s.blooms[s.c_home[i], 1])
+    target, best = -1, 99
+    r = int(s.c_vision[i])
+    for yy in range(max(0, y - r), min(SIZE, y + r + 1)):
+        for xx in range(max(0, x - r), min(SIZE, x + r + 1)):
+            if s.occ[yy, xx] > 0 and max(abs(yy - hy), abs(xx - hx)) <= GUARDIAN_LEASH:
+                d = max(abs(yy - y), abs(xx - x))
+                if d < best:
+                    target, best = s.occ[yy, xx] - 1, d
+    if target >= 0 and best <= 1:
+        if np.random.random() < GUARDIAN_BITE_CHANCE:
+            _bite_drone(s, i, target, GUARDIAN_DAMAGE, reward, done)
+        return
+    s.c_acc[i] += s.c_speed[i]
+    if s.c_acc[i] >= 1:
+        s.c_acc[i] -= 1
+        if target >= 0:
+            _approach(s, i, s.u_y[target], s.u_x[target])
+        elif max(abs(y - hy), abs(x - hx)) > 3:
+            _approach(s, i, hy, hx)
 
 
 @njit(cache=True)
@@ -696,15 +1206,21 @@ def _critters_live(s, reward, done):
         kind = s.c_kind[i]
         if kind == NONE:
             continue
+        if kind == GUARDIAN:
+            _guardian_act(s, i, reward, done)
+            s.c_hp[i] = min(CRITTER_HP[kind], s.c_hp[i] + 0.01)
+            continue
         if kind == GRAZER:
             _grazer_act(s, i)
             upkeep, birth, limit, crowd = GRAZER_UPKEEP, 1.0, MAX_GRAZERS, grazers
         else:
             _stalker_act(s, i, reward, done)
-            upkeep, birth, limit, crowd = STALKER_UPKEEP, 1.4, MAX_STALKERS, stalkers
+            # A dwindling hive can't feed a full pack.
+            limit = min(MAX_STALKERS, 3 + s.u_alive.sum() // 7)
+            upkeep, birth, crowd = STALKER_UPKEEP, 1.4, stalkers
         # Speed and eyesight are not free, or evolution would just max them out.
         s.c_energy[i] -= upkeep * (0.4 + 0.45 * s.c_speed[i] ** 2 + 0.15 * s.c_vision[i] / 6)
-        s.c_hp[i] = min(GRAZER_HP if kind == GRAZER else STALKER_HP, s.c_hp[i] + 0.004)
+        s.c_hp[i] = min(CRITTER_HP[kind], s.c_hp[i] + 0.004)
         if s.c_energy[i] <= 0:
             _event(s, WILD_DEATH, 0, -i - 1, s.c_y[i], s.c_x[i], s.c_y[i], s.c_x[i], kind)
             s.occ[s.c_y[i], s.c_x[i]] = 0
@@ -738,10 +1254,11 @@ def _land_lives(s):
             if cap > 0 and s.terrain[y, x] == LAND:
                 f = s.food[y, x]
                 rain, storm = s.weather[0, y, x], s.weather[1, y, x]
-                # Food withers when the belt moves on. Waiting on an old
+                cap = min(1.0, cap + 0.5 * rain)
+                # Food withers when the rain moves on. Waiting on an old
                 # stockpile becomes less attractive than finding the next one.
-                f *= 1 - 0.003 * max(0.0, strength - 2 * rain) - 0.018 * storm
-                growth = 1 - 0.70 * strength + 2.6 * rain
+                f *= 1 - 0.001 * max(0.0, strength - 2 * rain) - 0.018 * storm
+                growth = 1 - 0.55 * strength + 3.0 * rain
                 if f < cap:
                     f = min(cap, f + growth * (g * f * (1 - f / cap) + seed) * (0.3 + cap))
                 s.food[y, x] = f
@@ -763,13 +1280,40 @@ def _pheromones_drift(s):
 
 
 @njit(cache=True)
-def _arrivals(s, acted):
+def _arrivals(s):
     pop = s.u_alive.sum()
-    if pop < SPORE_FLOOR:
-        refill_from_spores(s, acted, 2)
+    # The spore bank: the hive can crash, but never go extinct.
+    if pop + s.e_alive.sum() < SPORE_FLOOR and s.clock[TICK] % 3 == 0:
+        for _try in range(60):
+            y = s.core[0] + np.random.randint(-SPORE_RADIUS, SPORE_RADIUS + 1)
+            x = s.core[1] + np.random.randint(-SPORE_RADIUS, SPORE_RADIUS + 1)
+            if _open_for_egg(s, y, x):
+                if _add_egg(s, WORKER, y, x, SPORE_TICKS, 0):
+                    s.counters[SPORES] += 1
+                break
+
+    if s.drill[0] > 0 and s.clock[TICK] % 8 == 0:
+        fighters = 0
+        for i in range(MAX_UNITS):
+            fighters += s.u_alive[i] and s.u_kind[i] == FIGHTER
+        for i in range(MAX_EGGS):
+            fighters += s.e_alive[i] and s.e_kind[i] == FIGHTER
+        if fighters < s.drill[0]:
+            y = s.core[0] + np.random.randint(-SPORE_RADIUS, SPORE_RADIUS + 1)
+            x = s.core[1] + np.random.randint(-SPORE_RADIUS, SPORE_RADIUS + 1)
+            if _open_for_egg(s, y, x):
+                _add_egg(s, FIGHTER, y, x, SPORE_TICKS, 0)
+
+    if pop >= OUTPOST_HIVE_SIZE:
+        s.clock[OUTPOSTS_ON] = 1
+    if s.clock[GUARDIANS_ON] == 0 and s.counters[KILLED_STALKERS] >= GUARDIANS_AFTER and pressure(s) > 0:
+        s.clock[GUARDIANS_ON] = 1
+        for i in range(GUARDED_BLOOMS):
+            _settle_guardian(s, i)
 
     if s.clock[STALKERS_ON] == 0:
-        s.clock[STABLE] = s.clock[STABLE] + 1 if pop >= STALKER_HIVE_SIZE else 0
+        s.clock[STABLE] = s.clock[STABLE] + 1 if (
+            pop >= STALKER_HIVE_SIZE and s.counters[DELIVERIES] >= STALKER_DELIVERIES) else 0
         if s.clock[STABLE] >= STALKER_PATIENCE:
             s.clock[STALKERS_ON] = 1
             immigrate(s, STALKER, 5)
@@ -807,7 +1351,7 @@ def _share_rewards(s, acted, reward):
             reward[i] = (1 - REWARD_SHARING) * reward[i] + REWARD_SHARING * around / others
 
 
-@njit(cache=True)
+@njit(cache=True, nogil=True)
 def step(s, actions, signals, reward, done):
     """Advance one tick. Fills reward/done for every unit that was alive at the start."""
     s.events[0, 0] = 0
@@ -825,26 +1369,21 @@ def step(s, actions, signals, reward, done):
         if not s.u_alive[i] or not acted[i]:
             continue
         s.u_age[i] += 1
-        s.u_hp[i] = min(1.0, s.u_hp[i] + UNIT_REGEN)
+        s.u_hp[i] = min(UNIT_HP[s.u_kind[i]], s.u_hp[i] + UNIT_REGEN)
+        if s.u_age[i] <= JUDGE_TICKS:
+            _credit(s, s.u_brood[i], LIFE_VALUE / JUDGE_TICKS)
         if s.u_energy[i] <= 0:
+            if s.u_age[i] <= JUDGE_TICKS:
+                _credit(s, s.u_brood[i], -STARVE_LOSS)
             _kill_unit(s, i, reward, done, STARVED)
-        elif s.u_energy[i] >= BIRTH_ENERGY:
-            start = np.random.randint(4)
-            for n in range(4):
-                dy, dx = _direction((start + n) % 4)
-                y, x = s.u_y[i] + dy, s.u_x[i] + dx
-                if _free(s, y, x):
-                    if _place_unit(s, acted, y, x, NEWBORN_ENERGY):
-                        s.u_energy[i] -= NEWBORN_ENERGY
-                        reward[i] += REWARD_BIRTH
-                        s.counters[BORN] += 1
-                        _event(s, SPLIT, i + 1, s.occ[y, x], s.u_y[i], s.u_x[i], y, x)
-                    break
 
     _share_rewards(s, acted, reward)
+    _brood_lives(s, acted)
+    _outposts_live(s)
     _land_lives(s)
     _pheromones_drift(s)
-    _arrivals(s, acted)
+    _blooms_drift(s)
+    _arrivals(s)
     s.clock[TICK] += 1
     update_weather(s)
 
@@ -855,6 +1394,21 @@ def step(s, actions, signals, reward, done):
 
 
 @njit(cache=True)
+def _within_reach(s, i):
+    """Is there anything to eat, to bite, or to pick up right here?"""
+    y, x, kind = s.u_y[i], s.u_x[i], s.u_kind[i]
+    ground = s.meat[y, x] if kind == FIGHTER else s.food[y, x]
+    eat = s.u_energy[i] < MAX_ENERGY - 0.02 and (
+        ground > 0.01 or (s.store[0] > RESERVE + 0.01 and _at_nest(s, y, x)))
+    gather = kind == WORKER and s.u_cargo[i] < CARGO - 0.01 and max(s.food[y, x], s.meat[y, x]) > 0.01
+    attack = False
+    for yy in range(max(0, y - 1), min(SIZE, y + 2)):
+        for xx in range(max(0, x - 1), min(SIZE, x + 2)):
+            attack |= s.occ[yy, xx] < 0
+    return eat, attack, gather
+
+
+@njit(cache=True, nogil=True)
 def observe(s, maps, stats):
     """Paint the whole world into byte maps; each unit later sees only its own window.
 
@@ -873,9 +1427,13 @@ def observe(s, maps, stats):
             maps[2, py, px] = int(min(1.0, s.meat[y, x]) * 255)
             for c in range(PHEROMONES):
                 maps[9 + c, py, px] = int(min(1.0, s.pher[c, y, x]) * 255)
+            if s.egg[y, x] > 0:
+                maps[EGG_CHANNEL, py, px] = 255
             o = s.occ[y, x]
             if o > 0:
                 maps[3, py, px] = 255
+                if s.u_kind[o - 1] == FIGHTER:
+                    maps[FIGHTER_CHANNEL, py, px] = 255
                 maps[4, py, px] = int(min(1.0, max(0.0, s.u_energy[o - 1] / MAX_ENERGY)) * 255)
             elif o < 0:
                 j = -o - 1
@@ -884,13 +1442,17 @@ def observe(s, maps, stats):
                 maps[7, py, px] = 128 + 100 * s.c_dy[j]
                 maps[8, py, px] = 128 + 100 * s.c_dx[j]
 
+    for n in range(MAX_NODES):
+        if s.n_alive[n]:
+            maps[NEST_CHANNEL, s.n_y[n] + VIEW, s.n_x[n] + VIEW] = 255
+
     pop = s.u_alive.sum() / MAX_UNITS
     angle = 2 * np.pi * s.clock[TICK] / YEAR
     for i in range(MAX_UNITS):
         if not s.u_alive[i]:
             continue
-        dy, dx = s.core[0] - s.u_y[i], s.core[1] - s.u_x[i]
-        dist = np.sqrt(dy * dy + dx * dx)
+        home, dist = nearest_node(s, s.u_y[i], s.u_x[i])
+        dy, dx = s.n_y[home] - s.u_y[i], s.n_x[home] - s.u_x[i]
         stats[i, 0] = s.u_energy[i]
         stats[i, 1] = s.u_hp[i]
         stats[i, 2] = np.sin(angle)
@@ -901,11 +1463,23 @@ def observe(s, maps, stats):
         stats[i, 7] = dist / SIZE
         stats[i, 8] = s.food[s.u_y[i], s.u_x[i]]
         stats[i, 9] = min(1.0, s.meat[s.u_y[i], s.u_x[i]])
+        stats[i, 10] = s.u_cargo[i]
+        stats[i, 11] = s.u_kind[i]
+        stats[i, 12] = s.store[0] / STORE_CAP
+        stats[i, CAN_EAT], stats[i, CAN_ATTACK], stats[i, CAN_GATHER] = _within_reach(s, i)
 
 
 # ---------------------------------------------------------------------------
 # God tools
 # ---------------------------------------------------------------------------
+
+
+@njit(cache=True)
+def _on_node(s, y, x):
+    for n in range(MAX_NODES):
+        if s.n_alive[n] and s.n_y[n] == y and s.n_x[n] == x:
+            return True
+    return False
 
 
 @njit(cache=True)
@@ -922,7 +1496,7 @@ def paint(s, y, x, radius, what):
                 if s.terrain[yy, xx] != LAND:
                     s.terrain[yy, xx] = LAND
                     s.fertility[yy, xx] = max(s.fertility[yy, xx], 0.3)
-            elif s.occ[yy, xx] == 0 and not (yy == s.core[0] and xx == s.core[1]):
+            elif s.occ[yy, xx] == 0 and s.egg[yy, xx] == 0 and not _on_node(s, yy, xx):
                 s.terrain[yy, xx] = WALL if what == 1 else WATER
                 s.food[yy, xx] = 0
                 s.meat[yy, xx] = 0
@@ -934,12 +1508,24 @@ def smite(s, y, x, radius, reward, done):
     s.events[0, 0] = 0
     for yy in range(max(0, y - radius), min(SIZE, y + radius + 1)):
         for xx in range(max(0, x - radius), min(SIZE, x + radius + 1)):
+            if s.egg[yy, xx] > 0:
+                _remove_egg(s, s.egg[yy, xx] - 1)
+            for n in range(1, MAX_NODES):
+                if s.n_alive[n] and s.n_y[n] == yy and s.n_x[n] == xx:
+                    _lose_outpost(s, n)
             o = s.occ[yy, xx]
             if o > 0:
                 _kill_unit(s, o - 1, reward, done, SMITTEN)
             elif o < 0:
                 _event(s, LIGHTNING, 0, o, yy, xx, yy, xx, s.c_kind[-o - 1])
                 kill_critter(s, -o - 1)
+
+
+def make_sparring(s, fighters):
+    """Turn a dream into a training ground: predators from the start, and fighters to meet them."""
+    s.drill[0] = fighters
+    s.clock[STALKERS_ON] = s.clock[GUARDIANS_ON] = 1
+    immigrate(s, STALKER, 6)
 
 
 def toggle_drought(s):

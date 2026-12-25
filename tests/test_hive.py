@@ -16,21 +16,54 @@ def check_bodies(s):
         assert s.occ[s.c_y[i], s.c_x[i]] == -(i + 1)
     assert (s.occ > 0).sum() == s.u_alive.sum()
     assert (s.occ < 0).sum() == (s.c_kind > 0).sum()
+    for i in np.flatnonzero(s.e_alive):
+        assert s.egg[s.e_y[i], s.e_x[i]] == i + 1
+        assert s.terrain[s.e_y[i], s.e_x[i]] == w.LAND
+    assert (s.egg > 0).sum() == s.e_alive.sum()
+
+
+def empty_field(seed=5):
+    """A bare island: all land, no food, nobody home but the Overmind."""
+    s = w.new_world(seed)
+    s.u_alive[:] = False
+    s.c_kind[:] = s.occ[:] = 0
+    s.terrain[:] = w.LAND
+    s.food[:] = s.meat[:] = 0
+    s.store[0] = 0
+    s.counters[:] = 0
+    return s
+
+
+def act(s, i, action):
+    reward = np.zeros(w.MAX_UNITS, np.float32)
+    w._unit_act(s, i, action, 0, reward)
+    return reward[i]
 
 
 @pytest.fixture
 def hive():
-    return Hive(3)
+    return Hive(3, dreams=1)
 
 
 def test_world_stays_consistent_under_chaos():
     s, rng = w.new_world(4), np.random.default_rng(4)
     reward, done = np.zeros(w.MAX_UNITS, np.float32), np.zeros(w.MAX_UNITS, np.bool_)
-    w.immigrate(s, w.STALKER, 20)
+    w.immigrate(s, w.STALKER, 15)
+    s.clock[w.STALKERS_ON] = s.clock[w.GUARDIANS_ON] = s.clock[w.OUTPOSTS_ON] = 1
+    s.clock[w.TICK] = 2000
+    everywhere = np.ones((w.SIZE, w.SIZE), np.bool_)
+    for i in range(w.GUARDED_BLOOMS):
+        w._settle_guardian(s, i)
     for t in range(3000):
         if t % 50 == 0:
             y, x = rng.integers(0, w.SIZE, 2)
             w.paint(s, int(y), int(x), 2, int(rng.integers(4)))
+        if t % 8 == 0:
+            s.store[0] = max(s.store[0], 12)
+            choices = np.argwhere(w.lay_options(s, everywhere, 8))
+            if len(choices):
+                kind, y, x = map(int, choices[rng.integers(len(choices))])
+                w.lay(s, kind, y, x, 8, everywhere, t // 8 + 1)
         before = s.u_alive.copy()
         actions, signals = rng.integers(0, w.N_ACTIONS, w.MAX_UNITS), rng.integers(0, w.N_SIGNALS, w.MAX_UNITS)
         w.step(s, actions, signals, reward, done)
@@ -38,7 +71,8 @@ def test_world_stays_consistent_under_chaos():
         assert not (done & s.u_alive).any()
         assert np.isfinite(reward).all()
     check_bodies(s)
-    assert s.food.min() >= 0
+    assert s.food.min() >= 0 and s.store[0] >= 0
+    assert s.counters[w.FOUNDED_OUTPOSTS] and s.counters[w.LAID_FIGHTERS] and s.counters[w.HATCHED]
 
 
 def test_hive_never_goes_extinct(hive):
@@ -46,40 +80,52 @@ def test_hive_never_goes_extinct(hive):
     hive.tick()
     hive.smite(w.SIZE // 2, w.SIZE // 2, w.SIZE)
     assert hive.world.u_alive.sum() == 0
-    for _ in range(80):
+    for _ in range(300):
         hive.tick()
     assert hive.world.u_alive.sum() > w.SPORE_FLOOR // 2
 
 
-def test_overmind_is_neutral_at_birth(hive):
+def test_a_newborn_overmind_gives_no_orders_but_can_be_heard(hive):
     windows = torch.randint(0, 255, (8, w.N_CHANNELS, 11, 11), dtype=torch.uint8, device=hive.device)
     stats = torch.rand(8, w.N_STATS, device=hive.device)
     quiet = hive.brain(windows, stats, torch.zeros(8, b.MESSAGES, device=hive.device))
     loud = hive.brain(windows, stats, torch.cat((torch.ones(8, b.MOODS, device=hive.device),
                                                torch.zeros(8, w.N_ACTIONS, device=hive.device)), 1))
-    for q, l in zip(quiet, loud):
-        assert torch.equal(q, l)
-    assert torch.count_nonzero(hive.brain.overmind(hive.view)[:, b.MOODS:]) == 0
+    assert not torch.equal(quiet[2], loud[2])  # drones that couldn't hear would never teach it to speak
+    assert (quiet[0] - loud[0]).abs().max() < 0.05
+    raw, _, _ = hive.brain.overmind(torch.randn_like(hive.view)[None], hive.recall)
+    assert torch.count_nonzero(raw[:, b.MOODS:]) == 0
 
 
 @pytest.mark.parametrize("overmind_on", [True, False])
 def test_learner_remembers_exactly_what_drones_saw(hive, monkeypatch, overmind_on):
     """Replaying a rollout with an unchanged brain must give back the same probabilities."""
+    precision = torch.get_float32_matmul_precision()
+    monkeypatch.setattr(torch.backends.cudnn, "allow_tf32", False)
+    torch.set_float32_matmul_precision("highest")  # leave no rounding to hide a real mistake
     torch.nn.init.normal_(hive.brain.film.weight, std=0.1)  # make moods matter
     torch.nn.init.normal_(hive.brain.overmind.direct.weight, std=0.1)
     torch.nn.init.normal_(hive.brain.overmind.appeal.weight, std=0.1)
     hive.set_overmind(overmind_on)
     monkeypatch.setattr(hive, "_learn_one", lambda: hive.lessons.clear())
+    assert hive.learning
+    hive.recall.normal_()  # the rollout must start from the right memories, too
     while hive.rounds == 0:
         hive.tick()
     with torch.no_grad():
-        t = hive.sample_t
+        t, world, m = hive.sample_t, hive.sample_u // w.MAX_UNITS, hive.studying
+        assert set(world.tolist()) == {0, 1}
         stats, pos, choice, old_logp, _, _ = hive.sample
-        moods = b.mood_at(hive._voice(hive.brain.overmind(hive.studying.views)), t // b.THOUGHT_EVERY, pos)
-        act, sig, _ = hive.brain(hive._windows(hive.studying.maps, pos, t), stats, moods)
+        raw, _, _ = hive.brain.overmind(m.views, m.recall)
+        assert bool(m.scatter.any()) == overmind_on
+        if overmind_on:
+            assert torch.allclose(raw + m.scatter.flatten(0, 1), m.said.flatten(0, 1), atol=1e-4)
+        moods = b.mood_at(hive._voice(raw + m.scatter.flatten(0, 1)), t // b.THOUGHT_EVERY * 2 + world, pos)
+        act, sig, _ = hive.brain(hive._windows(m.maps.flatten(0, 1), t * 2 + world, pos), stats, moods)
         logp = act.gather(1, choice[:, :1])[:, 0] + sig.gather(1, choice[:, 1:])[:, 0]
+    torch.set_float32_matmul_precision(precision)
     assert len(t) > 1000
-    assert (logp - old_logp).abs().max() < 1e-3
+    assert (logp - old_logp).abs().max() < 1e-4
 
 
 def test_smite_ends_the_story(hive):
@@ -92,57 +138,189 @@ def test_smite_ends_the_story(hive):
 
 
 def test_save_and_load(hive, tmp_path):
-    w.set_challenge(hive.world, w.TEMPEST)
+    hive.set_challenge(w.TEMPEST)
     for _ in range(150):
         hive.tick()
     hive.save(tmp_path / "x.pt")
-    other = Hive(99)
+    other = Hive(99, dreams=1)
     other.load(tmp_path / "x.pt")
     assert np.array_equal(other.world.food, hive.world.food)
     assert other.world.clock[w.TICK] == 150
     assert other.world.challenge[0] == w.TEMPEST
     for p, q in zip(other.brain.parameters(), hive.brain.parameters()):
         assert torch.equal(p, q)
+    assert torch.equal(other.recall, hive.recall) and other.broods == hive.broods
+    assert np.array_equal(other.worlds[1].food, hive.worlds[1].food)
     for _ in range(70):
         other.tick()
     check_bodies(other.world)
 
 
 def test_weather_changes_food_and_energy_and_can_be_disabled():
-    s = w.new_world(4)
+    s = empty_field()
     s.clock[w.TICK] = 2000
+    s.blooms[:, 0], s.blooms[:, 1], s.blooms[:, 4], s.blooms[:, 5] = 64, 30, 500, 2000
     w.set_challenge(s, w.TEMPEST)
-    y = 64
-    wet = int(np.argmax(s.weather[0, y]))
-    assert s.weather[1, y, wet] == 1
-    s.terrain[y, :] = w.LAND
-    s.food[y, :] = 0.3
-    s.fertility[y, :] = 1
+    assert s.weather[0, 64, 30] == 1 and s.weather[0, 64, 100] == 0
+    assert s.weather[1, 64, 0] == 1
+    s.food[:] = 0.3
+    s.fertility[:] = 1
     w._land_lives(s)
-    assert s.food[y, wet] > s.food[y, 0]
-    s.u_y[0], s.u_x[0] = y, wet
-    reward = np.zeros(w.MAX_UNITS, np.float32)
+    assert s.food[64, 30] > s.food[64, 100]
+    assert w.seed_drone(s, 64, 100)
     initial = s.u_energy[0]
-    w._unit_act(s, 0, w.ATTACK, 0, reward)
+    act(s, 0, w.ATTACK)
     assert initial - s.u_energy[0] == pytest.approx(w.UNIT_UPKEEP + w.ATTACK_COST + w.STORM_COST, abs=1e-6)
-    s.clock[w.TICK] += 1000
-    w.update_weather(s)
-    assert s.weather[0, y, wet] == 0
     w.set_challenge(s, w.CLASSIC)
     assert not s.weather.any()
 
 
-def test_weather_reports_and_impact_use_only_live_inputs(hive):
+def test_blooms_are_not_on_a_schedule():
+    """Two worlds with the same map and clock must still get different weather."""
+    a, b_ = w.new_world(4), w.new_world(4)
+    reward, done, idle = np.zeros(w.MAX_UNITS, np.float32), np.zeros(w.MAX_UNITS, np.bool_), np.zeros(w.MAX_UNITS, np.int64)
+    for s, seed in ((a, 1), (b_, 2)):
+        w.seed_rng(seed)
+        s.clock[w.TICK] = 2000
+        for _ in range(3000):
+            w.step(s, idle, idle, reward, done)
+    assert np.abs(a.weather - b_.weather).max() > 0.5
+
+
+def test_haul_store_lay_and_hatch():
+    s = empty_field()
+    y, x = map(int, s.core)
+    assert w.seed_drone(s, y, x + 4)
+    s.food[y, x + 4] = 1.0
+    s.u_brood[0] = 7
+    for _ in range(4):
+        assert act(s, 0, w.GATHER) > 0
+    assert s.u_cargo[0] == pytest.approx(w.CARGO) and s.store[0] == 0
+    there = act(s, 0, w.LEFT)
+    back = act(s, 0, w.RIGHT)
+    assert there > 0 and there + back == pytest.approx(0, abs=1e-6)  # pacing earns nothing
+    act(s, 0, w.LEFT)
+    assert act(s, 0, w.LEFT) >= w.REWARD_DELIVER * w.CARGO
+    assert s.u_cargo[0] == 0 and s.store[0] == pytest.approx(w.CARGO)
+    assert s.ledger[7, 0] == pytest.approx(w.CARGO)  # and its clutch gets the credit
+
+    s.store[0] = 10
+    seen = np.ones((w.SIZE, w.SIZE), np.bool_)
+    assert w.lay(s, w.WORKER, y // 8, x // 8, 8, seen, 9) == w.CLUTCH
+    assert 10 - s.store[0] == pytest.approx(s.ledger[9, 1]) and s.ledger[9, 1] >= w.CLUTCH
+    acted = np.zeros(w.MAX_UNITS, np.bool_)
+    for _ in range(100):
+        w._brood_lives(s, acted)
+    assert s.counters[w.HATCHED] == 0  # incubation takes time
+    for _ in range(200):
+        w._brood_lives(s, acted)
+    assert s.counters[w.HATCHED] == w.CLUTCH and (s.u_brood[s.u_alive] == 9).sum() == w.CLUTCH
+    check_bodies(s)
+
+
+def test_crowding_and_distance_make_placement_matter():
+    s = empty_field()
+    y, x = map(int, s.core)
+    assert w.egg_cost(s, w.WORKER, y, (x + 40) % w.SIZE) > 1.5 * w.egg_cost(s, w.WORKER, y, x)
+    w._add_egg(s, w.WORKER, 5, 5, 150.0, 0)
+    for k in range(9):
+        w._add_egg(s, w.WORKER, 50 + k // 3, 50 + k % 3, 150.0, 0)
+    w._brood_lives(s, np.zeros(w.MAX_UNITS, np.bool_))
+    assert s.e_left[0] < s.e_left[1]
+
+
+def test_fighters_live_on_meat_and_win_in_groups():
+    s = empty_field()
+    assert w.seed_drone(s, 10, 10, w.FIGHTER)
+    s.food[10, 10] = 1
+    s.u_energy[0] = 0.5
+    s.store[0] = 20
+    assert act(s, 0, w.EAT) == 0 and act(s, 0, w.GATHER) == 0  # can't graze, and home is far
+    s.meat[10, 10] = 1
+    assert act(s, 0, w.EAT) > 0
+
+    def survivors(count):
+        s = empty_field()
+        s.blooms[0, 0], s.blooms[0, 1] = 60, 60
+        assert w.place_critter(s, w.GUARDIAN, 60, 60, 0.6, 6.0, 1.0, 1.0)
+        for k in range(count):
+            assert w.seed_drone(s, 59 + k // 3 * 2, 59 + k % 3, w.FIGHTER)
+        r, d = np.zeros(w.MAX_UNITS, np.float32), np.zeros(w.MAX_UNITS, np.bool_)
+        for _ in range(60):
+            for i in np.flatnonzero(s.u_alive):
+                w._unit_act(s, i, w.ATTACK, 0, r)
+            if s.c_kind[0]:
+                w._guardian_act(s, 0, r, d)
+        return s.u_alive.sum(), s.c_kind[0] == w.NONE
+
+    w.seed_rng(0)
+    alone = [survivors(1) for _ in range(20)]
+    pack = [survivors(4) for _ in range(20)]
+    assert sum(won for _, won in alone) < 5
+    assert sum(won for _, won in pack) == 20 and np.mean([left for left, _ in pack]) > 3
+
+
+def test_outposts_extend_the_hive_and_wither_unpaid():
+    s = empty_field()
+    s.store[0] = 20
+    s.clock[w.OUTPOSTS_ON] = 1
+    seen = np.ones((w.SIZE, w.SIZE), np.bool_)
+    options = w.lay_options(s, seen, 8)
+    home = tuple(int(c) // 8 for c in s.core)
+    assert options[w.WORKER][home] and not options[w.OUTPOST][home]
+    assert not options[w.FIGHTER].any()  # locked until stalkers find the hive
+    ry, rx = map(int, np.argwhere(options[w.OUTPOST])[0])
+    assert w.lay(s, w.OUTPOST, ry, rx, 8, seen, 3) == 1
+    for _ in range(310):
+        w._brood_lives(s, np.zeros(w.MAX_UNITS, np.bool_))
+    assert s.n_alive.sum() == 2
+    ny, nx = int(s.n_y[1]), int(s.n_x[1])
+    assert w.seed_drone(s, ny, nx)
+    s.u_cargo[0], before = 1.0, s.store[0]
+    act(s, 0, w.EAT)
+    assert s.store[0] > before and s.ledger[3, 0] > 0
+    s.store[0] = 0
+    for _ in range(250):
+        w._outposts_live(s)
+    assert s.n_alive.sum() == 1 and s.counters[w.LOST_OUTPOSTS] == 1
+
+
+def test_laying_decisions_are_judged_and_learned(hive):
+    """Only legal choices are made, and a clutch's payback reaches the laying heads."""
+    mind = hive.brain.overmind
+    before = [p.clone() for p in (*mind.where.parameters(), mind.recall.weight_hh_l0)]
+    for _ in range(b.LEADUP + 90):
+        for s in hive.worlds:
+            s.store[0] = 20
+        for _ in range(b.THOUGHT_EVERY):
+            hive.tick()
+    decisions = [d for pending in hive.pending for d in pending]
+    assert decisions and all(d["may_wait"] if d["kind"] == b.WAIT else d["legal"][d["kind"], d["region"]]
+                             for d in decisions)
+    for s in hive.worlds:
+        s.clock[w.TICK] += b.JUDGE_AFTER
+    rounds = hive.brood_rounds
+    hive._judge()
+    assert hive.brood_rounds == rounds + 1 and not hive.judged
+    while hive.laying_lessons:
+        hive._learn_one_clutch()
+    assert not torch.equal(mind.where.weight, before[0])
+    assert not torch.equal(mind.recall.weight_hh_l0, before[2])  # memory learns from eggs as well
+
+
+def test_overmind_only_sees_where_the_hive_is(hive):
     s = hive.world
-    s.clock[w.TICK] = 2000
-    w.set_challenge(s, w.TEMPEST)
     s.u_alive[:] = False
     s.occ[:] = 0
+    s.clock[w.TICK] = 2000
+    s.blooms[:, 0], s.blooms[:, 1], s.blooms[:, 4], s.blooms[:, 5] = 64, 64, 500, 2000
+    hive.set_challenge(w.TEMPEST)
     s.terrain[64, 64] = w.LAND
     assert w.seed_drone(s, 64, 64)
     hive.tick()
-    assert hive.view[0, -1, 8, 8] > 0
-    assert hive.view[0, -1, 8, 1] == 0  # storm present, nobody there
+    storm = b.KNOWN + 1
+    assert hive.view[0, storm, 8, 8] > 0
+    assert hive.view[0, storm, 8, 1] == 0  # storm present, nobody there
     hive.moods[:, b.MOODS + w.LEFT] = 1
     ids, live, quiet = hive.compare_actions()
     assert len(ids) and (live[:, w.LEFT] > quiet[:, w.LEFT]).all()
@@ -151,27 +329,207 @@ def test_weather_reports_and_impact_use_only_live_inputs(hive):
     assert np.allclose(live, quiet) and s.clock[w.TICK] == 2001
 
 
-def test_original_save_keeps_film_and_adam_moments(hive, tmp_path):
+def test_old_saves_are_refused_not_mangled(hive, tmp_path):
+    path = tmp_path / "old.pt"
+    torch.save({"brain": {}, "rounds": 1}, path)
+    assert b.save_version(path) == 1
+    with pytest.raises(ValueError):
+        hive.load(path)
+
+
+def test_only_useful_actions_are_offered(hive):
+    s = hive.world
+    s.u_alive[:] = False
+    s.c_kind[:] = s.occ[:] = 0
+    s.terrain[:] = w.LAND
+    s.food[:] = s.meat[:] = 0
+    y, x = 20, 20
+    assert w.seed_drone(s, y, x)
+    p = hive.explain(0)[0]
+    assert p[w.EAT] == p[w.ATTACK] == p[w.GATHER] == 0 and min(p[w.UP:w.RIGHT + 1]) > 0
+    s.food[y, x] = 1
+    assert w.place_wild_critter(s, w.STALKER, y + 1, x)
+    assert min(hive.explain(0)[0]) > 0
+    s.u_kind[0] = w.FIGHTER  # fighters neither graze nor haul
+    p = hive.explain(0)[0]
+    assert p[w.EAT] == p[w.GATHER] == 0 and p[w.ATTACK] > 0
+
+
+def test_guards_are_thanked_only_when_they_made_the_difference():
+    def scene(fighter, helpers, hungry=True):
+        s = empty_field()
+        w._add_egg(s, w.WORKER, 20, 20, 150.0, 5)
+        assert w.place_critter(s, w.STALKER, 20, 24, 1.0, 8.0, 0.0, 0.5 if hungry else 1.3)
+        for y, x in ((19, 18), (21, 18), (20, 17))[:helpers]:
+            assert w.seed_drone(s, y, x)
+        if fighter:
+            assert w.seed_drone(s, 20, 18, w.FIGHTER)
+            s.u_brood[np.flatnonzero(s.u_kind)[0]] = 9
+        r = np.zeros(w.MAX_UNITS, np.float32)
+        w._stalker_act(s, 0, r, np.zeros(w.MAX_UNITS, np.bool_))
+        return s.ledger[9, 0], r.sum()
+
+    value, felt = scene(True, 1)
+    assert value == pytest.approx(w.GUARD_VALUE) and felt == pytest.approx(w.REWARD_GUARD)
+    assert scene(True, 1, hungry=False) == (0, 0)  # no threat, no thanks
+    assert scene(True, 3) == (0, 0)  # the workers alone were enough
+    assert scene(False, 3) == (0, 0)
+
+
+def test_a_dead_clutch_is_judged_at_once(hive):
+    s = hive.world
+    for _ in range(b.LEADUP + 40):
+        s.store[0] = 20
+        for _ in range(b.THOUGHT_EVERY):
+            hive.tick()
+    laid = [d for d in hive.pending[0] if d["kind"] != b.WAIT]
+    waits = len(hive.saving[0])  # these still hope for a clutch
+    assert laid and w.living_broods(s)[laid[0]["brood"]]
+    for i in np.flatnonzero(s.e_alive):
+        w._remove_egg(s, i)
+    s.u_brood[:] = s.n_brood[:] = 0
+    judged = len(hive.judged)
+    hive.brood_rounds = 0
+    hive._judge()
+    assert len(hive.pending[0]) == waits
+    assert hive.brood_rounds == 1 or len(hive.judged) - judged >= len(laid) - 1
+
+
+def test_starving_young_costs_the_clutch():
+    s = empty_field()
+    for k, energy in enumerate((0.001, 0.5)):
+        assert w.seed_drone(s, 20, 20 + 5 * k)
+        s.u_brood[k], s.u_energy[k] = k + 1, energy
+    idle = np.zeros(w.MAX_UNITS, np.int64)
+    w.step(s, idle, idle, np.zeros(w.MAX_UNITS, np.float32), np.zeros(w.MAX_UNITS, np.bool_))
+    assert not s.u_alive[0] and s.u_alive[1]
+    assert s.ledger[1, 0] < -0.9 * w.STARVE_LOSS and s.ledger[2, 0] > 0
+
+
+def test_looped_thinking_stays_steady_and_uses_every_part():
+    thinker = b.LoopedThinker()
+    x = torch.randn(2, b.TOKENS, b.WIDTH)
+    start = thinker.gather(1, [x, 3 * x], [thinker.key(x)] * 2)
+    assert torch.allclose(start, 2 * x, atol=1e-5)  # a newborn weighs every pass equally
+    thinker(100 * x).square().mean().backward()
+    assert all(p.grad is not None and torch.isfinite(p.grad).all() for p in thinker.parameters())
+    assert thinker.queries.grad[1:].abs().sum() > 0
+
+
+def test_forecasts_feed_the_next_thought(hive):
+    for _ in range(3 * b.THOUGHT_EVERY):
+        hive.tick()
+    told, wrong = hive.forecast.copy(), hive.surprise.copy()
+    for _ in range(b.THOUGHT_EVERY):
+        hive.tick()
+    channels = hive.view[:, b.KNOWN + 2 + 9:b.KNOWN + 2 + 13, 0, 0].cpu().numpy()
+    assert np.allclose(channels, np.concatenate([told, wrong], 1), atol=1e-4)
+    assert int(hive.seer.written) == 4
+
+
+def test_seer_learns_to_see_winter_coming():
+    """In a world that empties every winter, summer must come to look ominous."""
+    torch.manual_seed(0)
+    seer = b.Seer(2)
+    year = w.YEAR // b.THOUGHT_EVERY
+
+    def moment(k):
+        phase = 2 * np.pi * (k % year) / year
+        senses = np.zeros((2, seer.SENSES))
+        senses[:, 0], senses[:, 1] = np.sin(phase), np.cos(phase)
+        return senses, np.full(2, 2.0 if k % year < year // 2 else 0.4)
+
+    lived = moment(0)[1]
+    for k in range(4 * year):
+        senses, now = moment(k)
+        seer.forecast(senses, lived)
+        lived = now
+        if k % 8 == 0:
+            seer.study()
+    seen = {k: seer.net(torch.from_numpy(moment(k)[0]).float())[0, 0].item() for k in (0, year // 2 - 5, year - 5)}
+    assert seen[year // 2 - 5] < 1.0 < 1.4 < seen[0]  # crowded now, but it knows
+    assert seen[year - 5] > 1.2  # and hope in the depth of winter
+
+
+def test_hindsight_blames_choices_made_before_a_collapse(hive):
+    calm = np.full((2, 2), 1.0)
+    for lived, now in ((1.0, calm), (1.0, calm), (0.2, calm * [0.3, 0.6]), (0.2, calm * [0.2, 0.5])):
+        hive._foresee(now, np.array([lived, 1.0]))
+    assert hive._hindsight(0, 0) < -0.3  # the choice made while all looked well gets the bill
+    assert hive._hindsight(1, 0) < -0.3 and hive._hindsight(0, 2) < 0
+    assert hive._hindsight(0, 3) == pytest.approx(0)
+    assert (hive.surprise[0] < 0).all()
+
+
+def test_a_loud_shared_thought_cannot_drown_the_regions():
+    """The failure that once made a hive place its eggs at random."""
+    mind = b.Overmind()
+    views = torch.randn(1, 2, b.OVERMIND_CHANNELS, b.REGIONS, b.REGIONS)
+    torch.nn.init.normal_(mind.where.weight)
+    shout = torch.randn(1, 1, b.RECALL) * 100  # every region remembers the same loud thing
+    spread = []
+    for recall in (torch.zeros(2, b.TOKENS, b.RECALL), shout.expand(2, b.TOKENS, -1)):
+        _, (_, where, _), _ = mind(views, recall)
+        spread.append(where.std(-1).mean().item())
+    assert spread[1] > 0.5 * spread[0]
+
+
+def verdict(hive, kind, tick, brood=0):
+    return {"tick": tick, "thought": 0, "world": 0, "brood": brood, "kind": kind}
+
+
+def test_waiting_is_worth_what_the_savings_later_earned(hive, monkeypatch):
+    monkeypatch.setattr(b, "BROOD_BATCH", 10**9)
     hive.tick()
-    hive.brain.film.weight.grad = torch.ones_like(hive.brain.film.weight)
-    hive.optimizer.step()
-    path = tmp_path / "original.pt"
-    hive.save(path)
-    data = torch.load(path, map_location="cpu", weights_only=True)
-    for key in ("weather", "challenge"):
-        del data["world"][key]
-    for key in list(data["brain"]):
-        if key.startswith(("overmind.project.", "overmind.strategy.", "overmind.direct.", "overmind.appeal.")):
-            del data["brain"][key]
-    opt = data["optimizer"]
-    opt["param_groups"][0]["params"] = list(range(len(data["brain"])))
-    opt["state"] = {len(data["brain"]) - 1: next(iter(opt["state"].values()))}
-    torch.save(data, path)
-    new = Hive(5)
-    assert new.load(path)
-    for k, v in data["brain"].items():
-        assert torch.equal(new.brain.state_dict()[k].cpu(), v)
-    assert torch.equal(new.optimizer.state[new.brain.film.weight]["exp_avg"],
-                       hive.optimizer.state[hive.brain.film.weight]["exp_avg"])
-    new.tick()
-    assert not new.moods[:, b.MOODS:].any()
+    s = hive.world
+    s.clock[w.TICK] = 5000
+    early, late = verdict(hive, b.WAIT, 3000), verdict(hive, b.WAIT, 4000)
+    clutch = verdict(hive, w.WORKER, 4000, brood=9)
+    clutch["savers"] = [early, late]
+    s.ledger[9] = 6.0, 2.0
+    hive.pending[0].extend((early, late, clutch))
+    hive._judge()
+    assert clutch["outcome"] == pytest.approx(2) and late["outcome"] == pytest.approx(2)
+    assert early["outcome"] == pytest.approx(3 * b.HASTE - 1)  # a delay costs a little, nothing more
+    assert not hive.pending[0]
+
+
+def test_it_cannot_starve_the_hive_of_eggs_forever(hive, monkeypatch):
+    s, layings = hive.world, []
+    monkeypatch.setattr(hive, "_place", lambda k, *_: layings.append((k, int(s.clock[w.TICK]))))
+    with torch.no_grad():
+        hive.brain.overmind.what.bias[b.WAIT] = 50  # it would starve itself, given the choice
+    for _ in range(20):
+        s.store[0] = w.STORE_CAP
+        hive.tick()
+    assert not any(k == 0 for k, _ in layings)
+    hive.last_laid[0] = s.clock[w.TICK] - b.LONGEST_FAST
+    for _ in range(20):
+        s.store[0] = w.STORE_CAP
+        hive.tick()
+    assert any(k == 0 for k, _ in layings)
+
+
+def test_regions_get_credit_from_the_drones_that_listened():
+    pos = torch.tensor([[20, 20], [100, 60]])
+    thought = torch.tensor([0, 1])
+    credit, listeners = b.credit_regions(torch.tensor([2.0, -1.0]), thought, pos, 2)
+    assert credit.sum((1, 2)).tolist() == pytest.approx([2, -1]) and listeners.sum().item() == pytest.approx(2)
+    # Exactly the weights the drones listened with.
+    moods = torch.randn(2, 1, b.REGIONS, b.REGIONS)
+    heard = b.mood_at(moods, thought, pos)[:, 0]
+    assert (moods[:, 0] * credit).sum((1, 2)).tolist() == pytest.approx((heard * torch.tensor([2.0, -1.0])).tolist(), abs=1e-5)
+
+
+def test_the_voice_learns_from_trials(hive, monkeypatch):
+    """If drones do better wherever one message is pushed up, the Overmind should say more of it."""
+    monkeypatch.setattr(hive, "_learn_one", lambda: hive.lessons.clear())
+    while hive.rounds == 0:
+        hive.tick()
+    m, group = hive.studying, torch.arange(2, device=hive.device)
+    hive.listened[:] = True
+    hive.voice_credit = m.scatter.flatten(0, 1)[:, b.MOODS + w.LEFT] / b.SCATTER
+    raw = (m.said - m.scatter).flatten(0, 1).clone().requires_grad_()
+    hive._voice_loss(raw, group).backward()
+    push = -raw.grad.mean((0, 2, 3))
+    assert push.argmax() == b.MOODS + w.LEFT and push.max() > 5 * push.abs().median()

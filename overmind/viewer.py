@@ -23,19 +23,33 @@ HIVE, GRAZER, STALKER = (204, 165, 255), (245, 205, 110), (255, 92, 92)
 
 TOOLS = ["Look", "Food", "Wall", "Water", "Erase", "Grazer", "Stalker", "Smite",
          "Spore", "Trail R", "Trail G", "Trail B"]
-OVERLAYS = ["Terrain", "Trails", "Mood", "Memory", "Impact"]
-IMPACT = 4
-
-SPRITES = {
-    "unit": (HIVE, ["..##..", ".####.", "##..##", "######", ".####.", ".#..#."]),
-    "grazer": (GRAZER, ["......", ".###.#", "######", "#####.", "#..#..", "#..#.."]),
-    "stalker": (STALKER, ["#....#", "##..##", "######", "#.##.#", ".####.", ".#..#."]),
-}
-
+OVERLAYS = ["Terrain", "Trails", "Mood", "Memory", "Impact", "Brood"]
+IMPACT, BROOD = 4, 5
 
 MINT, GOLD = (96, 228, 192), (255, 202, 117)
+FIGHTER, GUARDIAN = (255, 138, 196), (255, 120, 48)
+DRONE = ["..##..", ".####.", "##..##", "######", ".####.", ".#..#."]
+EGG = ["......", "..##..", ".####.", ".####.", "..##..", "......"]
+# In drawing order: things on the ground first.
+SPRITES = {
+    "egg": ((226, 214, 250), EGG),
+    "fighter egg": ((255, 160, 205), EGG),
+    "outpost egg": (MINT, EGG),
+    "outpost": (MINT, ["..##..", ".#..#.", "#.##.#", "#.##.#", ".####.", "##..##"]),
+    "worker": (HIVE, DRONE),
+    "hauler": (HIVE, ["..oo..", ".oooo.", "##oo##", "######", ".####.", ".#..#."]),
+    "fighter": (FIGHTER, ["#.##.#", "######", "##..##", ".####.", "######", "#.##.#"]),
+    "grazer": (GRAZER, ["......", ".###.#", "######", "#####.", "#..#..", "#..#.."]),
+    "stalker": (STALKER, ["#....#", "##..##", "######", "#.##.#", ".####.", ".#..#."]),
+    "guardian": (GUARDIAN, ["##..##", "######", "#.##.#", "######", "######", "#.##.#"]),
+    "overmind": ((226, 190, 255), [".####.", "##.###", "#.##.#", "###.##", ".####.", "#.##.#"]),
+}
+BIG = {"outpost": 2, "guardian": 2, "overmind": 4}  # drawn larger than their one tile
+FORETOLD = (104, 88, 140)  # what the Overmind expects, behind what happens
+BROOD_COLORS = np.array([HIVE, FIGHTER, MINT], float)
+
 TRAILS = [(255, 112, 119), (94, 234, 150), (116, 173, 255)]
-EVENT_COLORS = [GOLD, STALKER, STALKER, MINT, HIVE, HIVE, (209, 212, 227), INK, DIM]
+EVENT_COLORS = [GOLD, STALKER, STALKER, MINT, HIVE, STALKER, (209, 212, 227), INK, DIM, MINT, GOLD]
 BRUSHES = {1: 3, 2: 0, 3: 1, 4: 2, 7: 4, 9: 1, 10: 1, 11: 1}
 CLIP_FPS = 7
 DETAILS = {
@@ -72,6 +86,7 @@ class Viewer:
         self.panel_height = 0
         self.step_once = False
         self.comparison = {}
+        self.unlocked = hive.world.clock.copy()
         self.title = pygame.font.SysFont("segoeui", 17, bold=True)
         self.history = deque(maxlen=1500)
         self.speed, self.paused, self.tool, self.overlay = 1, False, 0, 0
@@ -136,9 +151,19 @@ class Viewer:
             if self.watch > 0:
                 self.last_action = w.ACTION_NAMES[self.hive.actions[self.watch - 1]]
         if tick % 20 == 0:
-            self.history.append(tuple(len(ys) for ys, _ in self.frame.bodies))
+            self.history.append((*self.census(), int(self.hive.outlook[0])))
+        for k, news in ((w.STALKERS_ON, "Stalkers have found the hive. Fighters unlocked"),
+                        (w.OUTPOSTS_ON, "The hive is big enough for outposts"),
+                        (w.GUARDIANS_ON, "Guardians now hold the richest blooms")):
+            if s.clock[k] and not self.unlocked[k]:
+                self.unlocked[k] = 1
+                self.say(news, 6)
         if tick % SNAPSHOT_TICKS == 0:
             self.hive.save_brain(self.save_dir / f"brain_{tick:09d}.pt")
+
+    def census(self):
+        n = {name: len(ys) for name, (ys, _) in self.frame.bodies.items()}
+        return n["worker"] + n["hauler"] + n["fighter"], n["grazer"], n["stalker"]
 
     def observe_events(self, events):
         for event in events:
@@ -178,8 +203,8 @@ class Viewer:
         self.last_save = time.perf_counter()
         self.say("Saved")
 
-    def say(self, text):
-        self.message, self.message_until = text, time.perf_counter() + 2.5
+    def say(self, text, seconds=2.5):
+        self.message, self.message_until = text, time.perf_counter() + seconds
 
     # --- input ---------------------------------------------------------------
 
@@ -204,7 +229,7 @@ class Viewer:
 
     def challenge(self, mode):
         s = self.hive.world
-        w.set_challenge(s, mode)
+        self.hive.set_challenge(mode)
         self.frame = Frame.capture(s, False)
         self.say(w.CHALLENGES[mode] + " selected")
 
@@ -299,7 +324,7 @@ class Viewer:
             self.observe_events(s.events[1:1 + s.events[0, 0]].tolist())
         elif k == 8:
             if not w.seed_drone(s, y, x):
-                self.say("Spore needs open land and a free drone slot")
+                self.say("A drone needs open land and a free drone slot")
         elif k >= 9:
             r = self.radii[k]
             yy, xx = np.ogrid[:w.SIZE, :w.SIZE]
@@ -340,14 +365,14 @@ class Viewer:
 
     def sprite(self, name, px):
         if (name, px) not in self.sprites:
-            if len(self.sprites) > 60:
+            if len(self.sprites) > 120:
                 self.sprites.clear()
             color, rows = DETAILS[name] if name in DETAILS else SPRITES[name]
             art = pygame.Surface((8, 8), pygame.SRCALPHA)
             for y, row in enumerate(rows):
                 for x, c in enumerate(row):
-                    if c == "#":
-                        art.set_at((x + 1, y + 1), color)
+                    if c != ".":
+                        art.set_at((x + 1, y + 1), color if c == "#" else GOLD)
             if name not in DETAILS and px >= 8:
                 shadow = pygame.mask.from_surface(art).to_surface(setcolor=(13, 15, 29), unsetcolor=(0, 0, 0, 0))
                 outlined = pygame.Surface((8, 8), pygame.SRCALPHA)
@@ -387,20 +412,26 @@ class Viewer:
         self.screen.blit(surface, (round((x0 - left) * scale), round((y0 - top) * scale)))
 
         def put(ys, xs, name):
-            px = max(3, round(scale))
+            size_up = BIG.get(name, 1)
+            px = max(3, round(scale * size_up))
             art = self.sprite(name, px)
-            sx, sy = np.rint((xs - left) * scale), np.rint((ys - top) * scale)
+            shift = (size_up - 1) / 2
+            sx, sy = np.rint((xs - left - shift) * scale), np.rint((ys - top - shift) * scale)
             show = (sx > -px) & (sx < size) & (sy > -px) & (sy < size)
             self.screen.blits([(art, p) for p in zip(sx[show].tolist(), sy[show].tolist())], False)
 
-        cy, cx = (s.core[0] + 0.5 - top) * scale, (s.core[1] + 0.5 - left) * scale
-        pygame.draw.circle(self.screen, HIVE, (cx, cy), max(5, scale * 1.4), 2)
+        for ny, nx in [s.core, *zip(*frame.bodies["outpost"])]:
+            reach = (2 * w.DROP_RADIUS + 1) * scale
+            pygame.draw.rect(self.screen, HIVE if (ny, nx) == tuple(s.core) else MINT,
+                             ((nx - w.DROP_RADIUS - left) * scale, (ny - w.DROP_RADIUS - top) * scale, reach, reach),
+                             1, border_radius=int(scale))
+        put(s.core[:1], s.core[1:], "overmind")
         if scale >= 13 and (self.clip or self.overlay == 0):
             tiles = frame.details[y0:y1, x0:x1]
             for key in DETAILS:
                 ys, xs = np.nonzero(tiles == key)
                 put(ys + y0, xs + x0, key)
-        for (ys, xs), name in zip(frame.bodies, SPRITES):
+        for name, (ys, xs) in frame.bodies.items():
             put(ys, xs, name)
 
         def point(y, x):
@@ -423,7 +454,7 @@ class Viewer:
                 a, b = end
                 for d in (-1, 1):
                     pygame.draw.line(self.screen, color, (a - r, b - d*r), (a + r, b + d*r), 2)
-            elif kind in (w.SPLIT, w.HATCH, w.GIFT) or age <= 1:
+            elif kind in (w.HATCH, w.FOUNDED) or age <= 1:
                 pygame.draw.circle(self.screen, color, end, r, 1 if scale < 12 else 2)
 
         mouse = pygame.mouse.get_pos()
@@ -468,8 +499,8 @@ class Viewer:
             side = min(w.SIZE, size // 5)
             self.mini = pygame.Rect(size - side - 14, size - side - 14, side, side)
             overview = frame.ground.copy()
-            for (ys, xs), color in zip(frame.bodies, (HIVE, GRAZER, STALKER)):
-                overview[xs, ys] = color
+            for name, (ys, xs) in frame.bodies.items():
+                overview[xs, ys] = SPRITES[name][0]
             pygame.draw.rect(self.screen, PANEL_BG, self.mini.inflate(8, 8), border_radius=4)
             self.screen.blit(pygame.transform.scale(pygame.surfarray.make_surface(overview), self.mini.size), self.mini)
             pygame.draw.rect(self.screen, INK, (self.mini.x + left * side / w.SIZE, self.mini.y + top * side / w.SIZE,
@@ -495,6 +526,13 @@ class Viewer:
             food, blocked = known[1].T, known[0].T
             memory = np.stack([71 - 44*blocked, 70 + 100*food, 65 + 63*blocked], axis=2)
             g[:] = (memory * (0.18 + 0.82 * fresh)).astype(np.uint8)
+        elif self.overlay == BROOD:
+            # Where the Overmind would lay each kind right now, brightest at its favourite spot.
+            wish = self.hive.wishes
+            wish = (wish / wish.amax((1, 2), keepdim=True).clamp_min(1e-6)).cpu().numpy()
+            glow = np.einsum("kyx,kc->xyc", wish**1.5, BROOD_COLORS)
+            glow = glow.repeat(w.SIZE // len(wish[0]), 0).repeat(w.SIZE // len(wish[0]), 1)
+            g[:] = np.minimum(255, g * 0.35 + glow * 0.7).astype(np.uint8)
         elif self.overlay == IMPACT:
             g[:] = (g * 0.55).astype(np.uint8)
 
@@ -532,8 +570,9 @@ class Viewer:
             act, signal, _ = self.hive.explain(i)
             wants = sorted(zip(act, w.ACTION_NAMES), reverse=True)[:3]
             lines = [
-                f"Drone {o}    /    age {s.u_age[i]:,}",
-                f"Energy {s.u_energy[i]:.2f}    Health {s.u_hp[i]:.0%}",
+                f"{w.BROOD_NAMES[s.u_kind[i]].title()} {o}    /    age {s.u_age[i]:,}",
+                f"Energy {s.u_energy[i]:.2f}    Health {s.u_hp[i] / w.UNIT_HP[s.u_kind[i]]:.0%}"
+                + (f"    Carrying {s.u_cargo[i]:.2f}" if s.u_kind[i] == w.WORKER else ""),
                 "Intent    " + "    ".join(f"{n} {p:.0%}" for p, n in wants),
                 "Signal    " + "    ".join(f"{n} {p:.0%}" for p, n in zip(signal, ("quiet", "R", "G", "B"))),
             ]
@@ -545,12 +584,20 @@ class Viewer:
             return lines
         if o < 0:
             j = -o - 1
-            name = "Grazer" if s.c_kind[j] == w.GRAZER else "Stalker"
+            name = w.CRITTER_NAMES[s.c_kind[j]]
             return [
                 f"{name} {-o}",
                 f"Energy {s.c_energy[j]:.2f}    Health {s.c_hp[j]:.2f}",
                 f"Speed {s.c_speed[j]:.2f}    Sight {s.c_vision[j]:.1f}    Boldness {s.c_bold[j]:.2f}",
             ]
+        if s.egg[y, x]:
+            e = s.egg[y, x] - 1
+            return [w.BROOD_NAMES[s.e_kind[e]].title() + " egg", f"Hatches in about {max(0, s.e_left[e]):.0f} ticks"]
+        if (y, x) == tuple(s.core):
+            return ["The Overmind", f"Food stored {s.store[0]:.1f}    Eggs {s.e_alive.sum()}"]
+        for n in np.flatnonzero(s.n_alive[1:]) + 1:
+            if s.n_y[n] == y and s.n_x[n] == x:
+                return ["Outpost", f"Health {s.n_hp[n] / w.OUTPOST_HP:.0%}    Age {s.n_age[n]:,}"]
         if self.overlay == 0 and w.pressure(s) > 0 and s.terrain[y, x] == w.LAND:
             rain, storm = s.weather[:, y, x]
             return [f"Rain {rain:.0%}    Storm {storm:.0%}", f"Plants {s.food[y,x]:.2f}    Meat {s.meat[y,x]:.2f}"]
@@ -602,20 +649,22 @@ class Viewer:
         detail = f"Drought   {s.clock[w.DROUGHT_UNTIL] - tick} ticks left" if drought else f"Plant growth   {w.growth_factor(s):.2f}x"
         self.text(f"Tick {tick:,}     {detail}", (x, y + 36), self.small, GOLD if drought else DIM)
         y += 61
-        for k, (name, color) in enumerate((("Drones", HIVE), ("Grazers", GRAZER), ("Stalkers", STALKER))):
+        groups = (("Drones", "worker", HIVE), ("Grazers", "grazer", GRAZER), ("Stalkers", "stalker", STALKER))
+        for k, ((name, art, color), count) in enumerate(zip(groups, self.census())):
             cx = x + k * width // 3
-            self.screen.blit(self.sprite(tuple(SPRITES)[k], 19), (cx, y + 9))
-            self.text(str(len(self.frame.bodies[k][0])), (cx + 23, y), self.big, color)
+            self.screen.blit(self.sprite(art, 19), (cx, y + 9))
+            self.text(str(count), (cx + 23, y), self.big, color)
             self.text(name, (cx + 24, y + 31), self.small, DIM)
         y += 56
-        chart = max(56, min(95, self.screen.get_height() - 716))
+        chart = max(50, min(95, self.screen.get_height() - 830))
         self.draw_graph(pygame.Rect(x, y, width, chart))
         y += chart + 6
         c = s.counters
-        self.text(f"Born {c[w.BORN]:,}    Starved {c[w.STARVED]:,}    Hunted {c[w.HUNTED]:,}", (x, y), self.small, DIM)
-        self.text(f"Spores {c[w.SPORES]:,}    Kills   {c[w.KILLED_GRAZERS]:,} grazers   {c[w.KILLED_STALKERS]:,} stalkers",
-                  (x, y + 18), self.small, DIM)
-        y += 46
+        self.text(f"Hatched {c[w.HATCHED]:,}    Starved {c[w.STARVED]:,}    Hunted {c[w.HUNTED]:,}", (x, y), self.small, DIM)
+        self.text(f"Kills   {c[w.KILLED_GRAZERS]:,} grazers   {c[w.KILLED_STALKERS]:,} stalkers   "
+                  f"{c[w.KILLED_GUARDIANS]:,} guardians", (x, y + 18), self.small, DIM)
+        y += 44
+        y = self.draw_brood(x, y, width)
         y = self.button_row(x, y, ["Play" if self.paused else "Pause"] + [n for n, _ in SPEEDS],
                             lambda k: self.paused if k == 0 else not self.paused and self.speed == k - 1,
                             self.set_speed, 5)
@@ -630,7 +679,7 @@ class Viewer:
         if not self.shown_clips or not hovering:
             self.shown_clips = tuple(self.log.clips)
         if not self.shown_clips:
-            self.text("Watching for births, hunts and rescues...", (x, y + 6), self.small, DIM)
+            self.text("Watching for hatchings, hunts and raids...", (x, y + 6), self.small, DIM)
         for i, clip in enumerate(self.shown_clips):
             rect = pygame.Rect(x, y + i * 24, width, 23)
             if rect.collidepoint(pygame.mouse.get_pos()) or clip is self.clip:
@@ -656,7 +705,7 @@ class Viewer:
         y = self.button_row(x, y + 25, TOOLS, lambda k: k == self.tool, self.select_tool)
         self.text("MAP   /   TAB", (x, y + 5), self.small, MINT)
         self.text("I   Compare actions", (x + 192, y + 5), self.small, DIM)
-        y = self.button_row(x, y + 27, OVERLAYS, lambda k: k == self.overlay, lambda k: setattr(self, "overlay", k), 5)
+        y = self.button_row(x, y + 27, OVERLAYS, lambda k: k == self.overlay, lambda k: setattr(self, "overlay", k), 3)
         y = self.button_row(x, y + 4, w.CHALLENGES, lambda k: k == s.challenge[0], self.challenge, 3)
         if s.challenge[0] != w.CLASSIC:
             if tick < 1600:
@@ -664,7 +713,7 @@ class Viewer:
             elif s.challenge[0] == w.TEMPEST:
                 label = "Teal rain feeds plants   /   Amber drains energy"
             else:
-                label = "Follow the rain   /   Dry land loses food"
+                label = "Rain blooms wander   /   Dry land loses food"
             self.text(label, (x, y), self.small, GOLD if s.challenge[0] == w.TEMPEST else MINT)
             y += 21
         switches = [
@@ -696,6 +745,44 @@ class Viewer:
             pygame.draw.rect(self.screen, FAINT, (x + width + 9, self.scroll * h / self.panel_height,
                                                    3, h * h / self.panel_height))
 
+    def draw_brood(self, x, y, width):
+        hive, s, n = self.hive, self.hive.world, self.frame.bodies
+        self.text("BROOD", (x, y), self.small, MINT)
+        self.text(f"Food stored   {s.store[0]:.1f}", (x + 72, y), self.small)
+        pygame.draw.rect(self.screen, FAINT, (x + 200, y + 6, width - 200, 7), border_radius=3)
+        fill = int((width - 200) * min(1, s.store[0] / w.STORE_CAP))
+        pygame.draw.rect(self.screen, GOLD, (x + 200, y + 6, fill, 7), border_radius=3)
+        y += 20
+        eggs = sum(len(n[k][0]) for k in ("egg", "fighter egg", "outpost egg"))
+        cells = (("egg", eggs, "eggs"), ("hauler", len(n["hauler"][0]), "hauling"),
+                 ("fighter", len(n["fighter"][0]), "fighters"), ("outpost", len(n["outpost"][0]), "outposts"))
+        for k, (art, count, name) in enumerate(cells):
+            cx = x + k * width // 4
+            self.screen.blit(self.sprite(art, 16), (cx, y + 1))
+            self.text(f"{count} {name}", (cx + 19, y), self.small)
+        y += 20
+        if hive.overmind_on:
+            paid = "    ".join(f"{name} {p:.1f}x" for name, p in zip(w.BROOD_NAMES, hive.payback) if p is not None)
+            line = "Payback   " + (paid or "waiting for the first clutch to grow up")
+        else:
+            line = "Overmind muted: laying workers at home by instinct"
+        self.text(line, (x, y), self.small, DIM)
+        y += 18
+        if hive.last_clutch:
+            tick, kind, count, ry, rx = hive.last_clutch
+            away = w.SIZE // len(hive.wishes[0]) * np.hypot(ry + 0.5 - s.core[0] / 8, rx + 0.5 - s.core[1] / 8)
+            line = f"Last laid {count} {w.BROOD_NAMES[kind]}{'s' if count > 1 else ''}, {away:.0f} tiles from the Overmind"
+            self.text(line, (x, y), self.small, DIM)
+        y += 22
+        season, year = hive.outlook
+        self.text("DREAD", (x, y), self.small, MINT)
+        dread = hive.dread
+        color = tuple(int(a + (b - a) * dread) for a, b in zip(HIVE, STALKER))
+        pygame.draw.rect(self.screen, FAINT, (x + 72, y + 6, width - 72, 7), border_radius=3)
+        pygame.draw.rect(self.screen, color, (x + 72, y + 6, int((width - 72) * dread), 7), border_radius=3)
+        self.text(f"Expects   {season:.0f} drones this season   /   {year:.0f} over the year", (x, y + 18), self.small, DIM)
+        return y + 43
+
     def draw_graph(self, rect):
         pygame.draw.rect(self.screen, (16, 18, 24), rect, border_radius=5)
         if len(self.history) < 2:
@@ -704,7 +791,7 @@ class Viewer:
         data = np.array(self.history)
         high = max(50, data.max())
         xs = np.linspace(rect.left + 4, rect.right - 4, len(data))
-        for k, color in ((1, GRAZER), (2, STALKER), (0, HIVE)):
+        for k, color in ((3, FORETOLD), (1, GRAZER), (2, STALKER), (0, HIVE)):
             ys = rect.bottom - 5 - data[:, k] / high * (rect.height - 12)
             pygame.draw.aalines(self.screen, color, False, np.stack([xs, ys], 1).tolist())
         self.text(str(high), (rect.left + 6, rect.top + 2), self.small, DIM)
