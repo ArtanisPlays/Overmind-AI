@@ -125,14 +125,14 @@ def test_every_body_and_the_brood_panel_draw(viewer):
     for kind in range(3):
         assert w._add_egg(s, kind, *next(spots), 100.0, 0)
     assert w.seed_drone(s, *next(spots), w.FIGHTER)
-    for kind in (w.STALKER, w.GUARDIAN):
+    for kind in (w.STALKER, w.GUARDIAN, w.BEHEMOTH):
         assert w.place_wild_critter(s, kind, *next(spots))
     s.n_alive[1], s.n_hp[1] = True, w.OUTPOST_HP
     s.n_y[1], s.n_x[1] = next(spots)
     s.u_cargo[np.flatnonzero(s.u_alive)[0]] = 1
     v.advance()
     assert all(len(v.frame.bodies[name][0]) for name in ("egg", "fighter egg", "outpost egg", "outpost", "worker",
-                                                        "hauler", "fighter", "grazer", "stalker", "guardian"))
+                                                        "hauler", "fighter", "grazer", "stalker", "guardian", "behemoth"))
     v.hive.moods[:] = 0.7  # a newborn is silent, and its calls must draw too
     for v.zoom in (1.0, 6.0):
         for v.overlay in range(6):
@@ -140,3 +140,17 @@ def test_every_body_and_the_brood_panel_draw(viewer):
     for y, x in ((s.e_y[0], s.e_x[0]), tuple(s.core), (s.n_y[1], s.n_x[1])):
         assert v.inspect(int(y), int(x))
     assert "Guardians" in v.message or "outposts" in v.message or "Stalkers" in v.message
+
+
+def test_calls_can_be_shown_one_strain_at_a_time(viewer):
+    v = viewer
+    v.advance()
+    v.hive.moods[:] = 0.7
+    press = pygame.event.Event(pygame.KEYDOWN, key=pygame.K_k)
+    seen = []
+    for _ in range(w.STRAINS + 2):
+        v.handle(press)
+        assert v.overlay == 2
+        seen.append(v.strain)
+        v.draw()
+    assert seen == [0, 1, 2, 3, 4, 0]

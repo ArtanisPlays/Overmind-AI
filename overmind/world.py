@@ -26,6 +26,7 @@ N_SIGNALS = PHEROMONES + 1  # 0 is silence
 WORKER, FIGHTER, OUTPOST = range(3)
 BROOD_NAMES = ("worker", "fighter", "outpost")
 N_BROODS = 3
+STRAINS = 4  # family lines. All the same body and reflexes, but each hears calls of its own
 
 # --- terrain ---------------------------------------------------------------
 LAND, WATER, WALL = 0, 1, 2
@@ -38,7 +39,7 @@ SIGNAL_COST = 0.0003
 BITE = 0.15  # food a worker eats per action
 FOOD_ENERGY = 0.4  # energy per unit of food
 MEAT_ENERGY = 0.8  # fighters can't graze: they live on meat, or on the store at a nest
-MAX_ENERGY = 1.2
+MAX_ENERGY = (1.2, 2.4)  # worker, fighter. Hunters feast, then go long without
 UNIT_REGEN = 0.004
 UNIT_HP = (1.0, 2.0)  # worker, fighter
 UNIT_DAMAGE = (0.15, 0.45)
@@ -47,17 +48,18 @@ UNIT_DAMAGE = (0.15, 0.45)
 CARGO = 1.0
 GATHER_BITE = 0.25
 MEAT_VALUE = 1.5  # stored food per unit of meat a worker brings back
+PLANT_VALUE = 0.4  # ...and per unit of plants. They keep a drone alive, but meat is what builds a hive
 DROP_RADIUS = 2  # cargo drops off by itself this close to the Overmind or an outpost
 START_STORE = 6.0
-STORE_CAP = 40.0
-RESERVE = 5.0  # drones may only eat what is stored beyond this; the rest is for eggs
+STORE_CAP = 80.0
+RESERVE = 10.0  # drones may only eat what is stored beyond this; the rest is for eggs
 
 # --- eggs --------------------------------------------------------------------
 MAX_EGGS = 160
 EGG_COST = (1.0, 1.8, 2.0)  # stored food: worker, fighter, outpost
 OUTPOST_FEED = 0.02  # an outpost egg also eats this much per tick while it grows, or waits
 EGG_TICKS = (150.0, 200.0, 300.0)
-HATCH_ENERGY = (0.7, 1.1)
+HATCH_ENERGY = (0.7, 2.0)
 CLUTCH = 3  # eggs per laying decision; outposts come one at a time
 DISTANCE_COST = 1 / 40  # an egg 40 tiles from the nearest nest costs twice as much
 CROWD_RADIUS = 2
@@ -74,7 +76,7 @@ OUTPOST_HIVE_SIZE = 80
 LEDGER = 4096
 JUDGE_TICKS = 500  # how much of a drone's life counts
 LIFE_VALUE = 1.0  # living through all of it repays a worker's egg
-KILL_VALUE = (0.0, 0.3, 3.0, 8.0)  # nothing, grazer, stalker, guardian
+KILL_VALUE = (0.0, 1.0, 3.0, 8.0, 8.0)  # nothing, grazer, stalker, guardian, behemoth
 OUTPOST_SHARE = 0.25  # an outpost's part of the food dropped off there
 # Fighters protect everyone, which their own clutch would never show. So each tick a hungry
 # stalker is turned away only because of a fighter, that fighter earns this. It is about
@@ -88,7 +90,11 @@ REWARD_FOOD = 1.0  # per unit of energy eaten
 REWARD_GATHER = 0.3  # per unit picked up, a hint that hauling leads somewhere
 REWARD_DELIVER = 1.5  # per unit brought home
 REWARD_HOMEWARD = 0.03  # per tile closer to a nest, times cargo; walking away costs the same
-REWARD_DAMAGE = 0.5  # per point of damage to a predator
+# Training wheels: a young hive is praised more for picking food up and for every step home with
+# it. Neither can be farmed: a full drone has to deliver first, and walking away costs the same.
+NUDGE_GATHER, NUDGE_HOMEWARD = 0.7, 0.05  # on top of the above, at first
+NUDGE_FADES = (10_000, 30_000)  # ticks between which that praise fades to nothing
+REWARD_DAMAGE = 0.5  # per point of damage to anything wild
 REWARD_GUARD = 0.01  # the same moment, as the fighter feels it
 REWARD_DEATH = -1.0
 REWARD_SHARING = 0.4  # how much of a unit's reward is its neighbours' average
@@ -97,7 +103,7 @@ SHARING_RADIUS = 5
 # --- plants ----------------------------------------------------------------
 GROWTH = 0.006
 SEEDING = 0.0003
-MEAT_DECAY = 0.997
+MEAT_DECAY = 0.999  # a carcass feeds the hive for as long as it can keep hauling
 YEAR = 4000
 SEASON_STRENGTH = 0.65
 DROUGHT_GROWTH = 0.12
@@ -120,11 +126,11 @@ PHER_DECAY = 0.985
 PHER_SPREAD = 0.06
 
 # --- critters --------------------------------------------------------------
-NONE, GRAZER, STALKER, GUARDIAN = 0, 1, 2, 3
-CRITTER_NAMES = ("", "Grazer", "Stalker", "Guardian")
-CRITTER_SIZE = (0.0, 0.3, 0.6, 1.0)
-CRITTER_HP = (0.0, 0.6, 1.0, 6.0)
-CRITTER_MEAT = (0.0, 1.8, 2.5, 7.0)
+NONE, GRAZER, STALKER, GUARDIAN, BEHEMOTH = range(5)
+CRITTER_NAMES = ("", "Grazer", "Stalker", "Guardian", "Behemoth")
+CRITTER_SIZE = (0.0, 0.3, 0.6, 1.0, 0.8)
+CRITTER_HP = (0.0, 0.6, 1.0, 6.0, 8.0)
+CRITTER_MEAT = (0.0, 1.8, 2.5, 7.0, 12.0)
 MAX_GRAZERS = 100
 MAX_STALKERS = 18
 MUTATION = 0.08
@@ -145,6 +151,23 @@ GUARDIAN_BITE_CHANCE = 0.5
 GUARDIAN_LEASH = 9  # how far from its bloom's heart a guardian will chase
 GUARDIANS_AFTER = 10  # stalkers the hive must kill before guardians appear
 
+# Behemoths: a feast on legs. They mind their own business until hurt, and then a lone
+# drone won't live to tell. Herds move on every season and only grow back if some are spared.
+HERDS = 3
+HERD_START, HERD_MAX = 5, 8
+CALVES = 2  # of the first five. One worker can take a calf, but a herd without calves has no future
+CALF = 0.2  # size at birth, of everything: health, kick and meat
+GROWING_UP = 1500  # ticks
+HERD_PACE = 0.05  # tiles per tick that a herd's heart travels
+HERD_SPREAD = 5  # tiles a behemoth strays from it
+HERD_DISTANCE = 20  # herds never settle this close to the Overmind...
+FIRST_REACH = 36  # ...but a newborn hive finds them no further than this
+DRILL_DISTANCE, DRILL_REACH = 9, 22  # and in training worlds they stay close
+BREEDING = 0.001  # chance per tick and grown behemoth, while at least two are left and there is room
+BEHEMOTH_DAMAGE = 0.3
+BEHEMOTH_KICK_CHANCE = 0.4
+BEHEMOTH_REGEN = 0.06
+
 # --- arrivals --------------------------------------------------------------
 START_GRAZERS = 40
 ELBOW_ROOM = 14  # the Overmind settles anywhere fertile, with this many tiles around it mostly land
@@ -160,10 +183,11 @@ RETURN_TICKS = 2500  # an extinct species wanders back in after this long
 TICK, DROUGHT_UNTIL, STABLE, STALKERS_ON, NO_GRAZERS, NO_STALKERS, GUARDIANS_ON, OUTPOSTS_ON = range(8)
 # --- counters ---------------------------------------------------------------
 (HATCHED, STARVED, HUNTED, SPORES, KILLED_GRAZERS, KILLED_STALKERS, SMITTEN, KILLED_GUARDIANS,
- LAID_WORKERS, LAID_FIGHTERS, LAID_OUTPOSTS, EGGS_EATEN, FOUNDED_OUTPOSTS, LOST_OUTPOSTS, DELIVERIES) = range(15)
+ LAID_WORKERS, LAID_FIGHTERS, LAID_OUTPOSTS, EGGS_EATEN, FOUNDED_OUTPOSTS, LOST_OUTPOSTS, DELIVERIES,
+ KILLED_BEHEMOTHS) = range(16)
 COUNTER_NAMES = ["hatched", "starved", "hunted", "spores", "grazers killed", "stalkers killed", "smitten",
                  "guardians killed", "workers laid", "fighters laid", "outposts laid", "eggs eaten",
-                 "outposts founded", "outposts lost", "deliveries"]
+                 "outposts founded", "outposts lost", "deliveries", "behemoths killed"]
 
 # Observed outcomes for the viewer. Positive actor IDs are drones, negative IDs
 # are critters, just like occ. No policy inputs or rewards depend on this log.
@@ -171,7 +195,9 @@ COUNTER_NAMES = ["hatched", "starved", "hunted", "spores", "grazers killed", "st
  FOUNDED, OUTPOST_LOST) = range(11)
 
 EGG_CHANNEL, NEST_CHANNEL, FIGHTER_CHANNEL = 9 + PHEROMONES, 10 + PHEROMONES, 11 + PHEROMONES
-N_CHANNELS = 12 + PHEROMONES
+FLESH_CHANNEL = 12 + PHEROMONES  # how much meat is on a living critter
+STRAIN_CHANNEL = 13 + PHEROMONES  # the first of one per strain: where its drones are
+N_CHANNELS = 13 + PHEROMONES + STRAINS
 
 # What a drone feels: its body, the ground under it and on four sides, trails, and home if near.
 NEST_SMELL = 12  # tiles from which a nest can be smelled
@@ -182,13 +208,15 @@ HOME = TRAIL + 3 * PHEROMONES  # smell of the nearest nest: strength, dy, dx
 CAN_EAT, CAN_ATTACK, CAN_GATHER = HOME + 3, HOME + 4, HOME + 5  # which actions could do anything
 N_SENSES = HOME + 6
 # What only the drones' teacher knows: season (2), hive size, stores, and the true way home (3).
-N_STATS = N_SENSES + 7
+N_STATS = N_SENSES + 7 + 1
+STRAIN = N_SENSES + 7  # not a sense either: it only decides which calls reach the drone
 PADDED = SIZE + 2 * VIEW
 
 
 class State(NamedTuple):
     terrain: np.ndarray
     fertility: np.ndarray
+    mainland: np.ndarray  # where a drone could walk to from home, when the world was made
     food: np.ndarray
     meat: np.ndarray
     pher: np.ndarray
@@ -205,6 +233,7 @@ class State(NamedTuple):
     u_kind: np.ndarray
     u_cargo: np.ndarray
     u_brood: np.ndarray  # which laying decision this drone came from
+    u_strain: np.ndarray
     c_kind: np.ndarray
     c_y: np.ndarray
     c_x: np.ndarray
@@ -216,13 +245,14 @@ class State(NamedTuple):
     c_acc: np.ndarray
     c_dy: np.ndarray
     c_dx: np.ndarray
-    c_home: np.ndarray  # the bloom a guardian watches
+    c_home: np.ndarray  # the bloom a guardian watches, or the herd a behemoth belongs to
     e_alive: np.ndarray
     e_y: np.ndarray
     e_x: np.ndarray
     e_kind: np.ndarray
     e_left: np.ndarray
     e_brood: np.ndarray
+    e_strain: np.ndarray
     egg: np.ndarray  # 0 empty, i+1 egg i; eggs lie on the ground and block nothing
     n_alive: np.ndarray
     n_y: np.ndarray
@@ -233,6 +263,8 @@ class State(NamedTuple):
     store: np.ndarray
     ledger: np.ndarray  # per laying decision: value gained, food spent
     blooms: np.ndarray  # y, x, dy, dx, age, lifetime
+    herds: np.ndarray  # y, x, where it is heading (y, x), ticks since it was last a herd
+    gathered: np.ndarray  # all the plants and meat ever picked up, in stored food
     drill: np.ndarray  # free fighters kept up in a sparring dream; 0 in the real world
     events: np.ndarray
     challenge: np.ndarray
@@ -327,6 +359,7 @@ def new_world(seed=0):
     s = State(
         terrain=terrain,
         fertility=fertility,
+        mainland=main,
         food=(fertility * 0.7).astype(np.float32),
         meat=np.zeros((SIZE, SIZE), np.float32),
         pher=np.zeros((PHEROMONES, SIZE, SIZE), np.float32),
@@ -343,6 +376,7 @@ def new_world(seed=0):
         u_kind=units(np.int64),
         u_cargo=units(np.float32),
         u_brood=units(np.int64),
+        u_strain=units(np.int64),
         c_kind=critters(np.uint8),
         c_y=critters(np.int64),
         c_x=critters(np.int64),
@@ -361,6 +395,7 @@ def new_world(seed=0):
         e_kind=eggs(np.int64),
         e_left=eggs(np.float32),
         e_brood=eggs(np.int64),
+        e_strain=eggs(np.int64),
         egg=np.zeros((SIZE, SIZE), np.int32),
         n_alive=nodes(np.bool_),
         n_y=nodes(np.int64),
@@ -371,6 +406,8 @@ def new_world(seed=0):
         store=np.array([START_STORE], np.float64),
         ledger=np.zeros((LEDGER, 2), np.float64),
         blooms=np.zeros((N_BLOOMS, 6), np.float64),
+        herds=np.zeros((HERDS, 5), np.float64),
+        gathered=np.zeros(2, np.float64),
         drill=np.zeros(1, np.int64),
         # At most one action and one death per drone, plus critter actions,
         # starvation, eggs and outposts. Row zero holds the write cursor.
@@ -386,6 +423,8 @@ def new_world(seed=0):
         s.blooms[i, 4] = rng.uniform(200, 900)  # don't let them all fade together
     update_weather(s)
     immigrate(s, GRAZER, START_GRAZERS)
+    for h in range(HERDS):
+        _found_herd(s, h)
     _scatter_drones(s, SPORE_FLOOR)
     s.counters[:] = 0
     s.events[0, 0] = 0
@@ -599,10 +638,12 @@ def place_critter(s, kind, y, x, speed, vision, bold, energy):
 def place_wild_critter(s, kind, y, x):
     """A critter with fresh, unevolved traits."""
     if kind == GRAZER:
-        return place_critter(s, kind, y, x, np.random.normal(1.0, 0.08), np.random.normal(4.0, 0.5),
+        return place_critter(s, kind, y, x, np.random.normal(0.7, 0.06), np.random.normal(4.0, 0.5),
                              np.random.random() * 0.6, 0.6)
     if kind == GUARDIAN:
         return place_critter(s, kind, y, x, 0.6, 6.0, 1.0, 1.0)
+    if kind == BEHEMOTH:
+        return place_critter(s, kind, y, x, 0.5, 2.0, 1.0, 1.0)
     return place_critter(s, kind, y, x, np.random.normal(1.0, 0.08), np.random.normal(8.0, 0.8),
                          np.random.random() * 0.6, 0.9)
 
@@ -622,7 +663,7 @@ def immigrate(s, kind, count):
 
 
 @njit(cache=True)
-def _place_unit(s, acted, y, x, kind, brood):
+def _place_unit(s, acted, y, x, kind, brood, strain):
     # Slots that acted this tick stay reserved so their last reward isn't mixed up.
     for i in range(MAX_UNITS):
         if not s.u_alive[i] and not acted[i]:
@@ -633,7 +674,7 @@ def _place_unit(s, acted, y, x, kind, brood):
             s.u_hp[i] = UNIT_HP[kind]
             s.u_age[i] = 0
             s.u_cargo[i] = 0
-            s.u_brood[i] = brood
+            s.u_brood[i], s.u_strain[i] = brood, strain
             s.occ[y, x] = i + 1
             return True
     return False
@@ -644,7 +685,7 @@ def seed_drone(s, y, x, kind=WORKER):
     """Manually place a grown drone, without counting it as hatched."""
     if not _free(s, y, x):
         return False
-    if not _place_unit(s, np.zeros(MAX_UNITS, np.bool_), y, x, kind, 0):
+    if not _place_unit(s, np.zeros(MAX_UNITS, np.bool_), y, x, kind, 0, np.random.randint(STRAINS)):
         return False
     s.counters[SPORES] += 1
     return True
@@ -677,12 +718,12 @@ def _open_for_egg(s, y, x):
 
 
 @njit(cache=True)
-def _add_egg(s, kind, y, x, left, brood):
+def _add_egg(s, kind, y, x, left, brood, strain=0):
     for i in range(MAX_EGGS):
         if not s.e_alive[i]:
             s.e_alive[i] = True
             s.e_y[i], s.e_x[i] = y, x
-            s.e_kind[i], s.e_left[i], s.e_brood[i] = kind, left, brood
+            s.e_kind[i], s.e_left[i], s.e_brood[i], s.e_strain[i] = kind, left, brood, strain
             s.egg[y, x] = i + 1
             return True
     return False
@@ -696,8 +737,6 @@ def _remove_egg(s, i):
 
 @njit(cache=True)
 def _unlocked(s, kind):
-    if kind == FIGHTER:
-        return s.clock[STALKERS_ON] == 1
     if kind == OUTPOST:
         if s.clock[OUTPOSTS_ON] == 0:
             return False
@@ -737,7 +776,7 @@ def lay_options(s, seen, region):
 
 
 @njit(cache=True)
-def lay(s, kind, ry, rx, region, seen, brood):
+def lay(s, kind, ry, rx, region, seen, brood, strain=0):
     """Lay a clutch on random visible open tiles of one region. Returns how many eggs were laid."""
     laid = 0
     for _ in range(1 if kind == OUTPOST else CLUTCH):
@@ -755,7 +794,7 @@ def lay(s, kind, ry, rx, region, seen, brood):
         if s.store[0] < cost and (laid > 0 or s.store[0] < 0.75 * cost):
             break
         cost = min(cost, s.store[0])
-        if not _add_egg(s, kind, ty, tx, EGG_TICKS[kind], brood):
+        if not _add_egg(s, kind, ty, tx, EGG_TICKS[kind], brood, strain):
             break
         s.store[0] -= cost
         s.ledger[brood, 1] += cost
@@ -798,7 +837,7 @@ def _brood_lives(s, acted):
         for k in range(10):
             dy, dx = (0, 0) if k == 0 else ((spot + k) % 9 // 3 - 1, (spot + k) % 9 % 3 - 1)
             if _free(s, y + dy, x + dx):
-                if _place_unit(s, acted, y + dy, x + dx, kind, s.e_brood[i]):
+                if _place_unit(s, acted, y + dy, x + dx, kind, s.e_brood[i], s.e_strain[i]):
                     s.counters[HATCHED] += 1
                     _event(s, HATCH, 0, s.occ[y + dy, x + dx], y, x, y + dy, x + dx)
                     _remove_egg(s, i)
@@ -852,9 +891,15 @@ def _drop_meat(s, y, x, amount):
 
 
 @njit(cache=True)
+def _bulk(s, i):
+    """How grown a critter is. Only behemoths are ever small, and theirs is kept as their energy."""
+    return s.c_energy[i] if s.c_kind[i] == BEHEMOTH else 1.0
+
+
+@njit(cache=True)
 def kill_critter(s, i):
     s.occ[s.c_y[i], s.c_x[i]] = 0
-    _drop_meat(s, s.c_y[i], s.c_x[i], CRITTER_MEAT[s.c_kind[i]])
+    _drop_meat(s, s.c_y[i], s.c_x[i], CRITTER_MEAT[s.c_kind[i]] * _bulk(s, i))
     s.c_kind[i] = NONE
 
 
@@ -879,12 +924,19 @@ def _kill_unit(s, i, reward, done, counter):
 
 
 @njit(cache=True)
+def nudge(s):
+    """How much of the training wheels is left: 1 for a young hive, 0 for a grown one."""
+    start, end = NUDGE_FADES
+    return min(1.0, max(0.0, (end - s.clock[TICK]) / (end - start)))
+
+
+@njit(cache=True)
 def _unit_act(s, i, action, signal, reward):
     y, x, kind = s.u_y[i], s.u_x[i], s.u_kind[i]
     cost = UNIT_UPKEEP
 
     if action == EAT:
-        room = max(0.0, MAX_ENERGY - s.u_energy[i])
+        room = max(0.0, MAX_ENERGY[kind] - s.u_energy[i])
         if kind == FIGHTER:
             take = min(s.meat[y, x], BITE, room / MEAT_ENERGY)
             s.meat[y, x] -= take
@@ -906,7 +958,7 @@ def _unit_act(s, i, action, signal, reward):
         if _free(s, y + dy, x + dx):
             if s.u_cargo[i] > 0:
                 closer = nearest_node(s, y, x)[1] - nearest_node(s, y + dy, x + dx)[1]
-                reward[i] += REWARD_HOMEWARD * s.u_cargo[i] * closer
+                reward[i] += (REWARD_HOMEWARD + NUDGE_HOMEWARD * nudge(s)) * s.u_cargo[i] * closer
             s.occ[y, x] = 0
             y, x = y + dy, x + dx
             s.occ[y, x] = i + 1
@@ -925,14 +977,13 @@ def _unit_act(s, i, action, signal, reward):
             damage = min(UNIT_DAMAGE[kind], s.c_hp[target])
             s.c_hp[target] -= damage
             killed = s.c_hp[target] <= 1e-6
-            if prey != GRAZER:
-                reward[i] += REWARD_DAMAGE * damage
+            reward[i] += REWARD_DAMAGE * damage
             if s.u_age[i] <= JUDGE_TICKS:
                 _credit(s, s.u_brood[i], KILL_VALUE[prey] * damage / CRITTER_HP[prey])
             _event(s, HIT, i + 1, -target - 1, y, x, s.c_y[target], s.c_x[target], prey if killed else 0)
             if killed:
                 s.counters[KILLED_GRAZERS if prey == GRAZER else KILLED_STALKERS if prey == STALKER
-                           else KILLED_GUARDIANS] += 1
+                           else KILLED_GUARDIANS if prey == GUARDIAN else KILLED_BEHEMOTHS] += 1
                 kill_critter(s, target)
 
     elif kind == WORKER:  # GATHER
@@ -941,11 +992,14 @@ def _unit_act(s, i, action, signal, reward):
             take = min(s.meat[y, x], GATHER_BITE, room / MEAT_VALUE)
             s.meat[y, x] -= take
             take *= MEAT_VALUE
+            s.gathered[1] += take
         else:
-            take = min(s.food[y, x], GATHER_BITE, room)
+            take = min(s.food[y, x], GATHER_BITE, room / PLANT_VALUE)
             s.food[y, x] -= take
+            take *= PLANT_VALUE
+            s.gathered[0] += take
         s.u_cargo[i] += take
-        reward[i] += REWARD_GATHER * take
+        reward[i] += (REWARD_GATHER + NUDGE_GATHER * nudge(s)) * take
 
     if s.u_cargo[i] > 0:
         if _at_nest(s, y, x):
@@ -984,6 +1038,11 @@ def _critter_move(s, i, dy, dx):
 
 
 @njit(cache=True)
+def _hunts(kind):
+    return kind == STALKER or kind == GUARDIAN
+
+
+@njit(cache=True)
 def _wander(s, i):
     if (s.c_dy[i] != 0 or s.c_dx[i] != 0) and np.random.random() < 0.85:
         if _critter_move(s, i, s.c_dy[i], s.c_dx[i]):
@@ -1008,7 +1067,7 @@ def _flee(s, i, vision, from_units, from_stalkers):
         for yy in range(max(0, y - r), min(SIZE, y + r + 1)):
             for xx in range(max(0, x - r), min(SIZE, x + r + 1)):
                 o = s.occ[yy, xx]
-                if (o > 0 and from_units) or (o < 0 and from_stalkers and s.c_kind[-o - 1] >= STALKER):
+                if (o > 0 and from_units) or (o < 0 and from_stalkers and _hunts(s.c_kind[-o - 1])):
                     d2 = (yy - y - dy) ** 2 + (xx - x - dx) ** 2
                     fear += 1.0 / (d2 + 0.1)
         if fear < best_fear:
@@ -1026,7 +1085,7 @@ def _grazer_act(s, i):
     for yy in range(max(0, y - r), min(SIZE, y + r + 1)):
         for xx in range(max(0, x - r), min(SIZE, x + r + 1)):
             o = s.occ[yy, xx]
-            if o > 0 or (o < 0 and s.c_kind[-o - 1] >= STALKER):
+            if o > 0 or (o < 0 and _hunts(s.c_kind[-o - 1])):
                 nearest = min(nearest, max(abs(yy - y), abs(xx - x)))
     # Bold grazers let things get closer; all of them zone out now and then.
     if nearest <= s.c_vision[i] * (1 - 0.5 * s.c_bold[i]) and np.random.random() > 0.08:
@@ -1224,6 +1283,95 @@ def _guardian_act(s, i, reward, done):
 
 
 @njit(cache=True)
+def _behemoth_act(s, i, reward, done):
+    """Ambles along with its herd. Once hurt, it stands its ground and kicks whoever is closest."""
+    y, x = s.c_y[i], s.c_x[i]
+    if s.c_hp[i] < CRITTER_HP[BEHEMOTH] * _bulk(s, i) - 0.01:
+        n, target = 0, -1
+        for yy in range(max(0, y - 1), min(SIZE, y + 2)):
+            for xx in range(max(0, x - 1), min(SIZE, x + 2)):
+                if s.occ[yy, xx] > 0:
+                    n += 1
+                    if np.random.randint(n) == 0:
+                        target = s.occ[yy, xx] - 1
+        if target >= 0:
+            if np.random.random() < BEHEMOTH_KICK_CHANCE:
+                _bite_drone(s, i, target, BEHEMOTH_DAMAGE * _bulk(s, i), reward, done)
+            return
+    s.c_acc[i] += s.c_speed[i]
+    if s.c_acc[i] < 1:
+        return
+    s.c_acc[i] -= 1
+    hy, hx = int(s.herds[s.c_home[i], 0]), int(s.herds[s.c_home[i], 1])
+    if max(abs(y - hy), abs(x - hx)) > HERD_SPREAD:
+        _approach(s, i, hy, hx)
+    elif np.random.random() < 0.3:
+        _wander(s, i)
+
+
+@njit(cache=True)
+def _pasture(s):
+    """Somewhere on land for a herd to go, away from the Overmind."""
+    near = DRILL_DISTANCE if s.drill[0] else HERD_DISTANCE
+    reach = DRILL_REACH if s.drill[0] else FIRST_REACH if s.clock[TICK] == 0 else SIZE
+    y, x = s.core[0], s.core[1]
+    for _ in range(1000):
+        yy, xx = np.random.randint(8, SIZE - 8), np.random.randint(8, SIZE - 8)
+        if s.mainland[yy, xx] and s.terrain[yy, xx] == LAND and s.fertility[yy, xx] > 0.1 and _near_core(s, yy, xx, reach) and not _near_core(
+                s, yy, xx, near):
+            return yy, xx
+    return y, x
+
+
+@njit(cache=True)
+def _join_herd(s, h, y, x, size=1.0):
+    if not place_wild_critter(s, BEHEMOTH, y, x):
+        return False
+    i = -s.occ[y, x] - 1
+    s.c_home[i], s.c_energy[i], s.c_hp[i] = h, size, CRITTER_HP[BEHEMOTH] * size
+    return True
+
+
+@njit(cache=True)
+def _found_herd(s, h):
+    y, x = _pasture(s)
+    s.herds[h, 0], s.herds[h, 1], s.herds[h, 2], s.herds[h, 3], s.herds[h, 4] = y, x, y, x, 0
+    placed = 0
+    for _ in range(200):
+        if placed == HERD_START:
+            break
+        yy, xx = y + np.random.randint(-4, 5), x + np.random.randint(-4, 5)
+        if _inside(yy, xx) and s.mainland[yy, xx]:
+            placed += _join_herd(s, h, yy, xx, CALF if placed < CALVES else 1.0)
+
+
+@njit(cache=True)
+def _herds_live(s):
+    """Herds move on with the seasons, grow slowly, and take long to come back once wiped out."""
+    size = np.zeros(HERDS, np.int64)
+    for i in range(MAX_CRITTERS):
+        if s.c_kind[i] == BEHEMOTH:
+            size[s.c_home[i]] += 1
+    for h in range(HERDS):
+        herd = s.herds[h]
+        if s.clock[TICK] % (YEAR // 4) == 0:
+            herd[2], herd[3] = _pasture(s)
+        far = np.sqrt((herd[2] - herd[0]) ** 2 + (herd[3] - herd[1]) ** 2)
+        if far > 1:
+            herd[0] += HERD_PACE * (herd[2] - herd[0]) / far
+            herd[1] += HERD_PACE * (herd[3] - herd[1]) / far
+        herd[4] = 0 if size[h] >= 2 else herd[4] + 1
+        if herd[4] > RETURN_TICKS:
+            _found_herd(s, h)
+    for i in range(MAX_CRITTERS):
+        if s.c_kind[i] == BEHEMOTH:
+            h = s.c_home[i]
+            if s.c_energy[i] >= 1 and 2 <= size[h] < HERD_MAX and np.random.random() < BREEDING:
+                dy, dx = _direction(np.random.randint(4))
+                size[h] += _join_herd(s, h, s.c_y[i] + dy, s.c_x[i] + dx, CALF)
+
+
+@njit(cache=True)
 def _critters_live(s, reward, done):
     grazers, stalkers = count_critters(s, GRAZER), count_critters(s, STALKER)
     for i in range(MAX_CRITTERS):
@@ -1233,6 +1381,11 @@ def _critters_live(s, reward, done):
         if kind == GUARDIAN:
             _guardian_act(s, i, reward, done)
             s.c_hp[i] = min(CRITTER_HP[kind], s.c_hp[i] + 0.01)
+            continue
+        if kind == BEHEMOTH:
+            _behemoth_act(s, i, reward, done)
+            s.c_hp[i] = min(CRITTER_HP[kind] * _bulk(s, i), s.c_hp[i] + BEHEMOTH_REGEN * _bulk(s, i))
+            s.c_energy[i] = min(1.0, s.c_energy[i] + (1 - CALF) / GROWING_UP)
             continue
         if kind == GRAZER:
             _grazer_act(s, i)
@@ -1312,7 +1465,7 @@ def _arrivals(s):
             y = s.core[0] + np.random.randint(-SPORE_RADIUS, SPORE_RADIUS + 1)
             x = s.core[1] + np.random.randint(-SPORE_RADIUS, SPORE_RADIUS + 1)
             if _open_for_egg(s, y, x):
-                if _add_egg(s, WORKER, y, x, SPORE_TICKS, 0):
+                if _add_egg(s, WORKER, y, x, SPORE_TICKS, 0, np.random.randint(STRAINS)):
                     s.counters[SPORES] += 1
                 break
 
@@ -1326,7 +1479,7 @@ def _arrivals(s):
             y = s.core[0] + np.random.randint(-SPORE_RADIUS, SPORE_RADIUS + 1)
             x = s.core[1] + np.random.randint(-SPORE_RADIUS, SPORE_RADIUS + 1)
             if _open_for_egg(s, y, x):
-                _add_egg(s, FIGHTER, y, x, SPORE_TICKS, 0)
+                _add_egg(s, FIGHTER, y, x, SPORE_TICKS, 0, np.random.randint(STRAINS))
 
     if pop >= OUTPOST_HIVE_SIZE:
         s.clock[OUTPOSTS_ON] = 1
@@ -1407,6 +1560,7 @@ def step(s, actions, signals, reward, done):
     _land_lives(s)
     _pheromones_drift(s)
     _blooms_drift(s)
+    _herds_live(s)
     _arrivals(s)
     s.clock[TICK] += 1
     update_weather(s)
@@ -1422,7 +1576,7 @@ def _within_reach(s, i):
     """Is there anything to eat, to bite, or to pick up right here?"""
     y, x, kind = s.u_y[i], s.u_x[i], s.u_kind[i]
     ground = s.meat[y, x] if kind == FIGHTER else s.food[y, x]
-    eat = s.u_energy[i] < MAX_ENERGY - 0.02 and (
+    eat = s.u_energy[i] < MAX_ENERGY[kind] - 0.02 and (
         ground > 0.01 or (s.store[0] > RESERVE + 0.01 and _at_nest(s, y, x)))
     gather = kind == WORKER and s.u_cargo[i] < CARGO - 0.01 and max(s.food[y, x], s.meat[y, x]) > 0.01
     attack = False
@@ -1458,10 +1612,12 @@ def survey(s, maps):
                 maps[3, py, px] = 255
                 if s.u_kind[o - 1] == FIGHTER:
                     maps[FIGHTER_CHANNEL, py, px] = 255
-                maps[4, py, px] = int(min(1.0, max(0.0, s.u_energy[o - 1] / MAX_ENERGY)) * 255)
+                maps[4, py, px] = int(min(1.0, max(0.0, s.u_energy[o - 1] / MAX_ENERGY[s.u_kind[o - 1]])) * 255)
+                maps[STRAIN_CHANNEL + s.u_strain[o - 1], py, px] = 255
             elif o < 0:
                 j = -o - 1
-                maps[5, py, px] = int(CRITTER_SIZE[s.c_kind[j]] * 255)
+                maps[5, py, px] = int(CRITTER_SIZE[s.c_kind[j]] * _bulk(s, j) * 255)
+                maps[FLESH_CHANNEL, py, px] = int(CRITTER_MEAT[s.c_kind[j]] / CRITTER_MEAT[BEHEMOTH] * _bulk(s, j) * 255)
                 maps[6, py, px] = int(min(1.0, s.c_speed[j] / 2) * 255)
                 maps[7, py, px] = 128 + 100 * s.c_dy[j]
                 maps[8, py, px] = 128 + 100 * s.c_dx[j]
@@ -1496,7 +1652,8 @@ def feel(s, stats):
                 stats[i, k + 1] = s.food[yy, xx]
                 stats[i, k + 2] = min(1.0, s.meat[yy, xx])
                 if s.occ[yy, xx] < 0:
-                    stats[i, k + 3] = CRITTER_SIZE[s.c_kind[-s.occ[yy, xx] - 1]]
+                    j = -s.occ[yy, xx] - 1
+                    stats[i, k + 3] = CRITTER_SIZE[s.c_kind[j]] * _bulk(s, j)
         for c in range(PHEROMONES):
             here, k = s.pher[c, y, x], TRAIL + 3 * c
             down = s.pher[c, min(last, y + 1), x] - s.pher[c, max(0, y - 1), x]
@@ -1519,6 +1676,7 @@ def feel(s, stats):
         stats[i, N_SENSES + 4] = dy
         stats[i, N_SENSES + 5] = dx
         stats[i, N_SENSES + 6] = dist / SIZE
+        stats[i, STRAIN] = s.u_strain[i]
 
 
 # ---------------------------------------------------------------------------
@@ -1574,8 +1732,12 @@ def smite(s, y, x, radius, reward, done):
 
 
 def make_sparring(s, fighters):
-    """Turn a dream into a training ground: predators from the start, and fighters to meet them."""
+    """Turn a dream into a training ground: predators and prey close by, and fighters to meet them."""
     s.drill[0] = fighters
+    for i in np.flatnonzero(s.c_kind == BEHEMOTH):
+        s.occ[s.c_y[i], s.c_x[i]] = s.c_kind[i] = 0
+    for h in range(HERDS):
+        _found_herd(s, h)
     s.clock[STALKERS_ON] = s.clock[GUARDIANS_ON] = 1
     immigrate(s, STALKER, 6)
 

@@ -102,7 +102,7 @@ def test_a_drone_is_tiny_and_never_learns_what_its_teacher_knows(hive):
     assert sum(p.numel() for p in drone) < 1100
     stats, message = torch.rand(8, w.N_STATS, device=hive.device), torch.rand(8, b.MESSAGES, device=hive.device)
     other = stats.clone()
-    other[:, w.N_SENSES:] = 5
+    other[:, w.N_SENSES:w.STRAIN] = 5
     for a, c in zip(hive.brain(stats, message), hive.brain(other, message)):
         assert torch.equal(a, c)
     assert not torch.equal(hive.brain.judge(stats), hive.brain.judge(other))
@@ -130,13 +130,151 @@ def test_drones_only_feel_what_is_near():
     assert lost[w.TRAIL + 3:w.TRAIL + 6].tolist() == [0, 1, 0]  # a trail to the south
 
 
-def test_each_caste_follows_its_own_call(hive):
-    stats = torch.zeros(3, w.N_STATS, device=hive.device)
-    stats[1, w.LOAD], stats[2, w.KIND] = 1, 1
-    assert b.caste_of(stats).tolist() == [0, 1, 2]
-    message = torch.zeros(3, b.MESSAGES, device=hive.device)
-    message[:, b.MOODS:] = torch.tensor([-1.0, 0, 0, 1, 1, 0], device=hive.device)  # up, right, down
-    assert hive.brain(stats, message)[0].argmax(1).tolist() == [w.UP, w.RIGHT, w.DOWN]
+def test_every_strain_follows_its_own_calls(hive):
+    stats = torch.zeros(4, w.N_STATS, device=hive.device)
+    stats[1, w.STRAIN], stats[2, w.LOAD], stats[3, w.KIND] = 2, 1, 1
+    stats[2:, w.STRAIN] = 2
+    assert b.call_for(stats).tolist() == [1, 3, 0, 1 + w.STRAINS + 2]
+    message = torch.zeros(4, b.MESSAGES, device=hive.device)
+    calls = message[:, b.MOODS:].view(4, b.CALLS, 2)
+    calls[:, 1, 0], calls[:, 3, 0] = -1, 1  # empty workers of strain 1 up, of strain 3 down
+    calls[:, 0, 1], calls[:, 1 + w.STRAINS + 2, 1] = -1, 1  # anyone loaded left, fighters of strain 3 right
+    assert hive.brain(stats, message)[0].argmax(1).tolist() == [w.UP, w.DOWN, w.LEFT, w.RIGHT]
+
+
+def test_eggs_pass_on_their_strain():
+    s = empty_field()
+    s.store[0] = 40
+    y, x = map(int, s.core)
+    assert w.lay(s, w.FIGHTER, y // 8, x // 8, 8, np.ones((w.SIZE, w.SIZE), np.bool_), 4, 3) == w.CLUTCH
+    for _ in range(400):
+        w._brood_lives(s, np.zeros(w.MAX_UNITS, np.bool_))
+    assert s.u_alive.sum() == w.CLUTCH and (s.u_strain[s.u_alive] == 3).all() and (s.u_kind[s.u_alive] == w.FIGHTER).all()
+
+
+def hunt(workers, fighters, luck=0, ticks=120):
+    """Drones around one behemoth, all biting. Returns survivors and whether it fell."""
+    s = empty_field()
+    w.seed_rng(luck)  # making a world resets the dice
+    assert w._join_herd(s, 0, 60, 60)
+    s.herds[0, :4] = 60, 60, 60, 60
+    ring = [(59, 60), (61, 60), (60, 59), (60, 61), (59, 59), (61, 61), (59, 61), (61, 59)]
+    for k in range(workers + fighters):
+        assert w.seed_drone(s, *ring[k], w.FIGHTER if k < fighters else w.WORKER)
+    r, d = np.zeros(w.MAX_UNITS, np.float32), np.zeros(w.MAX_UNITS, np.bool_)
+    for _ in range(ticks):
+        for i in np.flatnonzero(s.u_alive):
+            w._unit_act(s, i, w.ATTACK, 0, r)
+        w._critters_live(s, r, d)
+        if not s.c_kind.any():
+            break
+    return s.u_alive.sum(), not s.c_kind.any(), s
+
+
+def test_behemoths_need_a_pack_and_feed_a_hive():
+    for workers, fighters, low, high in ((1, 0, 0, 0.05), (0, 1, 0, 0.6), (6, 0, 0.9, 1), (0, 3, 0.9, 1), (3, 1, 0.8, 1)):
+        fell = np.mean([hunt(workers, fighters, luck)[1] for luck in range(30)])
+        assert low <= fell <= high, (workers, fighters, fell)
+    left, fell, s = hunt(0, 4)
+    assert fell and left == 4 and s.counters[w.KILLED_BEHEMOTHS] == 1
+    assert s.meat.sum() * w.MEAT_VALUE > 15  # many loads, not one
+
+
+def test_one_worker_can_take_a_calf():
+    s = empty_field()
+    w.seed_rng(2)
+    assert w._join_herd(s, 0, 60, 60, w.CALF) and w.seed_drone(s, 60, 61)
+    s.herds[0, :4] = 60, 60, 60, 60
+    r, d = np.zeros(w.MAX_UNITS, np.float32), np.zeros(w.MAX_UNITS, np.bool_)
+    for _ in range(20):
+        w._unit_act(s, 0, w.ATTACK, 0, r)
+        w._critters_live(s, r, d)
+    assert not s.c_kind.any() and s.u_hp[0] > 0.4
+    assert 2 < s.meat.sum() * w.MEAT_VALUE < 5
+    assert w._join_herd(s, 0, 80, 80, w.CALF)
+    for _ in range(w.GROWING_UP + 50):
+        w._critters_live(s, r, d)
+    assert s.c_energy[0] == 1 and s.c_hp[0] == pytest.approx(w.CRITTER_HP[w.BEHEMOTH])
+
+
+def test_first_herds_are_within_reach_and_closer_in_training():
+    for seed in range(5):
+        s = w.new_world(seed)
+        away = np.abs(s.herds[:, :2] - s.core).max(1)
+        assert (away >= w.HERD_DISTANCE - 1).all() and (away <= w.FIRST_REACH).all()
+        assert s.mainland[tuple(s.core)] and s.mainland[s.c_y[s.c_kind == w.BEHEMOTH], s.c_x[s.c_kind == w.BEHEMOTH]].all()
+        w.make_sparring(s, 30)
+        away = np.abs(s.herds[:, :2] - s.core).max(1)
+        assert (away <= w.DRILL_REACH).all() and w.count_critters(s, w.BEHEMOTH) > 9
+        check_bodies(s)
+
+
+def test_behemoths_leave_peaceful_drones_alone():
+    s = empty_field()
+    assert w._join_herd(s, 0, 60, 60) and w.seed_drone(s, 60, 61)
+    s.herds[0, :4] = 60, 60, 60, 60
+    r, d = np.zeros(w.MAX_UNITS, np.float32), np.zeros(w.MAX_UNITS, np.bool_)
+    for _ in range(200):
+        w._critters_live(s, r, d)
+    assert s.u_hp[0] == 1
+
+
+def test_herds_grow_back_only_if_some_are_spared():
+    s = empty_field()
+    s.herds[:, 4] = 0
+    s.herds[0, :4] = 60, 60, 60, 60
+    assert w._join_herd(s, 0, 60, 60) and w._join_herd(s, 0, 62, 60) and w._join_herd(s, 1, 90, 90)
+    s.clock[w.TICK] = 1
+    w.seed_rng(1)
+    r, d = np.zeros(w.MAX_UNITS, np.float32), np.zeros(w.MAX_UNITS, np.bool_)
+    for _ in range(2400):
+        w._herds_live(s)
+        w._critters_live(s, r, d)
+    size = np.bincount(s.c_home[s.c_kind == w.BEHEMOTH], minlength=w.HERDS)
+    assert size[0] > 4 and size[1] == 1 and size[2] == 0
+    for _ in range(200):
+        w._herds_live(s)
+    size = np.bincount(s.c_home[s.c_kind == w.BEHEMOTH], minlength=w.HERDS)
+    assert size[1] >= 3 and size[2] >= 3  # in time, new ones wander in
+
+
+def test_meat_builds_the_hive_and_plants_barely_do():
+    loads = []
+    for ground in ("food", "meat"):
+        s = empty_field()
+        assert w.seed_drone(s, 20, 20)
+        getattr(s, ground)[20, 20] = 1
+        for _ in range(2):
+            act(s, 0, w.GATHER)
+        loads.append(float(s.u_cargo[0]))
+    assert loads[1] > 3 * loads[0] > 0
+
+
+def test_the_overmind_learns_which_strain_pays(hive):
+    """Clutches of one strain do well, all others badly: it should lay more of that one."""
+    for _ in range(b.LEADUP + 2):
+        for _ in range(b.THOUGHT_EVERY):
+            hive.tick()
+    views, recall = [view for view, _ in hive.album], hive.album[0][1]
+    legal = torch.ones(w.N_BROODS, b.REGIONS**2, dtype=torch.bool, device=hive.device)
+
+    def opinion():
+        with torch.no_grad():
+            _, laying, _ = hive.brain.overmind(torch.stack(views)[:, :1].float(), recall[:1].float(), last=True)
+        return laying[3][0, 0].softmax(0)
+
+    before = opinion()
+    for _ in range(12):
+        now = opinion()
+        hive.judged = [{"kind": w.WORKER, "region": 5, "strain": k % w.STRAINS, "strain_logp": now[k % w.STRAINS].log(),
+                        "what_logp": torch.tensor(-1.4, device=hive.device), "where_logp": torch.tensor(-5.5, device=hive.device),
+                        "worth": torch.tensor(0.0, device=hive.device), "outcome": 2.0 if k % w.STRAINS == 2 else 0.0,
+                        "foresight": 0.0, "world": 0, "views": views, "recall": recall, "legal": legal,
+                        "may_wait": torch.tensor(True, device=hive.device)} for k in range(48)]
+        hive._learn_laying()
+        while hive.laying_lessons:
+            hive._learn_one_clutch()
+    assert opinion()[2] > before[2] + 0.1
 
 
 def test_home_can_be_anywhere_so_the_overmind_has_to_look():
@@ -279,6 +417,10 @@ def test_haul_store_lay_and_hatch():
     s.u_brood[0] = 7
     for _ in range(4):
         assert act(s, 0, w.GATHER) > 0
+    assert s.u_cargo[0] == pytest.approx(w.PLANT_VALUE) and s.food[y, x + 4] == 0
+    s.meat[y, x + 4] = 1.0
+    for _ in range(2):
+        assert act(s, 0, w.GATHER) > 0
     assert s.u_cargo[0] == pytest.approx(w.CARGO) and s.store[0] == 0
     there = act(s, 0, w.LEFT)
     back = act(s, 0, w.RIGHT)
@@ -323,8 +465,9 @@ def test_fighters_live_on_meat_and_win_in_groups():
     s.meat[10, 10] = 1
     assert act(s, 0, w.EAT) > 0
 
-    def survivors(count):
+    def survivors(count, luck):
         s = empty_field()
+        w.seed_rng(luck)  # making a world resets the dice
         s.blooms[0, 0], s.blooms[0, 1] = 60, 60
         assert w.place_critter(s, w.GUARDIAN, 60, 60, 0.6, 6.0, 1.0, 1.0)
         for k in range(count):
@@ -337,9 +480,8 @@ def test_fighters_live_on_meat_and_win_in_groups():
                 w._guardian_act(s, 0, r, d)
         return s.u_alive.sum(), s.c_kind[0] == w.NONE
 
-    w.seed_rng(0)
-    alone = [survivors(1) for _ in range(20)]
-    pack = [survivors(4) for _ in range(20)]
+    alone = [survivors(1, luck) for luck in range(20)]
+    pack = [survivors(4, luck) for luck in range(20)]
     assert sum(won for _, won in alone) < 5
     assert sum(won for _, won in pack) == 20 and np.mean([left for left, _ in pack]) > 3
 
@@ -352,7 +494,7 @@ def test_outposts_extend_the_hive_and_wither_unpaid():
     options = w.lay_options(s, seen, 8)
     home = tuple(int(c) // 8 for c in s.core)
     assert options[w.WORKER][home] and not options[w.OUTPOST][home]
-    assert not options[w.FIGHTER].any()  # locked until stalkers find the hive
+    assert options[w.FIGHTER][home]  # hunters are welcome from the start
     ry, rx = map(int, np.argwhere(options[w.OUTPOST])[0])
     assert w.lay(s, w.OUTPOST, ry, rx, 8, seen, 3) == 1
     for _ in range(310):
@@ -553,7 +695,7 @@ def test_a_loud_shared_thought_cannot_drown_the_regions():
     shout = torch.randn(1, 1, b.RECALL) * 100  # every region remembers the same loud thing
     spread = []
     for recall in (torch.zeros(2, b.TOKENS, b.RECALL), shout.expand(2, b.TOKENS, -1)):
-        _, (_, where, _), _ = mind(views, recall)
+        _, (_, where, *_), _ = mind(views, recall)
         spread.append(where.std(-1).mean().item())
     assert spread[1] > 0.5 * spread[0]
 
@@ -606,7 +748,7 @@ def test_regions_get_credit_from_the_drones_that_listened():
 
 
 def test_the_voice_learns_from_trials(hive, monkeypatch):
-    """If empty workers do better wherever they are pushed right, the Overmind should call them right."""
+    """If loaded workers do better wherever they are pushed right, the Overmind should call them right."""
     monkeypatch.setattr(hive, "_learn_one", lambda: hive.lessons.clear())
     while hive.rounds == 0:
         hive.tick()
@@ -618,4 +760,21 @@ def test_the_voice_learns_from_trials(hive, monkeypatch):
     hive._voice_loss(raw, group).backward()
     push = -raw.grad.mean((0, 2, 3))
     assert push.argmax() == b.MOODS + 1 and push.max() > 5 * push.abs().median()
-    assert push[b.MOODS + 2:].abs().max() == 0  # the other castes have nothing to learn from this
+    assert push[b.MOODS + 2:].abs().max() == 0  # nobody else has anything to learn from this
+
+
+def test_training_wheels_come_off():
+    praise = []
+    for tick in (0, 20_000, 40_000):
+        s = empty_field()
+        s.clock[w.TICK] = tick
+        y, x = map(int, s.core)
+        assert w.seed_drone(s, y, x + 6)
+        s.meat[y, x + 6] = 1
+        picked = act(s, 0, w.GATHER) / s.u_cargo[0]
+        step = act(s, 0, w.LEFT) / s.u_cargo[0]
+        assert step + act(s, 0, w.RIGHT) / s.u_cargo[0] == pytest.approx(0, abs=1e-6)  # pacing never pays
+        praise.append((picked, step))
+    young, growing, grown = praise
+    assert grown == pytest.approx((w.REWARD_GATHER, w.REWARD_HOMEWARD), rel=1e-3)
+    assert young[0] > growing[0] > grown[0] and young[1] > growing[1] > grown[1]

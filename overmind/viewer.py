@@ -27,7 +27,8 @@ OVERLAYS = ["Terrain", "Trails", "Calls", "Memory", "Impact", "Brood"]
 CALLS, IMPACT, BROOD = 2, 4, 5
 
 MINT, GOLD = (96, 228, 192), (255, 202, 117)
-FIGHTER, GUARDIAN = (255, 138, 196), (255, 120, 48)
+FIGHTER, GUARDIAN, BEHEMOTH = (255, 138, 196), (255, 120, 48), (214, 226, 240)
+STRAINS = [(130, 200, 255), (255, 214, 102), (150, 240, 140), (240, 130, 220)]
 DRONE = ["..##..", ".####.", "##..##", "######", ".####.", ".#..#."]
 EGG = ["......", "..##..", ".####.", ".####.", "..##..", "......"]
 # In drawing order: things on the ground first.
@@ -42,9 +43,11 @@ SPRITES = {
     "grazer": (GRAZER, ["......", ".###.#", "######", "#####.", "#..#..", "#..#.."]),
     "stalker": (STALKER, ["#....#", "##..##", "######", "#.##.#", ".####.", ".#..#."]),
     "guardian": (GUARDIAN, ["##..##", "######", "#.##.#", "######", "######", "#.##.#"]),
+    "calf": (BEHEMOTH, ["......", "#....#", "######", ".####.", "######", ".#..#."]),
+    "behemoth": (BEHEMOTH, ["#....#", "######", "#.##.#", "######", "######", "##..##"]),
     "overmind": ((226, 190, 255), [".####.", "##.###", "#.##.#", "###.##", ".####.", "#.##.#"]),
 }
-BIG = {"outpost": 2, "guardian": 2, "overmind": 4}  # drawn larger than their one tile
+BIG = {"outpost": 2, "guardian": 2, "behemoth": 3, "overmind": 4}  # drawn larger than their one tile
 FORETOLD = (104, 88, 140)  # what the Overmind expects, behind what happens
 BROOD_COLORS = np.array([HIVE, FIGHTER, MINT], float)
 
@@ -86,6 +89,7 @@ class Viewer:
         self.panel_height = 0
         self.step_once = False
         self.comparison = {}
+        self.strain = 0  # whose calls to show: 0 everyone's average, then one strain at a time
         self.unlocked = hive.world.clock.copy()
         self.title = pygame.font.SysFont("segoeui", 17, bold=True)
         self.history = deque(maxlen=1500)
@@ -152,7 +156,7 @@ class Viewer:
                 self.last_action = w.ACTION_NAMES[self.hive.actions[self.watch - 1]]
         if tick % 20 == 0:
             self.history.append((*self.census(), int(self.hive.outlook[0])))
-        for k, news in ((w.STALKERS_ON, "Stalkers have found the hive. Fighters unlocked"),
+        for k, news in ((w.STALKERS_ON, "Stalkers have found the hive"),
                         (w.OUTPOSTS_ON, "The hive is big enough for outposts"),
                         (w.GUARDIANS_ON, "Guardians now hold the richest blooms")):
             if s.clock[k] and not self.unlocked[k]:
@@ -255,6 +259,8 @@ class Viewer:
                 self.overlay = (self.overlay + 1) % len(OVERLAYS)
             elif e.key == pygame.K_i:
                 self.overlay = 0 if self.overlay == IMPACT else IMPACT
+            elif e.key == pygame.K_k:
+                self.overlay, self.strain = CALLS, (self.strain + 1) % (1 + w.STRAINS) if self.overlay == CALLS else self.strain
             elif e.key == pygame.K_c:
                 self.challenge((int(self.hive.world.challenge[0]) + 1) % len(w.CHALLENGES))
             elif e.key in (pygame.K_PERIOD, pygame.K_COMMA):
@@ -539,11 +545,16 @@ class Viewer:
             g[:] = (g * 0.55).astype(np.uint8)
 
     def draw_calls(self, point):
-        """Where the Overmind is pulling each caste from every region."""
-        calls = self.hive.moods[0, 3:].cpu().numpy()
+        """Where the Overmind is pulling its drones from every region."""
+        calls, s, k = self.hive.moods[0, 3:].cpu().numpy(), self.hive.world, self.strain
         n = calls.shape[-1]
         side = w.SIZE / n
-        for (dys, dxs), color in zip(calls.reshape(3, 2, n, n), (INK, GOLD, FIGHTER)):
+        calls = calls.reshape(-1, 2, n, n)
+        empty, fighter = calls[1:1 + w.STRAINS], calls[1 + w.STRAINS:]
+        shown = (empty.mean(0), calls[0], fighter.mean(0)) if k == 0 else (empty[k - 1], calls[0], fighter[k - 1])
+        for i in np.flatnonzero(s.u_alive & ((k == 0) | (s.u_strain == k - 1))):
+            pygame.draw.circle(self.screen, STRAINS[s.u_strain[i]], point(s.u_y[i], s.u_x[i]), max(3, round(self.scale * 0.6)), 1)
+        for (dys, dxs), color in zip(shown, (INK if k == 0 else STRAINS[k - 1], GOLD, FIGHTER)):
             for (ry, rx), length in np.ndenumerate(np.hypot(dys, dxs)):
                 if length < 0.08:
                     continue
@@ -554,8 +565,9 @@ class Viewer:
                 pygame.draw.line(self.screen, color, point(y, x), (a, b), 2)
                 pygame.draw.polygon(self.screen, color, [(a + 5*dx, b + 5*dy), (a - 3*dy, b + 3*dx), (a + 3*dy, b - 3*dx)])
         heading = "THE OVERMIND CALLS" if self.hive.overmind_on else "OVERMIND MUTED"
-        self.card([heading, "White   empty workers      Gold   loaded workers", "Pink   fighters      Tint   mood"],
-                  12, self.map_size - 98, MINT)
+        who = "All strains together" if k == 0 else f"Strain {k}"
+        self.card([heading, f"{who}    /    K for the next strain", ("White" if k == 0 else "Its colour") + "   empty workers",
+                   "Gold   loaded workers      Pink   fighters"], 12, self.map_size - 118, MINT)
 
     def draw_impact(self, point):
         """Show probability changes with identical inputs, without sampling an action."""
@@ -591,7 +603,7 @@ class Viewer:
             act, signal = self.hive.explain(i)
             wants = sorted(zip(act, w.ACTION_NAMES), reverse=True)[:3]
             lines = [
-                f"{w.BROOD_NAMES[s.u_kind[i]].title()} {o}    /    age {s.u_age[i]:,}",
+                f"{w.BROOD_NAMES[s.u_kind[i]].title()} {o}    /    strain {s.u_strain[i] + 1}    /    age {s.u_age[i]:,}",
                 f"Energy {s.u_energy[i]:.2f}    Health {s.u_hp[i] / w.UNIT_HP[s.u_kind[i]]:.0%}"
                 + (f"    Carrying {s.u_cargo[i]:.2f}" if s.u_kind[i] == w.WORKER else ""),
                 "Intent    " + "    ".join(f"{n} {p:.0%}" for p, n in wants),
@@ -670,9 +682,10 @@ class Viewer:
         detail = f"Drought   {s.clock[w.DROUGHT_UNTIL] - tick} ticks left" if drought else f"Plant growth   {w.growth_factor(s):.2f}x"
         self.text(f"Tick {tick:,}     {detail}", (x, y + 36), self.small, GOLD if drought else DIM)
         y += 61
-        groups = (("Drones", "worker", HIVE), ("Grazers", "grazer", GRAZER), ("Stalkers", "stalker", STALKER))
-        for k, ((name, art, color), count) in enumerate(zip(groups, self.census())):
-            cx = x + k * width // 3
+        groups = (("Drones", "worker", HIVE), ("Grazers", "grazer", GRAZER), ("Stalkers", "stalker", STALKER),
+                  ("Herds", "behemoth", BEHEMOTH))
+        for k, ((name, art, color), count) in enumerate(zip(groups, (*self.census(), sum(len(self.frame.bodies[b][0]) for b in ("calf", "behemoth"))))):
+            cx = x + k * width // 4
             self.screen.blit(self.sprite(art, 19), (cx, y + 9))
             self.text(str(count), (cx + 23, y), self.big, color)
             self.text(name, (cx + 24, y + 31), self.small, DIM)
@@ -682,8 +695,8 @@ class Viewer:
         y += chart + 6
         c = s.counters
         self.text(f"Hatched {c[w.HATCHED]:,}    Starved {c[w.STARVED]:,}    Hunted {c[w.HUNTED]:,}", (x, y), self.small, DIM)
-        self.text(f"Kills   {c[w.KILLED_GRAZERS]:,} grazers   {c[w.KILLED_STALKERS]:,} stalkers   "
-                  f"{c[w.KILLED_GUARDIANS]:,} guardians", (x, y + 18), self.small, DIM)
+        self.text(f"Kills  {c[w.KILLED_GRAZERS]:,} grazers  {c[w.KILLED_STALKERS]:,} stalkers  "
+                  f"{c[w.KILLED_GUARDIANS]:,} guards  {c[w.KILLED_BEHEMOTHS]:,} behemoths", (x, y + 18), self.small, DIM)
         y += 44
         y = self.draw_brood(x, y, width)
         y = self.button_row(x, y, ["Play" if self.paused else "Pause"] + [n for n, _ in SPEEDS],
@@ -790,10 +803,16 @@ class Viewer:
         self.text(line, (x, y), self.small, DIM)
         y += 18
         if hive.last_clutch:
-            tick, kind, count, ry, rx = hive.last_clutch
+            tick, kind, count, ry, rx, strain = hive.last_clutch
             away = w.SIZE // len(hive.wishes[0]) * np.hypot(ry + 0.5 - s.core[0] / 8, rx + 0.5 - s.core[1] / 8)
-            line = f"Last laid {count} {w.BROOD_NAMES[kind]}{'s' if count > 1 else ''}, {away:.0f} tiles from the Overmind"
+            line = f"Last laid {count} {w.BROOD_NAMES[kind]}{'s' if count > 1 else ''}{f' of strain {strain + 1}' if kind != w.OUTPOST else ''}, {away:.0f} tiles away"
             self.text(line, (x, y), self.small, DIM)
+        y += 18
+        mix, meat = np.bincount(s.u_strain[s.u_alive], minlength=w.STRAINS), s.gathered[1] / max(1e-9, s.gathered.sum())
+        self.text("Strains", (x, y), self.small, DIM)
+        for k, n in enumerate(mix):
+            self.text(str(n), (x + 60 + k * 36, y), self.small, STRAINS[k])
+        self.text(f"Meat   {meat:.0%} of food", (x + 60 + 4 * 36, y), self.small, DIM)
         y += 22
         season, year = hive.outlook
         self.text("DREAD", (x, y), self.small, MINT)

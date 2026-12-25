@@ -77,7 +77,7 @@ The camera stops following a creature when it dies.
 | `[` `]` | shrink or grow the current brush |
 | Trail R, G, B | paint pheromones with the sidebar buttons |
 | Tab | terrain, pheromone trails, the Overmind's calls, remembered terrain and food, impact, brood |
-| C, I | cycle challenges, toggle the action comparison |
+| C, I, K | cycle challenges, toggle the action comparison, show the next strain's calls |
 | D, L, O | toggle drought, learning, the Overmind |
 | Wheel, right-drag | zoom over the map, scroll over the sidebar, pan with right-drag |
 | Esc, F5 | exit replay or return to the full map, save the live world |
@@ -95,7 +95,8 @@ around it, so no two hives can use the same directions home.
 
 **The nest.** Workers eat plants to stay alive and gather food as cargo. It drops off by
 itself within 2 tiles of the Overmind or an outpost. Stored food pays for eggs. Drones
-can also eat at a nest, but never the last 5 units, which are reserved for eggs.
+can also eat at a nest, but never the last 10 units, which are reserved for eggs. Plants keep
+a drone alive, but a load of them is worth little in the store. **Meat is what builds a hive.**
 
 | Egg | Cost | Hatches in | What it does |
 |---|---|---|---|
@@ -104,13 +105,18 @@ can also eat at a nest, but never the last 5 units, which are reserved for eggs.
 | Outpost | 2.0, then 6.0 as it grows | 300 ticks | A second drop-off that also sees. Costs food to maintain, and withers unpaid |
 
 An egg 40 tiles from the nearest nest costs double. Eggs crowded together hatch slower.
-Fighters unlock when stalkers arrive, outposts when the hive reaches 80 drones. If the hive
+Outposts unlock when the hive reaches 80 drones. If the hive
 falls below 64 drones and eggs, the spore bank adds free emergency eggs near the Overmind.
 
 **Critters** follow hand-written rules, but the speed, sight and boldness of grazers and
 stalkers mutate at birth.
 
 - **Grazers** eat the hive's plants and flee.
+- **Behemoths** live in three herds that move on every season. They ignore drones until hurt,
+  then kick hard: a lone drone usually dies, while two fighters or four workers bring one down.
+  One is worth 18 food, and workers have to haul it home. Calves are easy prey for a single
+  worker, worth little, and the herd's only future. A herd only grows back if at least
+  two are spared. Wiped out, it takes most of a year to return.
 - **Stalkers** arrive once the hive can feed itself. They pick off loners, eggs and
   outposts, and back away from groups. A fighter counts as two.
 - **Guardians** settle on the two richest blooms once the hive has killed 10 stalkers. One
@@ -148,11 +154,14 @@ have in common moves there too, so it can't drown out what makes each region dif
 It does two things with the result:
 
 - **It speaks.** Each region gets a three-number mood that bends the drones' reflexes (FiLM)
-  and three calls: one for empty workers, one for loaded workers, one for fighters. A call
-  is a pull toward regions the Overmind finds attractive for that caste. The calls start
-  silent. The **Calls** overlay draws them as arrows.
-- **It lays.** It picks wait, worker, fighter or outpost, then a region it can see and
-  afford. With a well-filled store it can go a season without laying, no longer. Press O to mute the Overmind: eggs are then laid by instinct, workers at home.
+  and nine calls: one for loaded workers, and one for the empty workers and one for the
+  fighters of each strain. A call is a pull toward regions the Overmind finds attractive for
+  those drones. The calls start silent. The **Calls** overlay draws them as arrows. Press K to
+  see one strain at a time.
+- **It lays.** It picks wait, worker, fighter or outpost, then one of four strains and a region
+  it can see and afford. Strains have the same bodies and reflexes, but each hears its own calls,
+  so drones standing side by side can be sent different ways. What a strain is for is up to the
+  Overmind. With a well-filled store it can go a season without laying, no longer. Press O to mute the Overmind: eggs are then laid by instinct, workers at home.
 
 **The Seer** (same file, CPU). A tiny network that only forecasts the average number of
 drones over the next season and the next year, and keeps restudying the last three years of
@@ -169,7 +178,8 @@ over the next 64 ticks. Drones learn from what they feel:
 
 - Energy eaten, food picked up (0.3 per unit) and food delivered (1.5 per unit)
 - Each step homeward with cargo. A step away costs the same, so pacing earns nothing
-- Damage to stalkers and guardians
+- A young hive gets extra praise for both of those. It fades between ticks 10,000 and 30,000
+- Damage to anything wild
 - A small nudge for a fighter when a hungry stalker is turned away only because of it
 - Death costs 1. A manual smite ends a drone's story without that penalty
 - 40% of each reward is the average of nearby drones
