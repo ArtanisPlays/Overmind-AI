@@ -99,7 +99,7 @@ def test_a_newborn_overmind_gives_no_orders_but_can_be_heard(hive):
 
 def test_a_drone_is_tiny_and_never_learns_what_its_teacher_knows(hive):
     drone = [p for part in (hive.brain.reflex, hive.brain.act, hive.brain.signal, hive.brain.film) for p in part.parameters()]
-    assert sum(p.numel() for p in drone) < 1100
+    assert sum(p.numel() for p in drone) < 1200
     stats, message = torch.rand(8, w.N_STATS, device=hive.device), torch.rand(8, b.MESSAGES, device=hive.device)
     other = stats.clone()
     other[:, w.N_SENSES:w.STRAIN] = 5
@@ -216,7 +216,7 @@ def test_behemoths_leave_peaceful_drones_alone():
     r, d = np.zeros(w.MAX_UNITS, np.float32), np.zeros(w.MAX_UNITS, np.bool_)
     for _ in range(200):
         w._critters_live(s, r, d)
-    assert s.u_hp[0] == pytest.approx(w.UNIT_HP[w.morph_of(s.u_kind[0], s.u_strain[0])])
+    assert s.u_hp[0] == pytest.approx(w.trait_hp(s.u_kind[0], s.u_traits[0, w.T_SHELL]))
 
 
 def test_herds_grow_back_only_if_some_are_spared():
@@ -266,8 +266,10 @@ def test_the_overmind_learns_which_strain_pays(hive):
     before = opinion()
     for _ in range(12):
         now = opinion()
+        tz = torch.full((w.N_TRAITS,), -0.62, device=hive.device)
         hive.judged = [{"kind": w.WORKER, "region": 5, "strain": k % w.STRAINS, "strain_logp": now[k % w.STRAINS].log(),
                         "what_logp": torch.tensor(-1.4, device=hive.device), "where_logp": torch.tensor(-5.5, device=hive.device),
+                        "trait_z": tz, "trait_logp": torch.tensor(-3.0, device=hive.device),
                         "worth": torch.tensor(0.0, device=hive.device), "outcome": 2.0 if k % w.STRAINS == 1 else 0.0,
                         "foresight": 0.0, "world": 0, "views": views, "recall": recall, "legal": legal,
                         "may_wait": torch.tensor(True, device=hive.device)} for k in range(48)]
@@ -392,7 +394,7 @@ def test_weather_changes_food_and_energy_and_can_be_disabled():
     assert w.seed_drone(s, 64, 100)
     initial = s.u_energy[0]
     act(s, 0, w.ATTACK)
-    upkeep = w.UNIT_UPKEEP[w.morph_of(s.u_kind[0], s.u_strain[0])]
+    upkeep = w.trait_upkeep(*s.u_traits[0])
     assert initial - s.u_energy[0] == pytest.approx(upkeep + w.ATTACK_COST + w.STORM_COST, abs=1e-6)
     w.set_challenge(s, w.CLASSIC)
     assert not s.weather.any()
@@ -414,13 +416,13 @@ def test_haul_store_lay_and_hatch():
     s = empty_field()
     y, x = map(int, s.core)
     assert w._place_unit(s, np.zeros(w.MAX_UNITS, np.bool_), y, x + 4, w.WORKER, 7, 0)
-    cap = w.CARGO[0]
+    cap = w.trait_cargo(w.WORKER, s.u_traits[0, w.T_HAUL])
     s.food[y, x + 4] = 1.0
-    for _ in range(3):
+    for _ in range(4):
         assert act(s, 0, w.GATHER) > 0
     assert s.u_cargo[0] == pytest.approx(w.PLANT_VALUE) and s.food[y, x + 4] == 0
     s.meat[y, x + 4] = 1.5
-    for _ in range(3):
+    for _ in range(2):
         assert act(s, 0, w.GATHER) > 0
     assert s.u_cargo[0] == pytest.approx(cap) and s.store[0] == 0
     there = act(s, 0, w.LEFT)
@@ -827,33 +829,97 @@ def test_scouts_see_further_and_drones_feel_packmates(hive):
     s.u_alive[:] = False
     s.occ[:] = 0
     s.n_alive[:] = False
-    assert w._place_unit(s, np.zeros(w.MAX_UNITS, np.bool_), 40, 40, w.WORKER, 0, 0)  # Harvester
-    seen_h = hive._remember(hive._survey())[0, 0].cpu().numpy()
-    assert seen_h[40, 40 + w.VIEW] > 0 and seen_h[40, 40 + w.VIEW + 3] == 0
-    s.u_strain[0] = 1  # Scout
-    seen_s = hive._remember(hive._survey())[0, 0].cpu().numpy()
-    assert seen_s[40, 40 + w.SCOUT_VIEW] > 0
+    # Low sight -> VIEW (5); medium sight -> MED_VIEW (7); high sight -> FAR_VIEW (10)
+    assert w._place_unit(s, np.zeros(w.MAX_UNITS, np.bool_), 40, 40, w.WORKER, 0, 0, 0.2, 0.2, 0.2, 0.1)
+    seen_lo = hive._remember(hive._survey())[0, 0].cpu().numpy()
+    assert seen_lo[40, 40 + w.VIEW] > 0 and seen_lo[40, 40 + w.MED_VIEW] == 0
+    s.u_traits[0, w.T_SIGHT] = 0.5
+    seen_md = hive._remember(hive._survey())[0, 0].cpu().numpy()
+    assert seen_md[40, 40 + w.MED_VIEW] > 0 and seen_md[40, 40 + w.FAR_VIEW] == 0
+    s.u_traits[0, w.T_SIGHT] = 0.9
+    seen_hi = hive._remember(hive._survey())[0, 0].cpu().numpy()
+    assert seen_hi[40, 40 + w.FAR_VIEW] > 0
 
-    # Packmate senses: ALLIES_NEAR and FIGHTERS_NEAR
-    assert w._place_unit(s, np.zeros(w.MAX_UNITS, np.bool_), 40, 41, w.FIGHTER, 0, 0)
-    assert w._place_unit(s, np.zeros(w.MAX_UNITS, np.bool_), 41, 40, w.FIGHTER, 0, 1)
+    # Packmate and trait senses
+    assert w._place_unit(s, np.zeros(w.MAX_UNITS, np.bool_), 40, 41, w.FIGHTER, 0, 0, 0.8, 0.7, 0.3, 0.2)
+    assert w._place_unit(s, np.zeros(w.MAX_UNITS, np.bool_), 41, 40, w.FIGHTER, 0, 1, 0.4, 0.9, 0.2, 0.1)
     stats = np.zeros((w.MAX_UNITS, w.N_STATS), np.float32)
     w.feel(s, stats)
     assert stats[0, w.ALLIES_NEAR] == pytest.approx(2 / 4.0)
     assert stats[0, w.FIGHTERS_NEAR] == pytest.approx(2 / 3.0)
-    assert stats[0, w.MORPH] == 1 and stats[1, w.MORPH] == 0 and stats[2, w.MORPH] == 1
+    assert stats[0, w.TRAIT_SENSE + w.T_SIGHT] == pytest.approx(0.9)
+    assert stats[1, w.TRAIT_SENSE + w.T_BITE] == pytest.approx(0.8)
 
 
 def test_morph_split_is_zero_mean(hive):
     om = hive.brain.overmind
     with torch.no_grad():
         om.split.weight.normal_(0, 0.2)
+        om.micro_split.weight.normal_(0, 0.2)
         om.appeal.weight.zero_()
+        om.micro_base.weight.zero_()
     views = torch.randn(1, 2, b.OVERMIND_CHANNELS, b.REGIONS, b.REGIONS, device=hive.device)
     recall = torch.zeros(2, b.TOKENS, b.RECALL, device=hive.device)
     with torch.no_grad():
         raw, _, _ = om(views, recall)
     calls = raw[:, b.MOODS:].view(2, b.CALLS, 2, b.REGIONS, b.REGIONS)
-    # With base appeal = 0, morph splits sum to zero within workers and within fighters
+    # With base appeal and micro_base = 0, squad splits sum to zero within workers and within fighters
     assert calls[:, 1:1 + w.STRAINS].mean(1).abs().max().item() < 1e-5
     assert calls[:, 1 + w.STRAINS:].mean(1).abs().max().item() < 1e-5
+
+
+def test_superlinear_trait_costs_and_micro_residuals(hive):
+    # Maxing all traits costs >3x a lean egg and burns >2x upkeep (anti-generalist pressure)
+    lean = w.trait_egg_cost(w.WORKER, 0.0, 0.0, 0.1, 0.1)
+    maxed = w.trait_egg_cost(w.WORKER, 1.0, 1.0, 1.0, 1.0)
+    assert maxed > 3 * lean
+    assert w.trait_upkeep(1.0, 1.0, 1.0, 1.0) > 2 * w.trait_upkeep(0.0, 0.0, 0.1, 0.1)
+    # Sharp local micro residual acts per-region even when appeal = 0
+    om = hive.brain.overmind
+    with torch.no_grad():
+        om.appeal.weight.zero_()
+        om.split.weight.zero_()
+        om.micro_base.weight.normal_(0, 0.3)
+    views = torch.randn(1, 1, b.OVERMIND_CHANNELS, b.REGIONS, b.REGIONS, device=hive.device)
+    recall = torch.zeros(1, b.TOKENS, b.RECALL, device=hive.device)
+    with torch.no_grad():
+        raw, _, _ = om(views, recall)
+    calls = raw[0, b.MOODS:].view(b.CALLS, 2, b.REGIONS, b.REGIONS)
+    assert calls.abs().mean().item() > 0.05
+
+
+def test_overmind_learns_custom_egg_traits(hive):
+    """High-Haul clutches pay well, low-Haul pay poorly: Overmind shifts Haul trait mean upward."""
+    for _ in range(b.LEADUP + 2):
+        for _ in range(b.THOUGHT_EVERY):
+            hive.tick()
+    views, recall = [view for view, _ in hive.album], hive.album[0][1]
+    legal = torch.ones(w.N_BROODS, b.REGIONS**2, dtype=torch.bool, device=hive.device)
+
+    def mean_haul():
+        with torch.no_grad():
+            _, laying, _ = hive.brain.overmind(torch.stack(views)[:, :1].float(), recall[:1].float(), last=True)
+        return laying[4][0, 5, 0].sigmoid()[w.T_HAUL].item(), laying[4][0, 5, 0], laying[5][0]
+
+    before, _, _ = mean_haul()
+    for _ in range(12):
+        _, mu, std = mean_haul()
+        batch = []
+        for k in range(48):
+            hi = k % 2 == 0
+            tz = mu.detach().clone()
+            tz[w.T_HAUL] = mu[w.T_HAUL].detach() + (1.0 if hi else -1.0)
+            tlp = (-0.5 * ((tz - mu.detach()) / std.detach()).square() - std.detach().log() - 0.5 * np.log(2 * np.pi)).sum()
+            batch.append({
+                "kind": w.WORKER, "region": 5, "strain": 0, "strain_logp": torch.tensor(-0.7, device=hive.device),
+                "what_logp": torch.tensor(-1.4, device=hive.device), "where_logp": torch.tensor(-5.5, device=hive.device),
+                "trait_z": tz, "trait_logp": tlp, "worth": torch.tensor(0.0, device=hive.device),
+                "outcome": 2.5 if hi else -0.5, "foresight": 0.0, "world": 0, "views": views, "recall": recall,
+                "legal": legal, "may_wait": torch.tensor(True, device=hive.device),
+            })
+        hive.judged = batch
+        hive._learn_laying()
+        while hive.laying_lessons:
+            hive._learn_one_clutch()
+    after, _, _ = mean_haul()
+    assert after > before + 0.08

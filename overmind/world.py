@@ -13,8 +13,8 @@ from numba import njit
 SIZE = 128
 MAX_UNITS = 1024
 MAX_CRITTERS = 256
-VIEW = 5  # through each drone, the Overmind sees this far. The drone itself only feels what it touches
-SCOUT_VIEW = 9  # Scouts range ahead with wider eyes for the Overmind
+VIEW = 5  # base vision radius for the Overmind through each drone
+MED_VIEW, FAR_VIEW = 7, 10  # wider eyes unlocked by high Sight trait (0.35+ and 0.70+)
 PHEROMONES = 3
 
 # --- unit actions ----------------------------------------------------------
@@ -27,30 +27,25 @@ N_SIGNALS = PHEROMONES + 1  # 0 is silence
 WORKER, FIGHTER, OUTPOST = range(3)
 BROOD_NAMES = ("worker", "fighter", "outpost")
 N_BROODS = 3
-STRAINS = 2  # morphs per caste: Harvester/Scout (workers) and Hunter/Brute (fighters)
-MORPH_NAMES = ("Harvester", "Scout", "Hunter", "Brute")
+STRAINS = 2  # voice squads per caste: lets the Overmind split drones standing together
+T_BITE, T_SHELL, T_HAUL, T_SIGHT = range(4)
+TRAIT_NAMES = ("Bite", "Shell", "Haul", "Sight")
+N_TRAITS = 4
+DEFAULT_TRAIT = 0.35
 
 # --- terrain ---------------------------------------------------------------
 LAND, WATER, WALL = 0, 1, 2
 
-# --- unit economics (indexed by morph = kind * STRAINS + strain: Harvester, Scout, Hunter, Brute) ---
-UNIT_UPKEEP = (0.0040, 0.0035, 0.0034, 0.0044)
-MOVE_COST = (0.0014, 0.0007, 0.0007, 0.0014)
+# --- unit economics (custom-engineered per clutch from Bite, Shell, Haul, Sight in [0, 1]) ---
 ATTACK_COST = 0.003
 SIGNAL_COST = 0.0003
 BITE = 0.15  # food a drone eats per action
 FOOD_ENERGY = 0.4  # energy per unit of plant food
 MEAT_ENERGY = 0.8  # energy per unit of meat or stored hive food
 STORE_ENERGY = 0.8  # concentrated pantry food feeds hungry drones at home efficiently
-MAX_ENERGY = (1.2, 1.2, 2.4, 2.8)
 UNIT_REGEN = 0.004
-UNIT_HP = (1.1, 0.85, 1.5, 3.0)
-UNIT_DAMAGE = (0.15, 0.13, 0.45, 0.65)
-PACK_WEIGHT = (1, 1, 2, 3)  # how intimidating each morph is to stalkers
 
 # --- hauling: food only counts for the hive once it is carried home ---------
-CARGO = (1.6, 0.55, 0.0, 0.0)  # Harvesters haul heavy loads; Scouts travel light
-GATHER_BITE = (0.40, 0.15, 0.0, 0.0)
 MEAT_VALUE = 1.6  # stored food per unit of meat a worker brings back
 PLANT_VALUE = 0.18  # ...and per unit of plants. Grazing keeps you alive; hunting builds an empire
 DROP_RADIUS = 2  # cargo drops off by itself this close to the Overmind or an outpost
@@ -60,10 +55,9 @@ RESERVE = 0.5  # hungry drones at a nest can snack whenever the pantry isn't emp
 
 # --- eggs --------------------------------------------------------------------
 MAX_EGGS = 160
-EGG_COST = (1.0, 1.0, 1.3, 1.8, 2.0)  # Harvester, Scout, Hunter, Brute, Outpost
+BASE_EGG_COST = (0.70, 0.95, 2.0)  # worker base, fighter base, outpost
 OUTPOST_FEED = 0.02  # an outpost egg also eats this much per tick while it grows, or waits
 EGG_TICKS = (150.0, 200.0, 300.0)
-HATCH_ENERGY = (0.75, 0.75, 2.0, 2.3)
 CLUTCH = 3  # eggs per laying decision; outposts come one at a time
 DISTANCE_COST = 1 / 40  # an egg 40 tiles from the nearest nest costs twice as much
 CROWD_RADIUS = 2
@@ -201,17 +195,19 @@ COUNTER_NAMES = ["hatched", "starved", "hunted", "spores", "grazers killed", "st
 
 EGG_CHANNEL, NEST_CHANNEL, FIGHTER_CHANNEL = 9 + PHEROMONES, 10 + PHEROMONES, 11 + PHEROMONES
 FLESH_CHANNEL = 12 + PHEROMONES  # how much meat is on a living critter
-STRAIN_CHANNEL = 13 + PHEROMONES  # the first of one per strain: where its drones are
-N_CHANNELS = 13 + PHEROMONES + STRAINS
+STRAIN_CHANNEL = 13 + PHEROMONES  # the first of one per squad: where its drones are
+SIGHT_CHANNEL = STRAIN_CHANNEL + STRAINS  # each drone's Sight trait, driving Overmind vision range
+N_CHANNELS = SIGHT_CHANNEL + 1
 
-# What a drone feels: its body, the ground under it and on four sides, trails, and home if near.
+# What a drone feels: its body, the ground under it and on four sides, trails, home if near, packmates, and own traits.
 NEST_SMELL = 12  # tiles from which a nest can be smelled
 ENERGY, HEALTH, LOAD, KIND, FOOD_HERE, MEAT_HERE = range(6)
 AROUND = 6  # up, down, left, right: blocked, food, meat, size of any critter
 TRAIL = AROUND + 4 * 4  # per pheromone: strength here, then which way it gets stronger (dy, dx)
 HOME = TRAIL + 3 * PHEROMONES  # smell of the nearest nest: strength, dy, dx
-ALLIES_NEAR, FIGHTERS_NEAR, MORPH = HOME + 3, HOME + 4, HOME + 5  # local packmates & own morph
-CAN_EAT, CAN_ATTACK, CAN_GATHER = MORPH + 1, MORPH + 2, MORPH + 3  # which actions could do anything
+ALLIES_NEAR, FIGHTERS_NEAR = HOME + 3, HOME + 4  # local packmates
+TRAIT_SENSE = HOME + 5  # own Bite, Shell, Haul, Sight
+CAN_EAT, CAN_ATTACK, CAN_GATHER = TRAIT_SENSE + N_TRAITS, TRAIT_SENSE + N_TRAITS + 1, TRAIT_SENSE + N_TRAITS + 2
 N_SENSES = CAN_GATHER + 1
 # What only the drones' teacher knows: season (2), hive size, stores, and the true way home (3).
 N_STATS = N_SENSES + 7 + 1
@@ -240,6 +236,7 @@ class State(NamedTuple):
     u_cargo: np.ndarray
     u_brood: np.ndarray  # which laying decision this drone came from
     u_strain: np.ndarray
+    u_traits: np.ndarray  # (MAX_UNITS, N_TRAITS): Bite, Shell, Haul, Sight in [0, 1]
     c_kind: np.ndarray
     c_y: np.ndarray
     c_x: np.ndarray
@@ -259,6 +256,7 @@ class State(NamedTuple):
     e_left: np.ndarray
     e_brood: np.ndarray
     e_strain: np.ndarray
+    e_traits: np.ndarray  # (MAX_EGGS, N_TRAITS)
     egg: np.ndarray  # 0 empty, i+1 egg i; eggs lie on the ground and block nothing
     n_alive: np.ndarray
     n_y: np.ndarray
@@ -383,6 +381,7 @@ def new_world(seed=0):
         u_cargo=units(np.float32),
         u_brood=units(np.int64),
         u_strain=units(np.int64),
+        u_traits=np.full((MAX_UNITS, N_TRAITS), DEFAULT_TRAIT, np.float32),
         c_kind=critters(np.uint8),
         c_y=critters(np.int64),
         c_x=critters(np.int64),
@@ -402,6 +401,7 @@ def new_world(seed=0):
         e_left=eggs(np.float32),
         e_brood=eggs(np.int64),
         e_strain=eggs(np.int64),
+        e_traits=np.full((MAX_EGGS, N_TRAITS), DEFAULT_TRAIT, np.float32),
         egg=np.zeros((SIZE, SIZE), np.int32),
         n_alive=nodes(np.bool_),
         n_y=nodes(np.int64),
@@ -479,8 +479,59 @@ def _direction(k):
 
 
 @njit(cache=True)
-def morph_of(kind, strain):
-    return kind * STRAINS + strain
+def trait_hp(kind, shell):
+    return (0.70 + 1.40 * shell) if kind == WORKER else (1.15 + 2.45 * shell)
+
+
+@njit(cache=True)
+def trait_damage(kind, bite):
+    return (0.12 + 0.28 * bite) if kind == WORKER else (0.32 + 0.48 * bite)
+
+
+@njit(cache=True)
+def trait_cargo(kind, haul):
+    return (0.45 + 1.55 * haul) if kind == WORKER else 0.0
+
+
+@njit(cache=True)
+def trait_gather(kind, haul):
+    return (0.16 + 0.34 * haul) if kind == WORKER else 0.0
+
+
+@njit(cache=True)
+def trait_max_energy(kind, haul):
+    return (1.0 + 0.5 * haul) if kind == WORKER else (1.8 + 1.4 * haul)
+
+
+@njit(cache=True)
+def trait_hatch_energy(kind, haul):
+    return (0.65 + 0.35 * haul) if kind == WORKER else (1.5 + 1.1 * haul)
+
+
+@njit(cache=True)
+def trait_pack_weight(kind, bite, shell):
+    if kind == FIGHTER:
+        return 3 if shell >= 0.55 else 2
+    return 2 if bite + shell >= 1.2 else 1
+
+
+@njit(cache=True)
+def trait_upkeep(bite, shell, haul, sight):
+    return 0.0026 + 0.0018 * (bite ** 1.5) + 0.0018 * (shell ** 1.5) + 0.0010 * (haul ** 1.5) + 0.0008 * (sight ** 1.5)
+
+
+@njit(cache=True)
+def trait_move_cost(bite, shell, haul):
+    return 0.0005 + 0.0015 * (shell ** 1.5) + 0.0008 * (haul ** 1.5) + 0.0004 * (bite ** 1.5)
+
+
+@njit(cache=True)
+def trait_egg_cost(kind, bite, shell, haul, sight):
+    if kind == OUTPOST:
+        return BASE_EGG_COST[OUTPOST]
+    load = 0.55 * (bite ** 1.6) + 0.50 * (shell ** 1.6) + 0.45 * (haul ** 1.6) + 0.25 * (sight ** 1.6)
+    synergy = 0.12 * (bite + shell + haul + sight) ** 2
+    return BASE_EGG_COST[kind] + load + synergy
 
 
 @njit(cache=True)
@@ -492,7 +543,7 @@ def _pack_count(s, y, x):
             o = s.occ[yy, xx]
             if o > 0:
                 j = o - 1
-                n += PACK_WEIGHT[morph_of(s.u_kind[j], s.u_strain[j])]
+                n += trait_pack_weight(s.u_kind[j], s.u_traits[j, T_BITE], s.u_traits[j, T_SHELL])
     return n
 
 
@@ -675,16 +726,20 @@ def immigrate(s, kind, count):
 
 
 @njit(cache=True)
-def _place_unit(s, acted, y, x, kind, brood, strain):
+def _place_unit(s, acted, y, x, kind, brood, strain, bite=DEFAULT_TRAIT, shell=DEFAULT_TRAIT,
+                haul=DEFAULT_TRAIT, sight=DEFAULT_TRAIT):
     # Slots that acted this tick stay reserved so their last reward isn't mixed up.
     for i in range(MAX_UNITS):
         if not s.u_alive[i] and not acted[i]:
-            m = morph_of(kind, strain)
             s.u_alive[i] = True
             s.u_y[i], s.u_x[i] = y, x
             s.u_kind[i] = kind
-            s.u_energy[i] = HATCH_ENERGY[m]
-            s.u_hp[i] = UNIT_HP[m]
+            s.u_traits[i, T_BITE] = bite
+            s.u_traits[i, T_SHELL] = shell
+            s.u_traits[i, T_HAUL] = haul
+            s.u_traits[i, T_SIGHT] = sight
+            s.u_energy[i] = trait_hatch_energy(kind, haul)
+            s.u_hp[i] = trait_hp(kind, shell)
             s.u_age[i] = 0
             s.u_cargo[i] = 0
             s.u_brood[i], s.u_strain[i] = brood, strain
@@ -706,12 +761,19 @@ def seed_drone(s, y, x, kind=WORKER):
 
 @njit(cache=True)
 def _scatter_drones(s, count):
-    """The first generation."""
+    """The first generation, with mild trait diversity so reflexes experience custom bodies early."""
+    acted = np.zeros(MAX_UNITS, np.bool_)
     for _ in range(count):
         for _try in range(60):
             y = s.core[0] + np.random.randint(-SPORE_RADIUS, SPORE_RADIUS + 1)
             x = s.core[1] + np.random.randint(-SPORE_RADIUS, SPORE_RADIUS + 1)
-            if seed_drone(s, y, x):
+            if _free(s, y, x):
+                b = 0.20 + 0.30 * np.random.random()
+                sh = 0.20 + 0.30 * np.random.random()
+                h = 0.20 + 0.30 * np.random.random()
+                si = 0.20 + 0.30 * np.random.random()
+                if _place_unit(s, acted, y, x, WORKER, 0, np.random.randint(STRAINS), b, sh, h, si):
+                    s.counters[SPORES] += 1
                 break
 
 
@@ -721,8 +783,8 @@ def _scatter_drones(s, count):
 
 
 @njit(cache=True)
-def egg_cost(s, kind, y, x, strain=0):
-    base = EGG_COST[2 * STRAINS] if kind == OUTPOST else EGG_COST[morph_of(kind, strain)]
+def egg_cost(s, kind, y, x, bite=DEFAULT_TRAIT, shell=DEFAULT_TRAIT, haul=DEFAULT_TRAIT, sight=DEFAULT_TRAIT):
+    base = trait_egg_cost(kind, bite, shell, haul, sight)
     return base * (1 + DISTANCE_COST * nearest_node(s, y, x)[1])
 
 
@@ -732,12 +794,17 @@ def _open_for_egg(s, y, x):
 
 
 @njit(cache=True)
-def _add_egg(s, kind, y, x, left, brood, strain=0):
+def _add_egg(s, kind, y, x, left, brood, strain=0, bite=DEFAULT_TRAIT, shell=DEFAULT_TRAIT,
+             haul=DEFAULT_TRAIT, sight=DEFAULT_TRAIT):
     for i in range(MAX_EGGS):
         if not s.e_alive[i]:
             s.e_alive[i] = True
             s.e_y[i], s.e_x[i] = y, x
             s.e_kind[i], s.e_left[i], s.e_brood[i], s.e_strain[i] = kind, left, brood, strain
+            s.e_traits[i, T_BITE] = bite
+            s.e_traits[i, T_SHELL] = shell
+            s.e_traits[i, T_HAUL] = haul
+            s.e_traits[i, T_SIGHT] = sight
             s.egg[y, x] = i + 1
             return True
     return False
@@ -790,7 +857,8 @@ def lay_options(s, seen, region):
 
 
 @njit(cache=True)
-def lay(s, kind, ry, rx, region, seen, brood, strain=0):
+def lay(s, kind, ry, rx, region, seen, brood, strain=0, bite=DEFAULT_TRAIT, shell=DEFAULT_TRAIT,
+        haul=DEFAULT_TRAIT, sight=DEFAULT_TRAIT):
     """Lay a clutch on random visible open tiles of one region. Returns how many eggs were laid."""
     laid = 0
     for _ in range(1 if kind == OUTPOST else CLUTCH):
@@ -803,14 +871,15 @@ def lay(s, kind, ry, rx, region, seen, brood, strain=0):
                         ty, tx = y, x
         if n == 0:
             break
-        cost = egg_cost(s, kind, ty, tx, strain)
-        # The region's centre was affordable; its far corner may be slightly dearer.
-        if s.store[0] < cost and (laid > 0 or s.store[0] < 0.75 * cost):
+        cost = egg_cost(s, kind, ty, tx, bite, shell, haul, sight)
+        # First egg can stretch a slightly tight pantry (up to 55% of custom cost), while the
+        # ledger still charges full true cost so expensive monsters never get a hidden discount.
+        if s.store[0] < cost and (laid > 0 or s.store[0] < 0.55 * cost):
             break
-        cost = min(cost, s.store[0])
-        if not _add_egg(s, kind, ty, tx, EGG_TICKS[kind], brood, strain):
+        paid = min(cost, s.store[0])
+        if not _add_egg(s, kind, ty, tx, EGG_TICKS[kind], brood, strain, bite, shell, haul, sight):
             break
-        s.store[0] -= cost
+        s.store[0] -= paid
         s.ledger[brood, 1] += cost
         s.counters[LAID_WORKERS + kind] += 1
         laid += 1
@@ -851,7 +920,9 @@ def _brood_lives(s, acted):
         for k in range(10):
             dy, dx = (0, 0) if k == 0 else ((spot + k) % 9 // 3 - 1, (spot + k) % 9 % 3 - 1)
             if _free(s, y + dy, x + dx):
-                if _place_unit(s, acted, y + dy, x + dx, kind, s.e_brood[i], s.e_strain[i]):
+                if _place_unit(s, acted, y + dy, x + dx, kind, s.e_brood[i], s.e_strain[i],
+                               s.e_traits[i, T_BITE], s.e_traits[i, T_SHELL],
+                               s.e_traits[i, T_HAUL], s.e_traits[i, T_SIGHT]):
                     s.counters[HATCHED] += 1
                     _event(s, HATCH, 0, s.occ[y + dy, x + dx], y, x, y + dy, x + dx)
                     _remove_egg(s, i)
@@ -947,11 +1018,14 @@ def nudge(s):
 @njit(cache=True)
 def _unit_act(s, i, action, signal, reward):
     y, x, kind = s.u_y[i], s.u_x[i], s.u_kind[i]
-    m = morph_of(kind, s.u_strain[i])
-    cost = UNIT_UPKEEP[m]
+    bite = s.u_traits[i, T_BITE]
+    shell = s.u_traits[i, T_SHELL]
+    haul = s.u_traits[i, T_HAUL]
+    sight = s.u_traits[i, T_SIGHT]
+    cost = trait_upkeep(bite, shell, haul, sight)
 
     if action == EAT:
-        room = max(0.0, MAX_ENERGY[m] - s.u_energy[i])
+        room = max(0.0, trait_max_energy(kind, haul) - s.u_energy[i])
         take, gain = 0.0, 0.0
         if s.meat[y, x] > 0.01:
             t_meat = min(s.meat[y, x], BITE, room / MEAT_ENERGY)
@@ -971,7 +1045,7 @@ def _unit_act(s, i, action, signal, reward):
         reward[i] += REWARD_FOOD * gain
 
     elif action <= RIGHT:
-        cost += MOVE_COST[m]
+        cost += trait_move_cost(bite, shell, haul)
         dy, dx = _direction(action - 1)
         if _free(s, y + dy, x + dx):
             if s.u_cargo[i] > 0:
@@ -992,7 +1066,7 @@ def _unit_act(s, i, action, signal, reward):
                     target, weakest = j, s.c_hp[j]
         if target >= 0:
             prey = s.c_kind[target]
-            damage = min(UNIT_DAMAGE[m], s.c_hp[target])
+            damage = min(trait_damage(kind, bite), s.c_hp[target])
             s.c_hp[target] -= damage
             killed = s.c_hp[target] <= 1e-6
             reward[i] += REWARD_DAMAGE * damage + (REWARD_KILL[prey] * _bulk(s, target) if killed else 0.0)
@@ -1005,15 +1079,15 @@ def _unit_act(s, i, action, signal, reward):
                 kill_critter(s, target)
 
     elif kind == WORKER:  # GATHER
-        room = CARGO[m] - s.u_cargo[i]
-        bite = GATHER_BITE[m]
+        room = trait_cargo(kind, haul) - s.u_cargo[i]
+        gbite = trait_gather(kind, haul)
         if s.meat[y, x] > 0.02:
-            take = min(s.meat[y, x], bite, room / MEAT_VALUE)
+            take = min(s.meat[y, x], gbite, room / MEAT_VALUE)
             s.meat[y, x] -= take
             take *= MEAT_VALUE
             s.gathered[1] += take
         else:
-            take = min(s.food[y, x], bite, room / PLANT_VALUE)
+            take = min(s.food[y, x], gbite, room / PLANT_VALUE)
             s.food[y, x] -= take
             take *= PLANT_VALUE
             s.gathered[0] += take
@@ -1141,7 +1215,7 @@ def _thank_guards(s, y, x, respected, reward):
         for xx in range(max(0, x - PACK_RADIUS), min(SIZE, x + PACK_RADIUS + 1)):
             j = s.occ[yy, xx] - 1
             if j >= 0 and s.u_kind[j] == FIGHTER:
-                if total - PACK_WEIGHT[morph_of(FIGHTER, s.u_strain[j])] < respected:
+                if total - trait_pack_weight(FIGHTER, s.u_traits[j, T_BITE], s.u_traits[j, T_SHELL]) < respected:
                     reward[j] += REWARD_GUARD
                     if s.u_age[j] <= JUDGE_TICKS:
                         _credit(s, s.u_brood[j], GUARD_VALUE)
@@ -1484,7 +1558,11 @@ def _arrivals(s):
             y = s.core[0] + np.random.randint(-SPORE_RADIUS, SPORE_RADIUS + 1)
             x = s.core[1] + np.random.randint(-SPORE_RADIUS, SPORE_RADIUS + 1)
             if _open_for_egg(s, y, x):
-                if _add_egg(s, WORKER, y, x, SPORE_TICKS, 0, np.random.randint(STRAINS)):
+                b = 0.20 + 0.30 * np.random.random()
+                sh = 0.20 + 0.30 * np.random.random()
+                h = 0.20 + 0.30 * np.random.random()
+                si = 0.20 + 0.30 * np.random.random()
+                if _add_egg(s, WORKER, y, x, SPORE_TICKS, 0, np.random.randint(STRAINS), b, sh, h, si):
                     s.counters[SPORES] += 1
                 break
 
@@ -1498,7 +1576,11 @@ def _arrivals(s):
             y = s.core[0] + np.random.randint(-SPORE_RADIUS, SPORE_RADIUS + 1)
             x = s.core[1] + np.random.randint(-SPORE_RADIUS, SPORE_RADIUS + 1)
             if _open_for_egg(s, y, x):
-                _add_egg(s, FIGHTER, y, x, SPORE_TICKS, 0, np.random.randint(STRAINS))
+                b = 0.25 + 0.45 * np.random.random()
+                sh = 0.20 + 0.50 * np.random.random()
+                h = 0.20 + 0.30 * np.random.random()
+                si = 0.15 + 0.35 * np.random.random()
+                _add_egg(s, FIGHTER, y, x, SPORE_TICKS, 0, np.random.randint(STRAINS), b, sh, h, si)
 
     if pop >= OUTPOST_HIVE_SIZE:
         s.clock[OUTPOSTS_ON] = 1
@@ -1565,7 +1647,7 @@ def step(s, actions, signals, reward, done):
         if not s.u_alive[i] or not acted[i]:
             continue
         s.u_age[i] += 1
-        s.u_hp[i] = min(UNIT_HP[morph_of(s.u_kind[i], s.u_strain[i])], s.u_hp[i] + UNIT_REGEN)
+        s.u_hp[i] = min(trait_hp(s.u_kind[i], s.u_traits[i, T_SHELL]), s.u_hp[i] + UNIT_REGEN)
         if s.u_age[i] <= JUDGE_TICKS:
             _credit(s, s.u_brood[i], LIFE_VALUE / JUDGE_TICKS)
         if s.u_energy[i] <= 0:
@@ -1594,11 +1676,11 @@ def step(s, actions, signals, reward, done):
 def _within_reach(s, i):
     """Is there anything to eat, to bite, or to pick up right here?"""
     y, x, kind = s.u_y[i], s.u_x[i], s.u_kind[i]
-    m = morph_of(kind, s.u_strain[i])
+    haul = s.u_traits[i, T_HAUL]
     ground = s.meat[y, x] if kind == FIGHTER else max(s.food[y, x], s.meat[y, x])
-    eat = s.u_energy[i] < MAX_ENERGY[m] - 0.02 and (
+    eat = s.u_energy[i] < trait_max_energy(kind, haul) - 0.02 and (
         ground > 0.01 or (s.store[0] > RESERVE + 0.01 and _at_nest(s, y, x)))
-    gather = kind == WORKER and s.u_cargo[i] < CARGO[m] - 0.01 and max(s.food[y, x], s.meat[y, x]) > 0.01
+    gather = kind == WORKER and s.u_cargo[i] < trait_cargo(kind, haul) - 0.01 and max(s.food[y, x], s.meat[y, x]) > 0.01
     attack = False
     for yy in range(max(0, y - 1), min(SIZE, y + 2)):
         for xx in range(max(0, x - 1), min(SIZE, x + 2)):
@@ -1633,9 +1715,10 @@ def survey(s, maps):
                 maps[3, py, px] = 255
                 if s.u_kind[u] == FIGHTER:
                     maps[FIGHTER_CHANNEL, py, px] = 255
-                m = morph_of(s.u_kind[u], s.u_strain[u])
-                maps[4, py, px] = int(min(1.0, max(0.0, s.u_energy[u] / MAX_ENERGY[m])) * 255)
+                max_e = trait_max_energy(s.u_kind[u], s.u_traits[u, T_HAUL])
+                maps[4, py, px] = int(min(1.0, max(0.0, s.u_energy[u] / max_e)) * 255)
                 maps[STRAIN_CHANNEL + s.u_strain[u], py, px] = 255
+                maps[SIGHT_CHANNEL, py, px] = int(min(1.0, max(0.0, s.u_traits[u, T_SIGHT])) * 255)
             elif o < 0:
                 j = -o - 1
                 maps[5, py, px] = int(CRITTER_SIZE[s.c_kind[j]] * _bulk(s, j) * 255)
@@ -1658,12 +1741,11 @@ def feel(s, stats):
     for i in range(MAX_UNITS):
         if not s.u_alive[i]:
             continue
-        y, x = s.u_y[i], s.u_x[i]
-        m = morph_of(s.u_kind[i], s.u_strain[i])
+        y, x, kind = s.u_y[i], s.u_x[i], s.u_kind[i]
         stats[i, ENERGY] = s.u_energy[i]
-        stats[i, HEALTH] = s.u_hp[i] / UNIT_HP[m]
-        stats[i, LOAD] = s.u_cargo[i] / CARGO[m] if s.u_kind[i] == WORKER else 0.0
-        stats[i, KIND] = s.u_kind[i]
+        stats[i, HEALTH] = s.u_hp[i] / trait_hp(kind, s.u_traits[i, T_SHELL])
+        stats[i, LOAD] = s.u_cargo[i] / trait_cargo(kind, s.u_traits[i, T_HAUL]) if kind == WORKER else 0.0
+        stats[i, KIND] = kind
         stats[i, FOOD_HERE] = s.food[y, x]
         stats[i, MEAT_HERE] = min(1.0, s.meat[y, x])
         for d in range(4):
@@ -1700,7 +1782,8 @@ def feel(s, stats):
                         fighters += 1
         stats[i, ALLIES_NEAR] = min(1.0, allies / 4.0)
         stats[i, FIGHTERS_NEAR] = min(1.0, fighters / 3.0)
-        stats[i, MORPH] = s.u_strain[i]
+        for tr in range(N_TRAITS):
+            stats[i, TRAIT_SENSE + tr] = s.u_traits[i, tr]
         stats[i, CAN_EAT], stats[i, CAN_ATTACK], stats[i, CAN_GATHER] = _within_reach(s, i)
 
         stats[i, N_SENSES] = np.sin(angle)
