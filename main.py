@@ -36,8 +36,9 @@ def main():
         print(f"Previous world kept as {backup.name}")
         if outdated:
             print("It comes from an older kind of hive that can't run here, so a new one begins.")
-        if version == 1:
-            print("To revisit it: git checkout v1-splitting-hive, then rename the file back to latest.pt")
+        tag = {1: "v1-splitting-hive", 4: "v2-smart-drones"}.get(version)
+        if tag and outdated:
+            print(f"To revisit it: git checkout {tag}, then rename the file back to latest.pt")
     elif latest.exists():
         hive.load(latest)
         print("Continuing the saved world")

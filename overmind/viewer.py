@@ -23,8 +23,8 @@ HIVE, GRAZER, STALKER = (204, 165, 255), (245, 205, 110), (255, 92, 92)
 
 TOOLS = ["Look", "Food", "Wall", "Water", "Erase", "Grazer", "Stalker", "Smite",
          "Spore", "Trail R", "Trail G", "Trail B"]
-OVERLAYS = ["Terrain", "Trails", "Mood", "Memory", "Impact", "Brood"]
-IMPACT, BROOD = 4, 5
+OVERLAYS = ["Terrain", "Trails", "Calls", "Memory", "Impact", "Brood"]
+CALLS, IMPACT, BROOD = 2, 4, 5
 
 MINT, GOLD = (96, 228, 192), (255, 202, 117)
 FIGHTER, GUARDIAN = (255, 138, 196), (255, 120, 48)
@@ -439,6 +439,8 @@ class Viewer:
 
         if self.overlay == IMPACT and not self.clip:
             self.draw_impact(point)
+        elif self.overlay == CALLS and not self.clip:
+            self.draw_calls(point)
 
         for tick, event in events:
             kind, actor, target, y, x, ty, tx, killed = event
@@ -471,7 +473,7 @@ class Viewer:
             y, x = self.location(self.watch)
             pos = point(y, x)
             if self.watch > 0:
-                extent = (2 * w.VIEW + 1) * scale
+                extent = 3 * scale  # all it can feel
                 box = pygame.Rect(0, 0, extent, extent)
                 box.center = pos
                 pygame.draw.rect(self.screen, (170, 147, 219), box, 1)
@@ -515,7 +517,7 @@ class Viewer:
         if self.overlay == 1:
             p = np.clip(self.hive.world.pher.transpose(2, 1, 0), 0, 1)
             g[:] = np.minimum(255, g * 0.35 + 255 * np.sqrt(p) * 0.8).astype(np.uint8)
-        elif self.overlay == 2:
+        elif self.overlay == CALLS:
             mood = F.interpolate(self.hive.moods[:, :3], size=(w.SIZE, w.SIZE), mode="bilinear", align_corners=False)
             rgb = (mood[0].permute(2, 1, 0).cpu().numpy() + 1) / 2
             g[:] = (g * 0.35 + rgb * 255 * 0.6).astype(np.uint8)
@@ -535,6 +537,25 @@ class Viewer:
             g[:] = np.minimum(255, g * 0.35 + glow * 0.7).astype(np.uint8)
         elif self.overlay == IMPACT:
             g[:] = (g * 0.55).astype(np.uint8)
+
+    def draw_calls(self, point):
+        """Where the Overmind is pulling each caste from every region."""
+        calls = self.hive.moods[0, 3:].cpu().numpy()
+        n = calls.shape[-1]
+        side = w.SIZE / n
+        for (dys, dxs), color in zip(calls.reshape(3, 2, n, n), (INK, GOLD, FIGHTER)):
+            for (ry, rx), length in np.ndenumerate(np.hypot(dys, dxs)):
+                if length < 0.08:
+                    continue
+                dy, dx = float(dys[ry, rx] / length), float(dxs[ry, rx] / length)
+                reach = side * min(1.0, length) * 0.9
+                y, x = (ry + 0.5) * side - 0.5, (rx + 0.5) * side - 0.5
+                a, b = point(y + dy * reach, x + dx * reach)
+                pygame.draw.line(self.screen, color, point(y, x), (a, b), 2)
+                pygame.draw.polygon(self.screen, color, [(a + 5*dx, b + 5*dy), (a - 3*dy, b + 3*dx), (a + 3*dy, b - 3*dx)])
+        heading = "THE OVERMIND CALLS" if self.hive.overmind_on else "OVERMIND MUTED"
+        self.card([heading, "White   empty workers      Gold   loaded workers", "Pink   fighters      Tint   mood"],
+                  12, self.map_size - 98, MINT)
 
     def draw_impact(self, point):
         """Show probability changes with identical inputs, without sampling an action."""
@@ -567,7 +588,7 @@ class Viewer:
         o = int(s.occ[y, x])
         if o > 0:
             i = o - 1
-            act, signal, _ = self.hive.explain(i)
+            act, signal = self.hive.explain(i)
             wants = sorted(zip(act, w.ACTION_NAMES), reverse=True)[:3]
             lines = [
                 f"{w.BROOD_NAMES[s.u_kind[i]].title()} {o}    /    age {s.u_age[i]:,}",

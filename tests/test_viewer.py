@@ -133,6 +133,7 @@ def test_every_body_and_the_brood_panel_draw(viewer):
     v.advance()
     assert all(len(v.frame.bodies[name][0]) for name in ("egg", "fighter egg", "outpost egg", "outpost", "worker",
                                                         "hauler", "fighter", "grazer", "stalker", "guardian"))
+    v.hive.moods[:] = 0.7  # a newborn is silent, and its calls must draw too
     for v.zoom in (1.0, 6.0):
         for v.overlay in range(6):
             v.draw()

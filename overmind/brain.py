@@ -5,11 +5,13 @@ memories are turned into weight updates that are spread over the following ticks
 the world never pauses to think.
 
 Three parts learn together:
-  * the drones: one small network, run once per unit on what that unit can see
+  * the drones: about a thousand numbers of reflexes, run once per unit on what it can touch.
+    They know nothing of the season, the hive or the way home. For that they need a call
   * the Overmind: it looks at the hive's fading map of the world, remembers its own past
     thoughts (a recurrent state per region), and does two things with them:
-      - it speaks: each region gets a mood (FiLM) and a bias on the drones' actions,
-        learned by trying small variations and seeing how the drones who heard them fared
+      - it speaks: each region gets a mood (FiLM) and three calls, pulling empty workers,
+        loaded workers and fighters each their own way. Learned from the drones' own rewards,
+        and by trying small variations and seeing how the drones who heard them fared
       - it lays eggs: when, what kind and where, learned from what each clutch
         turned out to be worth
   * the Seer: a tiny network that does nothing but forecast how the whole hive will fare
@@ -35,7 +37,7 @@ from . import world as w
 
 torch.set_float32_matmul_precision("high")  # plenty for this, and noticeably faster
 
-SAVE_VERSION = 4  # 1: the hive that split in two. 2: a smaller Overmind. 3: one that blurred its regions
+SAVE_VERSION = 5  # 1: the hive that split in two. 2, 3: early Overminds. 4: smart drones
 
 DREAMS = 7  # hidden worlds lived alongside the real one
 SPARRING = 3  # how many of them are training grounds for fighters
@@ -46,7 +48,8 @@ MINIBATCH = 8192
 MAX_SAMPLES = 40_000  # a round studies at most this many moments, dropping workers' first
 FIGHTER_SHARE = 0.25  # fighters are rare; let their lessons weigh at least this much
 WORLDS_PER_LESSON = 2
-LEARNING_RATE = 3e-4
+LEARNING_RATE = 3e-4  # of the Overmind
+DRONE_LEARNING_RATE = 1e-3
 GAMMA = 0.99
 LAMBDA = 0.95
 CLIP = 0.2
@@ -62,8 +65,12 @@ REGION = 8  # tiles per side of one Overmind region
 REGIONS = w.SIZE // REGION
 TOKENS = 1 + REGIONS**2  # the hive as a whole, then every region
 MOODS = 3
-MESSAGES = MOODS + w.N_ACTIONS
-HIDDEN = 128
+CASTES = 3  # who is being called: empty workers, loaded workers, fighters
+LOADED = 0.5  # cargo that makes a worker follow the call for loaded ones
+PULL = 3.0  # how strongly a drone feels the loudest call, against its own reflexes
+MESSAGES = MOODS + 2 * CASTES  # each call points somewhere: dy, dx
+HIDDEN = 16  # a drone's whole mind
+TEACHER = 64
 WIDTH = 256
 LAYERS = 2  # distinct transformer layers in the Overmind...
 LOOPS = 4  # ...and how many times each thought passes through them
@@ -158,10 +165,9 @@ class Overmind(nn.Module):
         self.think = LoopedThinker()
         self.norm_hive, self.norm_region = nn.LayerNorm(WIDTH), nn.LayerNorm(WIDTH)
         self.speak = nn.Linear(WIDTH, MOODS)
-        self.direct = nn.Linear(WIDTH, w.N_ACTIONS, bias=False)
-        # Each region can attract or repel drones elsewhere. Give the policy
+        # Each region can attract or repel each caste elsewhere. Give the policy
         # the geometry of movement, but no rules about what is worth visiting.
-        self.appeal = nn.Linear(WIDTH, 1, bias=False)
+        self.appeal = nn.Linear(WIDTH, CASTES, bias=False)
         offset = coords.view(1, -1, 2) - coords.view(-1, 1, 2)
         distance = offset.norm(dim=-1, keepdim=True)
         kernel = offset / distance.clamp_min(1e-6) * torch.exp(-distance / 0.38)
@@ -172,8 +178,7 @@ class Overmind(nn.Module):
         self.where = nn.Linear(WIDTH, w.N_BROODS)
         self.worth = nn.Linear(WIDTH, 1)
         # A newborn Overmind has no preferences: it must earn its influence.
-        for head in (self.direct, self.appeal):
-            nn.init.zeros_(head.weight)
+        nn.init.zeros_(self.appeal.weight)
         nn.init.orthogonal_(self.speak.weight, 0.1)
         nn.init.zeros_(self.speak.bias)
         for head in (self.what, self.where, self.worth):
@@ -198,16 +203,12 @@ class Overmind(nn.Module):
         thought = self.think((x + self.recollect(memory)).flatten(0, 1))
         whole, thought = self.norm_hive(thought[:, 0]), self.norm_region(thought[:, 1:])
 
-        score = self.appeal(thought).squeeze(-1)
-        pull = F.linear(score - score.mean(1, keepdim=True), self.bearing)
-        dy, dx = pull.view(len(thought), -1, 2).unbind(-1)
-        movement = torch.stack((-dy, dy, -dx, dx), -1)
-        # Only differences between regions count: a uniform preference is just a
-        # bias the drones can learn themselves. The pull may move the whole hive.
-        mood, direction = self.speak(thought), self.direct(thought)
-        direction = direction - direction.mean(1, keepdim=True)
-        direction = direction + F.pad(movement, (w.UP, w.N_ACTIONS - w.RIGHT - 1))
-        raw = torch.cat((mood - mood.mean(1, keepdim=True), direction), -1)
+        # Only differences between regions count: nowhere is better than here if all are equal.
+        score = self.appeal(thought)
+        score = (score - score.mean(1, keepdim=True)).transpose(1, 2)
+        calls = F.linear(score, self.bearing).unflatten(2, (-1, 2))  # batch, caste, region, (dy, dx)
+        mood = self.speak(thought)
+        raw = torch.cat((mood - mood.mean(1, keepdim=True), calls.transpose(1, 2).flatten(2)), -1)
         raw = raw.transpose(1, 2).unflatten(2, (REGIONS, REGIONS))
 
         laying = self.what(whole), self.where(thought).transpose(1, 2), self.worth(whole)[:, 0]
@@ -279,39 +280,36 @@ def laying_logp(laying, options, may_wait):
     return what, where
 
 
+def caste_of(stats):
+    return torch.where(stats[:, w.KIND] > 0.5, 2, (stats[:, w.LOAD] >= LOADED).long())
+
+
 class Brain(nn.Module):
+    """One set of drone reflexes, the Overmind that calls them, and a teacher for practice.
+
+    The teacher only judges how well a drone's life is going while the hive learns. It knows
+    more than the drone does, but nothing it knows ever reaches the drone.
+    """
+
     def __init__(self):
         super().__init__()
-        side = 2 * w.VIEW + 1
-        self.eyes = nn.Sequential(
-            nn.Conv2d(w.N_CHANNELS, 32, 3, padding=1), nn.ReLU(),
-            nn.Conv2d(32, 48, 3, stride=2, padding=1), nn.ReLU(),
-            nn.Flatten(),
-        )
-        self.gaze = nn.Sequential(nn.Linear(48 * ((side + 1) // 2) ** 2, HIDDEN), nn.LayerNorm(HIDDEN))
-        # Hunger, cargo and the way home get as much say as everything the eyes see.
-        self.body = nn.Sequential(nn.Linear(w.N_STATS, HIDDEN), nn.ReLU(), nn.Linear(HIDDEN, HIDDEN),
-                                  nn.LayerNorm(HIDDEN))
-        self.mind = nn.ModuleList([
-            nn.Sequential(nn.Linear(2 * HIDDEN, HIDDEN), nn.LayerNorm(HIDDEN)),
-            nn.Sequential(nn.Linear(HIDDEN, HIDDEN), nn.LayerNorm(HIDDEN)),
-        ])
-        # Workers and fighters share eyes and mind but not instincts.
+        self.reflex = nn.Linear(w.N_SENSES, HIDDEN)
+        # Workers and fighters share reflexes but not instincts.
         self.act = nn.Linear(HIDDEN, 2 * w.N_ACTIONS)
         self.signal = nn.Linear(HIDDEN, w.N_SIGNALS)
-        self.value = nn.Linear(HIDDEN, 2)
-
-        # FiLM: mood -> scale and shift for both hidden layers. It starts faint but not at
-        # zero: with deaf drones and a silent Overmind, neither has a reason to start.
+        # FiLM: mood -> scale and shift. It starts faint but not at zero: with deaf drones
+        # and a silent Overmind, neither has a reason to start.
+        self.film = nn.Linear(MOODS, 2 * HIDDEN, bias=False)
+        self.teacher = nn.Sequential(nn.Linear(w.N_STATS, TEACHER), nn.Tanh(), nn.Linear(TEACHER, TEACHER), nn.Tanh(),
+                                     nn.Linear(TEACHER, 2))
         self.overmind = Overmind()
-        self.film = nn.Linear(MOODS, 4 * HIDDEN, bias=False)
-        nn.init.orthogonal_(self.film.weight)
-        for head, gain in ((self.act, 0.01), (self.signal, 0.01), (self.value, 1.0)):
-            nn.init.orthogonal_(head.weight, gain)
+        nn.init.orthogonal_(self.film.weight, 0.5)
+        for head in (self.act, self.signal):
+            nn.init.orthogonal_(head.weight, 0.01)
             nn.init.zeros_(head.bias)
 
-        # Each action needs one stat to be true; moving needs only the constant below.
-        needs = torch.zeros(w.N_STATS, w.N_ACTIONS)
+        # Each action needs one sense to be true; moving needs only the constant below.
+        needs = torch.zeros(w.N_SENSES, w.N_ACTIONS)
         needs[w.CAN_EAT, w.EAT] = needs[w.CAN_ATTACK, w.ATTACK] = needs[w.CAN_GATHER, w.GATHER] = 1
         self.register_buffer("needs", needs, persistent=False)
         self.register_buffer("always", (needs.sum(0) == 0).float(), persistent=False)
@@ -322,21 +320,25 @@ class Brain(nn.Module):
         self.register_buffer("scale", scale.view(1, -1, 1, 1), persistent=False)
         self.register_buffer("shift", shift.view(1, -1, 1, 1), persistent=False)
 
-    def forward(self, windows, stats, mood):
-        seen = self.eyes(windows.float() * self.scale + self.shift)
-        h = F.relu(torch.cat([self.gaze(seen), self.body(stats)], 1))
-        for layer, film in zip(self.mind, self.film(mood[:, :MOODS]).chunk(2, 1)):
-            scale, shift = film.chunk(2, 1)
-            h = F.relu((1 + scale) * layer(h) + shift)
-        fighter = stats[:, 11:12]
+    def forward(self, stats, message):
+        """Returns log-probabilities of actions and signals."""
+        senses = stats[:, :w.N_SENSES]
+        scale, shift = self.film(message[:, :MOODS]).chunk(2, 1)
+        h = F.relu((1 + scale) * self.reflex(senses) + shift)
         workers, fighters = self.act(h).chunk(2, 1)
-        logits = workers + (fighters - workers) * fighter + mood[:, MOODS:]
+        calls = message[:, MOODS:].unflatten(1, (CASTES, 2))
+        dy, dx = calls[torch.arange(len(calls), device=calls.device), caste_of(stats)].unbind(1)
+        pull = F.pad(PULL * torch.stack((-dy, dy, -dx, dx), 1), (w.UP, w.N_ACTIONS - w.RIGHT - 1))
+        logits = workers + (fighters - workers) * senses[:, w.KIND:w.KIND + 1] + pull
         # Biting air or chewing dirt is never offered, so what a drone learns about
         # attacking comes only from moments when something was there to attack.
-        logits = logits.masked_fill(stats @ self.needs + self.always < 0.5, -1e9)
-        value = self.value(h)
-        value = value[:, 0] + (value[:, 1] - value[:, 0]) * fighter[:, 0]
-        return F.log_softmax(logits, 1), F.log_softmax(self.signal(h), 1), value
+        logits = logits.masked_fill(senses @ self.needs + self.always < 0.5, -1e9)
+        return F.log_softmax(logits, 1), F.log_softmax(self.signal(h), 1)
+
+    def judge(self, stats):
+        """The teacher's guess at how much reward lies ahead of each drone."""
+        value = self.teacher(stats)
+        return value[:, 0] + (value[:, 1] - value[:, 0]) * stats[:, w.KIND]
 
 
 def nearest_regions(pos):
@@ -358,35 +360,33 @@ def mood_at(moods, thought, pos):
     return top * (1 - fy) + bottom * fy
 
 
-def credit_regions(credit, thought, pos, thoughts):
+def credit_regions(credit, group, pos, groups):
     """The reverse of mood_at: hand each drone's fortune to the regions it was listening to.
 
-    Returns the summed credit and how many listeners each region had.
+    Returns the summed credit and how many listeners each region had, per group of drones.
     """
     lo, part = nearest_regions(pos)
-    out = torch.zeros(2, thoughts * REGIONS**2, device=pos.device)
+    out = torch.zeros(2, groups * REGIONS**2, device=pos.device)
     for dy in (0, 1):
         for dx in (0, 1):
             share = (part[:, 0] if dy else 1 - part[:, 0]) * (part[:, 1] if dx else 1 - part[:, 1])
-            spot = (thought * REGIONS + lo[:, 0] + dy) * REGIONS + lo[:, 1] + dx
+            spot = (group * REGIONS + lo[:, 0] + dy) * REGIONS + lo[:, 1] + dx
             out.index_add_(1, spot, torch.stack((share * credit, share)))
-    return out.view(2, thoughts, REGIONS, REGIONS)
+    return out.view(2, groups, REGIONS, REGIONS)
 
 
 class Memory:
-    """One rollout in every world. Maps are stored once per tick; windows are cut out later.
+    """One rollout in every world.
 
     Drones are indexed by slot: world * MAX_UNITS + unit.
     """
 
     def __init__(self, worlds, device):
         slots = worlds * w.MAX_UNITS
-        self.maps = torch.zeros((ROLLOUT, worlds, w.N_CHANNELS, w.PADDED, w.PADDED), dtype=torch.uint8, device=device)
         self.views = torch.zeros((THOUGHTS, worlds, OVERMIND_CHANNELS, REGIONS, REGIONS), device=device)
         self.recall = torch.zeros((worlds, TOKENS, RECALL), device=device)  # as the rollout began
         self.scatter = torch.zeros((THOUGHTS, worlds, MESSAGES, REGIONS, REGIONS), device=device)  # variations tried
         self.said = torch.zeros_like(self.scatter)  # what was said with them, before squashing
-        self.plain = torch.zeros((THOUGHTS, slots), device=device)  # drones' prospects had it not varied
         self.logp = torch.zeros((ROLLOUT, slots), device=device)
         self.value = torch.zeros((ROLLOUT, slots), device=device)
         # These live on the CPU side of the world and are uploaded once per rollout.
@@ -465,17 +465,14 @@ class Hive:
         self.last_clutch = None  # tick, kind, eggs, region y, region x
         self.wishes = torch.zeros(w.N_BROODS, REGIONS, REGIONS, device=self.device)
 
-        r = torch.arange(-w.VIEW, w.VIEW + 1, device=self.device)
-        self.window_y, self.window_x = r.view(1, -1, 1), r.view(1, 1, -1)
-
     def _new_optimizers(self):
         """Drones and the Overmind learn at their own pace. The Overmind's gradients are tiny, so
         its epsilon has to be tinier, or most of its thinking would barely move."""
         mind = [p for name, p in self.brain.named_parameters() if name.startswith(("overmind.", "film."))]
         ids = {id(p) for p in mind}
         drones = [p for p in self.brain.parameters() if id(p) not in ids]
-        self.optimizers = [torch.optim.Adam(params, LEARNING_RATE, eps=eps, fused=self.device.type == "cuda")
-                           for params, eps in ((drones, 1e-5), (mind, 1e-8))]
+        self.optimizers = [torch.optim.Adam(params, rate, eps=eps, fused=self.device.type == "cuda")
+                           for params, rate, eps in ((drones, DRONE_LEARNING_RATE, 1e-5), (mind, LEARNING_RATE, 1e-8))]
 
     # The real world's share of the Overmind's state, for the viewer.
     @property
@@ -498,14 +495,12 @@ class Hive:
 
     # --- living ------------------------------------------------------------
 
-    def _windows(self, maps, index, pos):
-        """Cut each drone's 11x11 view out of its own world map."""
-        y = pos[:, 0].view(-1, 1, 1) + w.VIEW + self.window_y
-        x = pos[:, 1].view(-1, 1, 1) + w.VIEW + self.window_x
-        return maps[index.view(-1, 1, 1), :, y, x].permute(0, 3, 1, 2)
+    def _feel(self):
+        list(self.pool.map(w.feel, self.worlds, self.stats))
 
-    def _observe(self):
-        list(self.pool.map(w.observe, self.worlds, self.maps, self.stats))
+    def _survey(self):
+        list(self.pool.map(w.survey, self.worlds, self.maps))
+        return torch.from_numpy(self.maps).to(self.device)
 
     def _step(self):
         list(self.pool.map(w.step, self.worlds, self.all_actions, self.all_signals, self.reward, self.done))
@@ -581,19 +576,18 @@ class Hive:
 
     @torch.no_grad()
     def tick(self):
-        self._observe()
+        self._feel()
         alive = np.stack([s.u_alive for s in self.worlds]).ravel()
         slots = np.flatnonzero(alive)
         world, unit = np.divmod(slots, w.MAX_UNITS)
         ys, xs = np.stack([s.u_y for s in self.worlds]), np.stack([s.u_x for s in self.worlds])
         here = np.stack([ys[world, unit], xs[world, unit]], 1)
         senses = self.stats[world, unit]
-        maps = torch.from_numpy(self.maps).to(self.device)
 
         starting = self.learning and self.t % THOUGHT_EVERY == 0
         before = self.recall
         if starting or self.since_thought >= THOUGHT_EVERY:
-            self._think(maps)
+            self._think(self._survey())
             self.since_thought = 0
         self.since_thought += 1
 
@@ -601,12 +595,11 @@ class Hive:
         if len(slots):
             pos = torch.from_numpy(here).to(self.device)
             index = idx // w.MAX_UNITS
-            windows, feel = self._windows(maps, index, pos), torch.from_numpy(senses).to(self.device)
-            act_logp, sig_logp, value = self.brain(windows, feel, mood_at(self.heard, index, pos))
-            if starting:
-                plain = self.brain(windows, feel, mood_at(self.all_moods, index, pos))[2]
+            stats = torch.from_numpy(senses).to(self.device)
+            act_logp, sig_logp = self.brain(stats, mood_at(self.heard, index, pos))
             action, signal = self._sample(act_logp), self._sample(sig_logp)
             logp = act_logp.gather(1, action[:, None])[:, 0] + sig_logp.gather(1, signal[:, None])[:, 0]
+            value = self.brain.judge(stats)
             chosen = torch.stack([action, signal]).cpu().numpy()
             self.all_actions[world, unit], self.all_signals[world, unit] = chosen
 
@@ -617,12 +610,9 @@ class Hive:
                     next_value[idx] = value
                 self._finish_rollout(next_value)
             m, t = self.recording, self.t
-            m.maps[t] = maps
             if starting:
                 k = t // THOUGHT_EVERY
                 m.views[k], m.scatter[k], m.said[k] = self.view, self.scatter, self.raw + self.scatter
-                if len(slots):
-                    m.plain[k, idx] = plain
             if t == 0:
                 m.recall = before
             m.valid[t] = alive
@@ -829,7 +819,7 @@ class Hive:
             running = delta + GAMMA * LAMBDA * going[t] * running
             advantage[t] = running
 
-        self._credit_voice(advantage + m.value)
+        self._credit_voice(advantage)
         self.seer.study()
         ticks, units = np.nonzero(m.valid)
         self.info["reward"] = float(m.reward[m.valid].mean()) if len(ticks) else 0.0
@@ -843,7 +833,7 @@ class Hive:
         self.lessons = []
         self.settled_moods = None  # the Overmind's messages, once it has finished this round's lessons
         where = self.sample_u // w.MAX_UNITS
-        crowd = self.sample[0][:, 11] < 0.5
+        crowd = self.sample[0][:, w.KIND] < 0.5
         if len(ticks) > MAX_SAMPLES:
             fighters = len(ticks) - int(crowd.sum())
             skip = 1 - max(0, MAX_SAMPLES - fighters) / max(1, len(ticks) - fighters)
@@ -863,29 +853,37 @@ class Hive:
         if self.rounds % SHRINK_EVERY == 0:
             self._stay_young()
 
-    def _credit_voice(self, fortune):
-        """How much better did drones fare than they would have expected from an unvaried message?
+    def _credit_voice(self, advantage):
+        """How much better did drones fare than their teacher expected, not knowing what they heard?
 
-        Every thought tries a small random variation in every region. The drones listening
-        there pass judgement, so good variations can be made permanent.
+        Every thought tries a small random variation of every message. The drones listening
+        there pass judgement, so good variations can be made permanent. Moods answer to all of
+        them, and each call only to the caste it was meant for.
         """
         m = self.studying
         k, slot = torch.from_numpy(m.valid[::THOUGHT_EVERY]).to(self.device).nonzero().unbind(1)
         count = THOUGHTS * len(self.worlds)
-        credit = (fortune[::THOUGHT_EVERY] - m.plain)[k, slot]
+        credit = advantage[::THOUGHT_EVERY][k, slot]
         pos = torch.from_numpy(m.pos[::THOUGHT_EVERY]).to(self.device)[k, slot]
-        credit = credit - credit.mean() if len(credit) else credit
-        thought = k * len(self.worlds) + slot // w.MAX_UNITS
-        credit, listeners = credit_regions(credit, thought, pos, count)
+        caste = caste_of(torch.from_numpy(m.stats[::THOUGHT_EVERY]).to(self.device)[k, slot])
+        for c in range(CASTES):
+            mine = caste == c
+            if mine.any():
+                credit[mine] -= credit[mine].mean()
+        group = (k * len(self.worlds) + slot // w.MAX_UNITS) * CASTES + caste
+        both = credit_regions(credit, group, pos, count * CASTES).unflatten(1, (count, CASTES))
+        credit, listeners = torch.cat((both.sum(2, keepdim=True), both), 2)  # moods, then the three calls
         self.listened = listeners > 0.1
-        self.voice_credit = credit / (credit[self.listened].std() + 1e-6) if self.listened.sum() > 1 else credit * 0
+        spread = ((credit.square() * self.listened).sum((0, 2, 3)) / self.listened.sum((0, 2, 3)).clamp(min=1)).sqrt()
+        self.voice_credit = credit / (spread + 1e-6)[:, None, None]
 
     def _voice_loss(self, raw, group):
         """Make variations likelier where the drones who heard them did well."""
         m = self.studying
         here = (torch.arange(THOUGHTS, device=self.device)[:, None] * len(self.worlds) + group).flatten()
         said, scatter = m.said.flatten(0, 1)[here], m.scatter.flatten(0, 1)[here]
-        change = (scatter.square() - (said - raw).square()).sum(1) / (2 * SCATTER**2)
+        change = (scatter.square() - (said - raw).square()) / (2 * SCATTER**2)
+        change = torch.cat((change[:, :MOODS].sum(1, keepdim=True), change[:, MOODS:].unflatten(1, (CASTES, 2)).sum(2)), 1)
         ratio, credit, listened = change.clamp(-5, 5).exp(), self.voice_credit[here], self.listened[here]
         loss = -torch.min(ratio * credit, ratio.clamp(1 - CLIP, 1 + CLIP) * credit)
         return (loss * listened).sum() / listened.sum().clamp(min=1)
@@ -900,7 +898,6 @@ class Hive:
         t, world, m = self.sample_t[pick], self.sample_u[pick] // w.MAX_UNITS, self.studying
         stats, pos, choice, old_logp, advantage, target = (a[pick] for a in self.sample)
         # Rethink the whole rollout in order, so recall is learned through time.
-        windows = self._windows(m.maps.flatten(0, 1), t * len(self.worlds) + world, pos)
         with torch.autocast(self.device.type, torch.bfloat16):  # about twice as fast
             if with_overmind:
                 raw_moods, _, _ = self.brain.overmind(m.views[:, group], m.recall[group])
@@ -912,11 +909,11 @@ class Hive:
                 raw_moods, thought = self.settled_moods, t // THOUGHT_EVERY * len(self.worlds) + world
             raw_moods = raw_moods.float()
             scatter = (m.scatter[:, group] if with_overmind else m.scatter).flatten(0, 1)
-            act_logp, sig_logp, value = self.brain(
-                windows, stats, mood_at(self._voice(raw_moods + scatter), thought, pos))
+            act_logp, sig_logp = self.brain(stats, mood_at(self._voice(raw_moods + scatter), thought, pos))
+            value = self.brain.judge(stats)
         act_logp, sig_logp, value = act_logp.float(), sig_logp.float(), value.float()
         logp = act_logp.gather(1, choice[:, :1])[:, 0] + sig_logp.gather(1, choice[:, 1:])[:, 0]
-        fighter = stats[:, 11] > 0.5
+        fighter = stats[:, w.KIND] > 0.5
         share = fighter.float().mean()
         boosted = share.clamp(min=FIGHTER_SHARE) * (share > 0)
         weight = torch.where(fighter, boosted / share.clamp(min=1e-6), (1 - boosted) / (1 - share).clamp(min=1e-6))
@@ -995,12 +992,10 @@ class Hive:
         self.since_thought = THOUGHT_EVERY
         self.set_learning(self.learning)  # don't mix experience from both regimes
 
-    def _look(self, units, pos):
-        """What some drones of the real world see and feel at this moment."""
-        w.observe(self.world, self.maps[0], self.stats[0])
-        maps = torch.as_tensor(self.maps[:1], device=self.device)
-        return (self._windows(maps, torch.zeros_like(pos[:, 0]), pos),
-                torch.as_tensor(self.stats[0][units], device=self.device))
+    def _look(self, units):
+        """What some drones of the real world feel at this moment."""
+        w.feel(self.world, self.stats[0])
+        return torch.as_tensor(self.stats[0][units], device=self.device)
 
     @torch.no_grad()
     def compare_actions(self):
@@ -1011,20 +1006,20 @@ class Hive:
             empty = np.empty((0, w.N_ACTIONS), np.float32)
             return alive, empty, empty
         pos = torch.as_tensor(np.stack((s.u_y[alive], s.u_x[alive]), 1), device=self.device)
-        eyes, stats = self._look(alive, pos)
+        stats = self._look(alive)
         active = mood_at(self.moods, torch.zeros_like(pos[:, 0]), pos)
         messages = torch.cat((active, torch.zeros_like(active)))
-        logp, _, _ = self.brain(eyes.repeat(2, 1, 1, 1), stats.repeat(2, 1), messages)
+        logp, _ = self.brain(stats.repeat(2, 1), messages)
         live, quiet = logp.exp().cpu().numpy().reshape(2, len(alive), w.N_ACTIONS)
         return alive, live, quiet
 
     @torch.no_grad()
     def explain(self, i):
-        """What unit i currently wants to do: (action probabilities, signal probabilities, value)."""
+        """What unit i currently wants to do: (action probabilities, signal probabilities)."""
         s = self.world
         pos = torch.tensor([[s.u_y[i], s.u_x[i]]], device=self.device)
-        a, g, v = self.brain(*self._look([i], pos), mood_at(self.moods, torch.zeros_like(pos[:, 0]), pos))
-        return a.exp()[0].tolist(), g.exp()[0].tolist(), float(v[0])
+        a, g = self.brain(self._look([i]), mood_at(self.moods, torch.zeros_like(pos[:, 0]), pos))
+        return a.exp()[0].tolist(), g.exp()[0].tolist()
 
     # --- saving --------------------------------------------------------------
 

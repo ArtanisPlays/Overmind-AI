@@ -76,7 +76,7 @@ The camera stops following a creature when it dies.
 | 1-9 | look, food, wall, water, erase, grazer, stalker, smite, spore |
 | `[` `]` | shrink or grow the current brush |
 | Trail R, G, B | paint pheromones with the sidebar buttons |
-| Tab | terrain, pheromone trails, Overmind mood, remembered terrain and food, impact, brood |
+| Tab | terrain, pheromone trails, the Overmind's calls, remembered terrain and food, impact, brood |
 | C, I | cycle challenges, toggle the action comparison |
 | D, L, O | toggle drought, learning, the Overmind |
 | Wheel, right-drag | zoom over the map, scroll over the sidebar, pan with right-drag |
@@ -117,10 +117,17 @@ stalkers mutate at birth.
 
 Drones see size, speed and motion, never a label saying "enemy".
 
-**Drones** (`overmind/brain.py`, GPU). One small network shared by every unit, with separate
-instincts for workers and fighters. It sees an 11x11 window and feels its energy, health,
-cargo, the season, the hive's size and stores, and the way to the nearest nest. It is only
-offered actions that could do something: no attacking thin air, no eating bare ground.
+**Drones** (`overmind/brain.py`). About a thousand parameters of reflexes, shared by every
+unit, with separate instincts for workers and fighters. A drone feels its own body, the tile
+it stands on, the four around it, how pheromone trails rise and fall, and a nest within 12
+tiles. It doesn't know the season, the size of the hive, what is stored or, far from a nest,
+the way home. It is only offered actions that could do something: no attacking thin air, no
+eating bare ground.
+
+While the hive learns, a separate **teacher** judges how each drone's life is going. It knows
+all those things, but they never reach the drone.
+
+The version with big, well-informed drones is kept under the git tag `v2-smart-drones`.
 
 **Overmind** (same file). Every 8 ticks it looks at a 16x16 grid of regions. It only knows
 what drones and nests have seen, and old sightings go stale. Each region carries its own
@@ -134,8 +141,10 @@ have in common moves there too, so it can't drown out what makes each region dif
 
 It does two things with the result:
 
-- **It speaks.** Each region gets a three-number mood that warps the drones' hidden
-  activations (FiLM), plus a push on their action probabilities. The pushes start at zero.
+- **It speaks.** Each region gets a three-number mood that bends the drones' reflexes (FiLM)
+  and three calls: one for empty workers, one for loaded workers, one for fighters. A call
+  is a pull toward regions the Overmind finds attractive for that caste. The calls start
+  silent. The **Calls** overlay draws them as arrows.
 - **It lays.** It picks wait, worker, fighter or outpost, then a region it can see and
   afford. With a well-filled store it can go a season without laying, no longer. Press O to mute the Overmind: eggs are then laid by instinct, workers at home.
 
@@ -179,7 +188,7 @@ teaches the Overmind's memory what is worth keeping.
 
 ## Known limits
 
-- Drones have no memory of their own, only pheromones and the Overmind.
+- Drones have no memory of their own, only pheromones and the Overmind's calls.
 - There is no protection against forgetting old skills yet.
 
 ## Ideas for later

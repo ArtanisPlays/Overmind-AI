@@ -86,15 +86,65 @@ def test_hive_never_goes_extinct(hive):
 
 
 def test_a_newborn_overmind_gives_no_orders_but_can_be_heard(hive):
-    windows = torch.randint(0, 255, (8, w.N_CHANNELS, 11, 11), dtype=torch.uint8, device=hive.device)
     stats = torch.rand(8, w.N_STATS, device=hive.device)
-    quiet = hive.brain(windows, stats, torch.zeros(8, b.MESSAGES, device=hive.device))
-    loud = hive.brain(windows, stats, torch.cat((torch.ones(8, b.MOODS, device=hive.device),
-                                               torch.zeros(8, w.N_ACTIONS, device=hive.device)), 1))
-    assert not torch.equal(quiet[2], loud[2])  # drones that couldn't hear would never teach it to speak
-    assert (quiet[0] - loud[0]).abs().max() < 0.05
+    silence = torch.zeros(8, b.MESSAGES, device=hive.device)
+    loud = silence.clone()
+    loud[:, :b.MOODS] = 1
+    quiet, moved = hive.brain(stats, silence)[0], hive.brain(stats, loud)[0]
+    assert not torch.equal(quiet, moved)  # drones that couldn't hear would never teach it to speak
+    assert (quiet - moved).abs().max() < 0.05
     raw, _, _ = hive.brain.overmind(torch.randn_like(hive.view)[None], hive.recall)
     assert torch.count_nonzero(raw[:, b.MOODS:]) == 0
+
+
+def test_a_drone_is_tiny_and_never_learns_what_its_teacher_knows(hive):
+    drone = [p for part in (hive.brain.reflex, hive.brain.act, hive.brain.signal, hive.brain.film) for p in part.parameters()]
+    assert sum(p.numel() for p in drone) < 1100
+    stats, message = torch.rand(8, w.N_STATS, device=hive.device), torch.rand(8, b.MESSAGES, device=hive.device)
+    other = stats.clone()
+    other[:, w.N_SENSES:] = 5
+    for a, c in zip(hive.brain(stats, message), hive.brain(other, message)):
+        assert torch.equal(a, c)
+    assert not torch.equal(hive.brain.judge(stats), hive.brain.judge(other))
+
+
+def test_drones_only_feel_what_is_near():
+    s = empty_field()
+    stats = np.zeros((w.MAX_UNITS, w.N_STATS), np.float32)
+    y, x = map(int, s.core)
+    far = (y, (x + 50) % w.SIZE)
+    assert w.seed_drone(s, y, x + 6) and w.seed_drone(s, *far)
+    s.food[far[0] - 1, far[1]] = 0.7
+    s.food[far[0] - 2, far[1]] = 1.0  # out of reach
+    s.terrain[far[0], far[1] + 1] = w.WALL
+    assert w.place_critter(s, w.STALKER, far[0], far[1] - 1, 1.0, 8.0, 0.0, 1.0)
+    s.pher[1, far[0] + 1, far[1]] = 0.5
+    w.feel(s, stats)
+    near, lost = stats[0], stats[1]
+    assert near[w.HOME] == pytest.approx(0.5) and near[w.HOME + 2] < -0.5
+    assert (lost[w.HOME:w.HOME + 3] == 0).all() and lost[w.N_SENSES + 6] > 0.3  # lost, though its teacher isn't
+    around = lost[w.AROUND:w.TRAIL].reshape(4, 4)  # up, down, left, right: blocked, food, meat, critter
+    assert around[:, 0].tolist() == [0, 0, 1, 1]
+    assert around[:, 1].tolist() == pytest.approx([0.7, 0, 0, 0])
+    assert around[:, 3].tolist() == pytest.approx([0, 0, w.CRITTER_SIZE[w.STALKER], 0])
+    assert lost[w.TRAIL + 3:w.TRAIL + 6].tolist() == [0, 1, 0]  # a trail to the south
+
+
+def test_each_caste_follows_its_own_call(hive):
+    stats = torch.zeros(3, w.N_STATS, device=hive.device)
+    stats[1, w.LOAD], stats[2, w.KIND] = 1, 1
+    assert b.caste_of(stats).tolist() == [0, 1, 2]
+    message = torch.zeros(3, b.MESSAGES, device=hive.device)
+    message[:, b.MOODS:] = torch.tensor([-1.0, 0, 0, 1, 1, 0], device=hive.device)  # up, right, down
+    assert hive.brain(stats, message)[0].argmax(1).tolist() == [w.UP, w.RIGHT, w.DOWN]
+
+
+def test_a_region_worth_visiting_pulls_from_all_sides():
+    mind = b.Overmind()
+    score = torch.zeros(1, 1, b.REGIONS**2)
+    score[0, 0, 8 * b.REGIONS + 8] = 1
+    pull = torch.nn.functional.linear(score, mind.bearing).view(b.REGIONS, b.REGIONS, 2)
+    assert pull[4, 8, 0] > 0 > pull[12, 8, 0] and pull[8, 4, 1] > 0 > pull[8, 12, 1]
 
 
 @pytest.mark.parametrize("overmind_on", [True, False])
@@ -104,7 +154,6 @@ def test_learner_remembers_exactly_what_drones_saw(hive, monkeypatch, overmind_o
     monkeypatch.setattr(torch.backends.cudnn, "allow_tf32", False)
     torch.set_float32_matmul_precision("highest")  # leave no rounding to hide a real mistake
     torch.nn.init.normal_(hive.brain.film.weight, std=0.1)  # make moods matter
-    torch.nn.init.normal_(hive.brain.overmind.direct.weight, std=0.1)
     torch.nn.init.normal_(hive.brain.overmind.appeal.weight, std=0.1)
     hive.set_overmind(overmind_on)
     monkeypatch.setattr(hive, "_learn_one", lambda: hive.lessons.clear())
@@ -121,7 +170,7 @@ def test_learner_remembers_exactly_what_drones_saw(hive, monkeypatch, overmind_o
         if overmind_on:
             assert torch.allclose(raw + m.scatter.flatten(0, 1), m.said.flatten(0, 1), atol=1e-4)
         moods = b.mood_at(hive._voice(raw + m.scatter.flatten(0, 1)), t // b.THOUGHT_EVERY * 2 + world, pos)
-        act, sig, _ = hive.brain(hive._windows(m.maps.flatten(0, 1), t * 2 + world, pos), stats, moods)
+        act, sig = hive.brain(stats, moods)
         logp = act.gather(1, choice[:, :1])[:, 0] + sig.gather(1, choice[:, 1:])[:, 0]
     torch.set_float32_matmul_precision(precision)
     assert len(t) > 1000
@@ -321,7 +370,7 @@ def test_overmind_only_sees_where_the_hive_is(hive):
     storm = b.KNOWN + 1
     assert hive.view[0, storm, 8, 8] > 0
     assert hive.view[0, storm, 8, 1] == 0  # storm present, nobody there
-    hive.moods[:, b.MOODS + w.LEFT] = 1
+    hive.moods[:, b.MOODS + 1::2] = -1  # everyone, go left
     ids, live, quiet = hive.compare_actions()
     assert len(ids) and (live[:, w.LEFT] > quiet[:, w.LEFT]).all()
     hive.set_overmind(False)
@@ -522,14 +571,16 @@ def test_regions_get_credit_from_the_drones_that_listened():
 
 
 def test_the_voice_learns_from_trials(hive, monkeypatch):
-    """If drones do better wherever one message is pushed up, the Overmind should say more of it."""
+    """If empty workers do better wherever they are pushed right, the Overmind should call them right."""
     monkeypatch.setattr(hive, "_learn_one", lambda: hive.lessons.clear())
     while hive.rounds == 0:
         hive.tick()
     m, group = hive.studying, torch.arange(2, device=hive.device)
     hive.listened[:] = True
-    hive.voice_credit = m.scatter.flatten(0, 1)[:, b.MOODS + w.LEFT] / b.SCATTER
+    hive.voice_credit[:] = 0
+    hive.voice_credit[:, 1] = m.scatter.flatten(0, 1)[:, b.MOODS + 1] / b.SCATTER
     raw = (m.said - m.scatter).flatten(0, 1).clone().requires_grad_()
     hive._voice_loss(raw, group).backward()
     push = -raw.grad.mean((0, 2, 3))
-    assert push.argmax() == b.MOODS + w.LEFT and push.max() > 5 * push.abs().median()
+    assert push.argmax() == b.MOODS + 1 and push.max() > 5 * push.abs().median()
+    assert push[b.MOODS + 2:].abs().max() == 0  # the other castes have nothing to learn from this

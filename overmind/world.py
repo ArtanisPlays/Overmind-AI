@@ -13,7 +13,7 @@ from numba import njit
 SIZE = 128
 MAX_UNITS = 1024
 MAX_CRITTERS = 256
-VIEW = 5  # units see an 11x11 window
+VIEW = 5  # through each drone, the Overmind sees this far. The drone itself only feels what it touches
 PHEROMONES = 3
 
 # --- unit actions ----------------------------------------------------------
@@ -171,8 +171,17 @@ COUNTER_NAMES = ["hatched", "starved", "hunted", "spores", "grazers killed", "st
 
 EGG_CHANNEL, NEST_CHANNEL, FIGHTER_CHANNEL = 9 + PHEROMONES, 10 + PHEROMONES, 11 + PHEROMONES
 N_CHANNELS = 12 + PHEROMONES
-CAN_EAT, CAN_ATTACK, CAN_GATHER = 13, 14, 15  # stats that say which actions could do anything
-N_STATS = 16
+
+# What a drone feels: its body, the ground under it and on four sides, trails, and home if near.
+NEST_SMELL = 12  # tiles from which a nest can be smelled
+ENERGY, HEALTH, LOAD, KIND, FOOD_HERE, MEAT_HERE = range(6)
+AROUND = 6  # up, down, left, right: blocked, food, meat, size of any critter
+TRAIL = AROUND + 4 * 4  # per pheromone: strength here, then which way it gets stronger (dy, dx)
+HOME = TRAIL + 3 * PHEROMONES  # smell of the nearest nest: strength, dy, dx
+CAN_EAT, CAN_ATTACK, CAN_GATHER = HOME + 3, HOME + 4, HOME + 5  # which actions could do anything
+N_SENSES = HOME + 6
+# What only the drones' teacher knows: season (2), hive size, stores, and the true way home (3).
+N_STATS = N_SENSES + 7
 PADDED = SIZE + 2 * VIEW
 
 
@@ -1409,11 +1418,11 @@ def _within_reach(s, i):
 
 
 @njit(cache=True, nogil=True)
-def observe(s, maps, stats):
-    """Paint the whole world into byte maps; each unit later sees only its own window.
+def survey(s, maps):
+    """Paint the whole world into byte maps. The Overmind sees them wherever it has drones.
 
-    There is no "enemy" channel on purpose: units get size, speed and motion and
-    have to work out for themselves what is dangerous.
+    There is no "enemy" channel on purpose: critters show size, speed and motion, and it
+    takes experience to work out what is dangerous.
     """
     maps[:] = 0
     maps[0] = 255  # beyond the edge counts as blocked
@@ -1446,27 +1455,55 @@ def observe(s, maps, stats):
         if s.n_alive[n]:
             maps[NEST_CHANNEL, s.n_y[n] + VIEW, s.n_x[n] + VIEW] = 255
 
+
+@njit(cache=True, nogil=True)
+def feel(s, stats):
+    """What every drone feels right now, followed by what only its teacher knows."""
     pop = s.u_alive.sum() / MAX_UNITS
     angle = 2 * np.pi * s.clock[TICK] / YEAR
+    last = SIZE - 1
     for i in range(MAX_UNITS):
         if not s.u_alive[i]:
             continue
-        home, dist = nearest_node(s, s.u_y[i], s.u_x[i])
-        dy, dx = s.n_y[home] - s.u_y[i], s.n_x[home] - s.u_x[i]
-        stats[i, 0] = s.u_energy[i]
-        stats[i, 1] = s.u_hp[i]
-        stats[i, 2] = np.sin(angle)
-        stats[i, 3] = np.cos(angle)
-        stats[i, 4] = pop
-        stats[i, 5] = dy / (dist + 1)
-        stats[i, 6] = dx / (dist + 1)
-        stats[i, 7] = dist / SIZE
-        stats[i, 8] = s.food[s.u_y[i], s.u_x[i]]
-        stats[i, 9] = min(1.0, s.meat[s.u_y[i], s.u_x[i]])
-        stats[i, 10] = s.u_cargo[i]
-        stats[i, 11] = s.u_kind[i]
-        stats[i, 12] = s.store[0] / STORE_CAP
+        y, x = s.u_y[i], s.u_x[i]
+        stats[i, ENERGY] = s.u_energy[i]
+        stats[i, HEALTH] = s.u_hp[i] / UNIT_HP[s.u_kind[i]]
+        stats[i, LOAD] = s.u_cargo[i]
+        stats[i, KIND] = s.u_kind[i]
+        stats[i, FOOD_HERE] = s.food[y, x]
+        stats[i, MEAT_HERE] = min(1.0, s.meat[y, x])
+        for d in range(4):
+            dy, dx = _direction(d)
+            yy, xx, k = y + dy, x + dx, AROUND + 4 * d
+            stats[i, k:k + 4] = 0
+            stats[i, k] = not _free(s, yy, xx)
+            if 0 <= yy <= last and 0 <= xx <= last:
+                stats[i, k + 1] = s.food[yy, xx]
+                stats[i, k + 2] = min(1.0, s.meat[yy, xx])
+                if s.occ[yy, xx] < 0:
+                    stats[i, k + 3] = CRITTER_SIZE[s.c_kind[-s.occ[yy, xx] - 1]]
+        for c in range(PHEROMONES):
+            here, k = s.pher[c, y, x], TRAIL + 3 * c
+            down = s.pher[c, min(last, y + 1), x] - s.pher[c, max(0, y - 1), x]
+            right = s.pher[c, y, min(last, x + 1)] - s.pher[c, y, max(0, x - 1)]
+            stats[i, k] = here
+            stats[i, k + 1] = max(-1.0, min(1.0, down / (here + 0.05)))
+            stats[i, k + 2] = max(-1.0, min(1.0, right / (here + 0.05)))
+        home, dist = nearest_node(s, y, x)
+        dy, dx = (s.n_y[home] - y) / (dist + 1), (s.n_x[home] - x) / (dist + 1)
+        near = dist <= NEST_SMELL
+        stats[i, HOME] = 1 - dist / NEST_SMELL if near else 0.0
+        stats[i, HOME + 1] = dy if near else 0.0
+        stats[i, HOME + 2] = dx if near else 0.0
         stats[i, CAN_EAT], stats[i, CAN_ATTACK], stats[i, CAN_GATHER] = _within_reach(s, i)
+
+        stats[i, N_SENSES] = np.sin(angle)
+        stats[i, N_SENSES + 1] = np.cos(angle)
+        stats[i, N_SENSES + 2] = pop
+        stats[i, N_SENSES + 3] = s.store[0] / STORE_CAP
+        stats[i, N_SENSES + 4] = dy
+        stats[i, N_SENSES + 5] = dx
+        stats[i, N_SENSES + 6] = dist / SIZE
 
 
 # ---------------------------------------------------------------------------
