@@ -132,13 +132,13 @@ def test_drones_only_feel_what_is_near():
 
 def test_every_strain_follows_its_own_calls(hive):
     stats = torch.zeros(4, w.N_STATS, device=hive.device)
-    stats[1, w.STRAIN], stats[2, w.LOAD], stats[3, w.KIND] = 2, 1, 1
-    stats[2:, w.STRAIN] = 2
-    assert b.call_for(stats).tolist() == [1, 3, 0, 1 + w.STRAINS + 2]
+    stats[1, w.STRAIN], stats[2, w.LOAD], stats[3, w.KIND] = 1, 1, 1
+    stats[2:, w.STRAIN] = 1
+    assert b.call_for(stats).tolist() == [1, 2, 0, 1 + w.STRAINS + 1]
     message = torch.zeros(4, b.MESSAGES, device=hive.device)
     calls = message[:, b.MOODS:].view(4, b.CALLS, 2)
-    calls[:, 1, 0], calls[:, 3, 0] = -1, 1  # empty workers of strain 1 up, of strain 3 down
-    calls[:, 0, 1], calls[:, 1 + w.STRAINS + 2, 1] = -1, 1  # anyone loaded left, fighters of strain 3 right
+    calls[:, 1, 0], calls[:, 2, 0] = -1, 1  # Harvesters up, Scouts down
+    calls[:, 0, 1], calls[:, 1 + w.STRAINS + 1, 1] = -1, 1  # anyone loaded left, Brutes right
     assert hive.brain(stats, message)[0].argmax(1).tolist() == [w.UP, w.DOWN, w.LEFT, w.RIGHT]
 
 
@@ -146,10 +146,10 @@ def test_eggs_pass_on_their_strain():
     s = empty_field()
     s.store[0] = 40
     y, x = map(int, s.core)
-    assert w.lay(s, w.FIGHTER, y // 8, x // 8, 8, np.ones((w.SIZE, w.SIZE), np.bool_), 4, 3) == w.CLUTCH
+    assert w.lay(s, w.FIGHTER, y // 8, x // 8, 8, np.ones((w.SIZE, w.SIZE), np.bool_), 4, 1) == w.CLUTCH
     for _ in range(400):
         w._brood_lives(s, np.zeros(w.MAX_UNITS, np.bool_))
-    assert s.u_alive.sum() == w.CLUTCH and (s.u_strain[s.u_alive] == 3).all() and (s.u_kind[s.u_alive] == w.FIGHTER).all()
+    assert s.u_alive.sum() == w.CLUTCH and (s.u_strain[s.u_alive] == 1).all() and (s.u_kind[s.u_alive] == w.FIGHTER).all()
 
 
 def hunt(workers, fighters, luck=0, ticks=120):
@@ -216,7 +216,7 @@ def test_behemoths_leave_peaceful_drones_alone():
     r, d = np.zeros(w.MAX_UNITS, np.float32), np.zeros(w.MAX_UNITS, np.bool_)
     for _ in range(200):
         w._critters_live(s, r, d)
-    assert s.u_hp[0] == 1
+    assert s.u_hp[0] == pytest.approx(w.UNIT_HP[w.morph_of(s.u_kind[0], s.u_strain[0])])
 
 
 def test_herds_grow_back_only_if_some_are_spared():
@@ -268,13 +268,13 @@ def test_the_overmind_learns_which_strain_pays(hive):
         now = opinion()
         hive.judged = [{"kind": w.WORKER, "region": 5, "strain": k % w.STRAINS, "strain_logp": now[k % w.STRAINS].log(),
                         "what_logp": torch.tensor(-1.4, device=hive.device), "where_logp": torch.tensor(-5.5, device=hive.device),
-                        "worth": torch.tensor(0.0, device=hive.device), "outcome": 2.0 if k % w.STRAINS == 2 else 0.0,
+                        "worth": torch.tensor(0.0, device=hive.device), "outcome": 2.0 if k % w.STRAINS == 1 else 0.0,
                         "foresight": 0.0, "world": 0, "views": views, "recall": recall, "legal": legal,
                         "may_wait": torch.tensor(True, device=hive.device)} for k in range(48)]
         hive._learn_laying()
         while hive.laying_lessons:
             hive._learn_one_clutch()
-    assert opinion()[2] > before[2] + 0.1
+    assert opinion()[1] > before[1] + 0.1
 
 
 def test_home_can_be_anywhere_so_the_overmind_has_to_look():
@@ -392,7 +392,8 @@ def test_weather_changes_food_and_energy_and_can_be_disabled():
     assert w.seed_drone(s, 64, 100)
     initial = s.u_energy[0]
     act(s, 0, w.ATTACK)
-    assert initial - s.u_energy[0] == pytest.approx(w.UNIT_UPKEEP + w.ATTACK_COST + w.STORM_COST, abs=1e-6)
+    upkeep = w.UNIT_UPKEEP[w.morph_of(s.u_kind[0], s.u_strain[0])]
+    assert initial - s.u_energy[0] == pytest.approx(upkeep + w.ATTACK_COST + w.STORM_COST, abs=1e-6)
     w.set_challenge(s, w.CLASSIC)
     assert not s.weather.any()
 
@@ -412,23 +413,23 @@ def test_blooms_are_not_on_a_schedule():
 def test_haul_store_lay_and_hatch():
     s = empty_field()
     y, x = map(int, s.core)
-    assert w.seed_drone(s, y, x + 4)
+    assert w._place_unit(s, np.zeros(w.MAX_UNITS, np.bool_), y, x + 4, w.WORKER, 7, 0)
+    cap = w.CARGO[0]
     s.food[y, x + 4] = 1.0
-    s.u_brood[0] = 7
-    for _ in range(4):
+    for _ in range(3):
         assert act(s, 0, w.GATHER) > 0
     assert s.u_cargo[0] == pytest.approx(w.PLANT_VALUE) and s.food[y, x + 4] == 0
-    s.meat[y, x + 4] = 1.0
-    for _ in range(2):
+    s.meat[y, x + 4] = 1.5
+    for _ in range(3):
         assert act(s, 0, w.GATHER) > 0
-    assert s.u_cargo[0] == pytest.approx(w.CARGO) and s.store[0] == 0
+    assert s.u_cargo[0] == pytest.approx(cap) and s.store[0] == 0
     there = act(s, 0, w.LEFT)
     back = act(s, 0, w.RIGHT)
     assert there > 0 and there + back == pytest.approx(0, abs=1e-6)  # pacing earns nothing
     act(s, 0, w.LEFT)
-    assert act(s, 0, w.LEFT) >= w.REWARD_DELIVER * w.CARGO
-    assert s.u_cargo[0] == 0 and s.store[0] == pytest.approx(w.CARGO)
-    assert s.ledger[7, 0] == pytest.approx(w.CARGO)  # and its clutch gets the credit
+    assert act(s, 0, w.LEFT) >= w.REWARD_DELIVER * cap
+    assert s.u_cargo[0] == 0 and s.store[0] == pytest.approx(cap)
+    assert s.ledger[7, 0] == pytest.approx(cap)  # and its clutch gets the credit
 
     s.store[0] = 10
     seen = np.ones((w.SIZE, w.SIZE), np.bool_)
@@ -778,3 +779,81 @@ def test_training_wheels_come_off():
     young, growing, grown = praise
     assert grown == pytest.approx((w.REWARD_GATHER, w.REWARD_HOMEWARD), rel=1e-3)
     assert young[0] > growing[0] > grown[0] and young[1] > growing[1] > grown[1]
+
+
+def test_workers_eat_meat_and_snack_above_reserve():
+    s = empty_field()
+    assert w.seed_drone(s, 20, 20, w.WORKER)
+    s.u_energy[0] = 0.2
+    s.meat[20, 20] = 0.5
+    assert w._within_reach(s, 0)[0]
+    before = s.u_energy[0]
+    assert act(s, 0, w.EAT) > 0 and s.u_energy[0] > before + 0.05 and s.meat[20, 20] < 0.5
+    # Pantry snacking opens above RESERVE (3.0)
+    y, x = map(int, s.core)
+    assert w.seed_drone(s, y, x + 1, w.FIGHTER)
+    s.u_energy[1] = 0.5
+    s.store[0] = w.RESERVE + 2.0
+    assert w._within_reach(s, 1)[0] and act(s, 1, w.EAT) > 0 and s.store[0] < w.RESERVE + 2.0
+
+
+def test_meat_stands_out_and_transient_memories_fade(hive):
+    s = hive.world
+    s.u_alive[:] = False
+    s.occ[:] = 0
+    s.meat[:] = 0
+    s.c_kind[:] = 0
+    s.n_alive[1:] = False
+    # Place a Harvester looking at a fresh behemoth carcass
+    assert w._place_unit(s, np.zeros(w.MAX_UNITS, np.bool_), 20, 20, w.WORKER, 0, 0)
+    w._drop_meat(s, 20, 22, w.CRITTER_MEAT[w.BEHEMOTH])
+    hive.all_known.zero_()
+    hive._think(hive._survey())
+    meat_val = float(hive.view[0, 2, 20 // b.REGION, 22 // b.REGION])
+    assert meat_val > 1.0  # carcass lights up in SINGLES instead of vanishing
+    # Move the drone away: unseen carcass fades while nest stays remembered
+    s.occ[20, 20] = 0
+    s.u_y[0], s.u_x[0] = 90, 90
+    s.occ[90, 90] = 1
+    for _ in range(30):
+        hive._think(hive._survey())
+    assert float(hive.view[0, 2, 20 // b.REGION, 22 // b.REGION]) < meat_val * 0.80
+    cy, cx = map(int, s.core)
+    assert float(hive.view[0, w.NEST_CHANNEL, cy // b.REGION, cx // b.REGION]) > 0.5
+
+
+def test_scouts_see_further_and_drones_feel_packmates(hive):
+    s = hive.world
+    s.u_alive[:] = False
+    s.occ[:] = 0
+    s.n_alive[:] = False
+    assert w._place_unit(s, np.zeros(w.MAX_UNITS, np.bool_), 40, 40, w.WORKER, 0, 0)  # Harvester
+    seen_h = hive._remember(hive._survey())[0, 0].cpu().numpy()
+    assert seen_h[40, 40 + w.VIEW] > 0 and seen_h[40, 40 + w.VIEW + 3] == 0
+    s.u_strain[0] = 1  # Scout
+    seen_s = hive._remember(hive._survey())[0, 0].cpu().numpy()
+    assert seen_s[40, 40 + w.SCOUT_VIEW] > 0
+
+    # Packmate senses: ALLIES_NEAR and FIGHTERS_NEAR
+    assert w._place_unit(s, np.zeros(w.MAX_UNITS, np.bool_), 40, 41, w.FIGHTER, 0, 0)
+    assert w._place_unit(s, np.zeros(w.MAX_UNITS, np.bool_), 41, 40, w.FIGHTER, 0, 1)
+    stats = np.zeros((w.MAX_UNITS, w.N_STATS), np.float32)
+    w.feel(s, stats)
+    assert stats[0, w.ALLIES_NEAR] == pytest.approx(2 / 4.0)
+    assert stats[0, w.FIGHTERS_NEAR] == pytest.approx(2 / 3.0)
+    assert stats[0, w.MORPH] == 1 and stats[1, w.MORPH] == 0 and stats[2, w.MORPH] == 1
+
+
+def test_morph_split_is_zero_mean(hive):
+    om = hive.brain.overmind
+    with torch.no_grad():
+        om.split.weight.normal_(0, 0.2)
+        om.appeal.weight.zero_()
+    views = torch.randn(1, 2, b.OVERMIND_CHANNELS, b.REGIONS, b.REGIONS, device=hive.device)
+    recall = torch.zeros(2, b.TOKENS, b.RECALL, device=hive.device)
+    with torch.no_grad():
+        raw, _, _ = om(views, recall)
+    calls = raw[:, b.MOODS:].view(2, b.CALLS, 2, b.REGIONS, b.REGIONS)
+    # With base appeal = 0, morph splits sum to zero within workers and within fighters
+    assert calls[:, 1:1 + w.STRAINS].mean(1).abs().max().item() < 1e-5
+    assert calls[:, 1 + w.STRAINS:].mean(1).abs().max().item() < 1e-5

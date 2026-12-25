@@ -28,7 +28,8 @@ CALLS, IMPACT, BROOD = 2, 4, 5
 
 MINT, GOLD = (96, 228, 192), (255, 202, 117)
 FIGHTER, GUARDIAN, BEHEMOTH = (255, 138, 196), (255, 120, 48), (214, 226, 240)
-STRAINS = [(130, 200, 255), (255, 214, 102), (150, 240, 140), (240, 130, 220)]
+STRAINS = [(130, 200, 255), (150, 240, 140)]  # Harvester/Hunter, Scout/Brute
+MORPH_COLORS = [(130, 200, 255), (150, 240, 140), (255, 138, 196), (255, 178, 92)]  # Harvester, Scout, Hunter, Brute
 DRONE = ["..##..", ".####.", "##..##", "######", ".####.", ".#..#."]
 EGG = ["......", "..##..", ".####.", ".####.", "..##..", "......"]
 # In drawing order: things on the ground first.
@@ -553,8 +554,9 @@ class Viewer:
         empty, fighter = calls[1:1 + w.STRAINS], calls[1 + w.STRAINS:]
         shown = (empty.mean(0), calls[0], fighter.mean(0)) if k == 0 else (empty[k - 1], calls[0], fighter[k - 1])
         for i in np.flatnonzero(s.u_alive & ((k == 0) | (s.u_strain == k - 1))):
-            pygame.draw.circle(self.screen, STRAINS[s.u_strain[i]], point(s.u_y[i], s.u_x[i]), max(3, round(self.scale * 0.6)), 1)
-        for (dys, dxs), color in zip(shown, (INK if k == 0 else STRAINS[k - 1], GOLD, FIGHTER)):
+            m = w.morph_of(s.u_kind[i], s.u_strain[i])
+            pygame.draw.circle(self.screen, MORPH_COLORS[m], point(s.u_y[i], s.u_x[i]), max(3, round(self.scale * 0.6)), 1)
+        for (dys, dxs), color in zip(shown, (INK if k == 0 else STRAINS[k - 1], GOLD, FIGHTER if k < 2 else MORPH_COLORS[3])):
             for (ry, rx), length in np.ndenumerate(np.hypot(dys, dxs)):
                 if length < 0.08:
                     continue
@@ -565,9 +567,11 @@ class Viewer:
                 pygame.draw.line(self.screen, color, point(y, x), (a, b), 2)
                 pygame.draw.polygon(self.screen, color, [(a + 5*dx, b + 5*dy), (a - 3*dy, b + 3*dx), (a + 3*dy, b - 3*dx)])
         heading = "THE OVERMIND CALLS" if self.hive.overmind_on else "OVERMIND MUTED"
-        who = "All strains together" if k == 0 else f"Strain {k}"
-        self.card([heading, f"{who}    /    K for the next strain", ("White" if k == 0 else "Its colour") + "   empty workers",
-                   "Gold   loaded workers      Pink   fighters"], 12, self.map_size - 118, MINT)
+        who = ("All morphs together", "Harvester + Hunter", "Scout + Brute")[k]
+        w_label = ("White   empty workers", "Blue   Harvesters", "Green   Scouts")[k]
+        f_label = ("Pink   fighters", "Pink   Hunters", "Amber   Brutes")[k]
+        self.card([heading, f"{who}    /    K for next morph", w_label, f"Gold   loaded workers      {f_label}"],
+                  12, self.map_size - 118, MINT)
 
     def draw_impact(self, point):
         """Show probability changes with identical inputs, without sampling an action."""
@@ -600,12 +604,13 @@ class Viewer:
         o = int(s.occ[y, x])
         if o > 0:
             i = o - 1
+            m = w.morph_of(s.u_kind[i], s.u_strain[i])
             act, signal = self.hive.explain(i)
             wants = sorted(zip(act, w.ACTION_NAMES), reverse=True)[:3]
             lines = [
-                f"{w.BROOD_NAMES[s.u_kind[i]].title()} {o}    /    strain {s.u_strain[i] + 1}    /    age {s.u_age[i]:,}",
-                f"Energy {s.u_energy[i]:.2f}    Health {s.u_hp[i] / w.UNIT_HP[s.u_kind[i]]:.0%}"
-                + (f"    Carrying {s.u_cargo[i]:.2f}" if s.u_kind[i] == w.WORKER else ""),
+                f"{w.MORPH_NAMES[m]} {o}    /    age {s.u_age[i]:,}",
+                f"Energy {s.u_energy[i]:.2f}    Health {s.u_hp[i] / w.UNIT_HP[m]:.0%}"
+                + (f"    Carrying {s.u_cargo[i]:.2f}/{w.CARGO[m]:.1f}" if s.u_kind[i] == w.WORKER else ""),
                 "Intent    " + "    ".join(f"{n} {p:.0%}" for p, n in wants),
                 "Signal    " + "    ".join(f"{n} {p:.0%}" for p, n in zip(signal, ("quiet", "R", "G", "B"))),
             ]
@@ -805,14 +810,17 @@ class Viewer:
         if hive.last_clutch:
             tick, kind, count, ry, rx, strain = hive.last_clutch
             away = w.SIZE // len(hive.wishes[0]) * np.hypot(ry + 0.5 - s.core[0] / 8, rx + 0.5 - s.core[1] / 8)
-            line = f"Last laid {count} {w.BROOD_NAMES[kind]}{'s' if count > 1 else ''}{f' of strain {strain + 1}' if kind != w.OUTPOST else ''}, {away:.0f} tiles away"
+            label = "outpost" if kind == w.OUTPOST else w.MORPH_NAMES[w.morph_of(kind, strain)]
+            line = f"Last laid {count} {label}{'s' if count > 1 else ''}, {away:.0f} tiles away"
             self.text(line, (x, y), self.small, DIM)
         y += 18
-        mix, meat = np.bincount(s.u_strain[s.u_alive], minlength=w.STRAINS), s.gathered[1] / max(1e-9, s.gathered.sum())
-        self.text("Strains", (x, y), self.small, DIM)
-        for k, n in enumerate(mix):
-            self.text(str(n), (x + 60 + k * 36, y), self.small, STRAINS[k])
-        self.text(f"Meat   {meat:.0%} of food", (x + 60 + 4 * 36, y), self.small, DIM)
+        morphs = s.u_kind[s.u_alive] * w.STRAINS + s.u_strain[s.u_alive]
+        mix, meat = np.bincount(morphs, minlength=2 * w.STRAINS), s.gathered[1] / max(1e-9, s.gathered.sum())
+        self.text("Morphs", (x, y), self.small, DIM)
+        tags = ("H", "S", "Hu", "B")
+        for k, (tag, n) in enumerate(zip(tags, mix)):
+            self.text(f"{tag} {n}", (x + 56 + k * 48, y), self.small, MORPH_COLORS[k])
+        self.text(f"Meat {meat:.0%}", (x + 56 + 4 * 48, y), self.small, DIM)
         y += 22
         season, year = hive.outlook
         self.text("DREAD", (x, y), self.small, MINT)

@@ -153,4 +153,4 @@ def test_calls_can_be_shown_one_strain_at_a_time(viewer):
         assert v.overlay == 2
         seen.append(v.strain)
         v.draw()
-    assert seen == [0, 1, 2, 3, 4, 0]
+    assert seen == [*range(w.STRAINS + 1), 0]

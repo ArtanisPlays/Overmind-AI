@@ -37,8 +37,8 @@ from . import world as w
 
 torch.set_float32_matmul_precision("high")  # plenty for this, and noticeably faster
 
-SAVE_VERSION = 7  # 1: the hive that split in two. 2, 3: early Overminds. 4: smart drones. 5: an Overmind that
-# barely saw its nests. 6: no strains, no herds
+SAVE_VERSION = 8  # 1: the hive that split in two. 2, 3: early Overminds. 4: smart drones. 5: an Overmind that
+# barely saw its nests. 6: no strains, no herds. 7: 4 identical strains, meat blind to Overmind
 
 DREAMS = 7  # hidden worlds lived alongside the real one
 SPARRING = 3  # how many of them are training grounds for fighters
@@ -80,14 +80,18 @@ GEOMETRY = True  # regions know each other by where they lie from one another, n
 PATTERNS = 32  # ways of looking around that each thought can mix
 RECALL = 128  # numbers each region carries from one thought to the next
 KNOWN = w.N_CHANNELS + 1  # the remembered map plus how fresh each memory is
-# Things that fill one tile. Averaged over a region they would fade to nothing, so they are counted.
-SINGLES = [3, 4, 5, 6, 7, 8, w.EGG_CHANNEL, w.NEST_CHANNEL, w.FIGHTER_CHANNEL, w.FLESH_CHANNEL,
+# Things that fill one tile (or a small carcass). Averaged over a region they would fade to nothing, so they are counted.
+SINGLES = [2, 3, 4, 5, 6, 7, 8, w.EGG_CHANNEL, w.NEST_CHANNEL, w.FIGHTER_CHANNEL, w.FLESH_CHANNEL,
            *range(w.STRAIN_CHANNEL, w.STRAIN_CHANNEL + w.STRAINS)]
+# Moving entities and rotting meat fade out when unseen, so old sightings don't haunt the map as ghosts.
+TRANSIENT = [2, 3, 4, 5, 6, 7, 8, w.FIGHTER_CHANNEL, w.FLESH_CHANNEL,
+             *range(w.STRAIN_CHANNEL, w.STRAIN_CHANNEL + w.STRAINS)]
+TRANSIENT_DECAY = 0.98  # per thought (~275-tick half-life)
 HORIZONS = (w.YEAR // 4, w.YEAR)  # ticks each forecast looks ahead
 GLOBALS = 9 + 2 * len(HORIZONS) + 2 * w.STRAINS  # season x2, population, store, eggs, fighters, outposts,
 # stalkers, guardians, then its last forecasts and how wrong the ones before turned out, then each
-# strain's share of the hive as workers and as fighters
-OVERMIND_CHANNELS = KNOWN + 2 + GLOBALS + MESSAGES  # weather in sight, and its last message
+# morph's share of the hive
+OVERMIND_CHANNELS = KNOWN + 2 + GLOBALS  # remembered map, weather in sight, and hive globals (no self-echo)
 CALM = 0.003  # penalty on loud moods, so they never saturate
 SCATTER = 0.3  # how much the Overmind varies what it says while learning, to find out what works
 VOICE_WEIGHT = 0.03  # say of those trials in the Overmind's lessons
@@ -242,11 +246,11 @@ class Overmind(nn.Module):
         """
         time, batch = views.shape[:2]
         seen = views.flatten(3).transpose(2, 3)
-        near, hive, said = seen.split((KNOWN + 2, GLOBALS, MESSAGES), -1)
+        near, hive = seen.split((KNOWN + 2, GLOBALS), -1)
         if GEOMETRY:
-            x = self.embed(torch.cat((near, said), -1))
+            x = self.embed(near)
         else:
-            x = self.embed(torch.cat((near, said, self.coords.expand(time, batch, -1, -1)), -1)) + self.place
+            x = self.embed(torch.cat((near, self.coords.expand(time, batch, -1, -1)), -1)) + self.place
         x = torch.cat((self.embed_hive(hive[:, :, :1]), x), 2)
         memory, recall = self.recall(x.flatten(1, 2), recall.reshape(1, -1, RECALL).contiguous())
         memory = memory.view(time, batch, TOKENS, RECALL)
@@ -256,8 +260,11 @@ class Overmind(nn.Module):
         whole, thought = self.norm_hive(thought[:, 0]), self.norm_region(thought[:, 1:])
 
         # Only differences between regions count: nowhere is better than here if all are equal.
+        # Keep morph splits zero-mean within each caste so appeal owns the shared strategy cleanly.
         loaded, *both = self.appeal(thought).split(1, -1)
-        score = torch.cat((loaded, torch.cat(both, -1).repeat_interleave(w.STRAINS, -1) + self.split(thought)), -1)
+        split = self.split(thought).unflatten(-1, (2, w.STRAINS))
+        split = (split - split.mean(-1, keepdim=True)).flatten(-2)
+        score = torch.cat((loaded, torch.cat(both, -1).repeat_interleave(w.STRAINS, -1) + split), -1)
         score = (score - score.mean(1, keepdim=True)).transpose(1, 2)
         calls = F.linear(score, self.bearing).unflatten(2, (-1, 2))  # batch, call, region, (dy, dx)
         mood = self.speak(thought)
@@ -566,7 +573,12 @@ class Hive:
         v = w.VIEW
         eyes = (maps[:, 3:4] > 0) | (maps[:, w.NEST_CHANNEL:w.NEST_CHANNEL + 1] > 0)
         seen = F.max_pool2d(eyes.float(), 2 * v + 1, stride=1)  # also trims the padding
+        # Scouts (worker morph 1) refresh a wider radius for the Overmind.
+        scouts = ((maps[:, w.STRAIN_CHANNEL + 1:w.STRAIN_CHANNEL + 2, v:-v, v:-v] > 0)
+                  & (maps[:, w.FIGHTER_CHANNEL:w.FIGHTER_CHANNEL + 1, v:-v, v:-v] == 0)).float()
+        seen = torch.maximum(seen, F.max_pool2d(scouts, 2 * w.SCOUT_VIEW + 1, stride=1, padding=w.SCOUT_VIEW))
         now = maps[:, :, v:-v, v:-v].float() * self.brain.scale + self.brain.shift
+        self.all_known[:, TRANSIENT] *= TRANSIENT_DECAY
         self.all_known[:, :-1] = torch.where(seen > 0, now, self.all_known[:, :-1])
         self.all_known[:, -1:] = torch.maximum(self.all_known[:, -1:] * FORGETTING, seen)
         return seen
@@ -603,10 +615,13 @@ class Hive:
         senses = np.concatenate([situation, 5 * remembered[:, :1], remembered[:, 1:]], 1)
         situation = np.concatenate([situation, self.forecast, self.surprise, self._strains()], 1).astype(np.float32)
         v[:, KNOWN + 2:KNOWN + 2 + GLOBALS] = torch.from_numpy(situation).to(self.device)[:, :, None, None]
-        v[:, -MESSAGES:] = self.all_moods
 
         before = self.recall
-        self.raw, laying, self.recall = self.brain.overmind(v[None], before)
+        use_bf16 = torch.get_float32_matmul_precision() != "highest"
+        with torch.autocast(self.device.type, torch.bfloat16, enabled=use_bf16):
+            raw, laying, recall = self.brain.overmind(v[None], before)
+        self.raw, self.recall = raw.float(), recall.float()
+        laying = tuple(t.float() for t in laying)
         self.scatter = torch.randn_like(self.raw) * (SCATTER if self.learning and self.overmind_on else 0.0)
         self.all_moods, self.heard = self._voice(self.raw), self._voice(self.raw + self.scatter)
         if self.learning:  # half precision is plenty, and hundreds of these are kept
@@ -912,14 +927,21 @@ class Hive:
             fighters = len(ticks) - int(crowd.sum())
             skip = 1 - max(0, MAX_SAMPLES - fighters) / max(1, len(ticks) - fighters)
             where = where.masked_fill(crowd & (torch.rand(len(ticks), device=self.device) < skip), -1)
+        overmind_lessons, drone_lessons = [], []
         for epoch in range(EPOCHS):
             for group in torch.randperm(len(self.worlds)).split(WORLDS_PER_LESSON):
                 group = group.sort().values.to(self.device)
                 rows = torch.isin(where, group).nonzero()[:, 0]
                 if len(rows):
                     rows = rows[torch.randperm(len(rows), device=self.device)]
-                    # Lessons are taken from the end, so the last epoch listed is the first one studied.
-                    self.lessons += [(group, part, epoch == EPOCHS - 1) for part in rows.chunk(max(1, round(len(rows) / MINIBATCH)))]
+                    parts = rows.chunk(max(1, round(len(rows) / MINIBATCH)))
+                    if epoch == EPOCHS - 1:
+                        overmind_lessons.append((group, parts[0], True))
+                        drone_lessons += [(group, part, False) for part in parts[1:]]
+                    else:
+                        drone_lessons += [(group, part, False) for part in parts]
+        # Lessons are taken from the end, so Overmind updates run first (once per group) before settled_moods is cached.
+        self.lessons = drone_lessons + overmind_lessons
         self.lessons_per_tick = len(self.lessons) / (ROLLOUT - 4)
         self.lesson_credit = 0.0
 
@@ -948,8 +970,11 @@ class Hive:
         both = credit_regions(credit, group, pos, count * CALLS).unflatten(1, (count, CALLS))
         credit, listeners = torch.cat((both.sum(2, keepdim=True), both), 2)  # moods, then the calls
         self.listened = listeners > 0.1
-        spread = ((credit.square() * self.listened).sum((0, 2, 3)) / self.listened.sum((0, 2, 3)).clamp(min=1)).sqrt()
-        self.voice_credit = credit / (spread + 1e-6)[:, None, None]
+        active = self.listened.sum((0, 2, 3))
+        spread = ((credit.square() * self.listened).sum((0, 2, 3)) / active.clamp(min=1)).sqrt()
+        # Damp sparse call channels so a handful of drones can't drown out the rest of the hive.
+        trust = active / (active + 16.0)
+        self.voice_credit = credit * (trust / (spread + 0.15))[:, None, None]
 
     def _voice_loss(self, raw, group):
         """Make variations likelier where the drones who heard them did well."""
