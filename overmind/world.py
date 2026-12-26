@@ -49,8 +49,8 @@ STORE_ENERGY = 0.8  # concentrated pantry food feeds hungry drones at home effic
 UNIT_REGEN = 0.004
 
 # --- hauling: food only counts for the hive once it is carried home ---------
-MEAT_VALUE = 2.1  # stored food per unit of meat a worker brings back
-PLANT_VALUE = 0.42  # ...and per unit of plants. Efficient enough for 200+ drone empires while hunting still pays 5x more
+MEAT_VALUE = 3.6  # stored food per unit of meat a worker brings back (turns kills into Zerg counter-waves)
+PLANT_VALUE = 0.80  # ...and per unit of plants (~1.9x hive conversion so Swarm can break out against Tank Crusades)
 DROP_RADIUS = 2  # cargo drops off by itself this close to the Overmind or an outpost
 START_STORE = 6.0
 STORE_CAP = 80.0
