@@ -1316,4 +1316,33 @@ def test_inference_pauses_hidden_dreams_and_syncs_cerebrate_death():
     hive.pool.shutdown()
 
 
+def test_grazers_deplete_grass_on_move_and_dry_land_withers():
+    """Moving grazers strip pasture beneath them, and dry Migration land actually withers outside rain blooms."""
+    s = empty_field(55)
+    s.fertility[:] = 0.8
+    s.food[:] = 0.6
+    # Place a full-energy grazer on lush grass; it should move and still strip food beneath it.
+    assert w.place_critter(s, w.GRAZER, 40, 40, 1.0, 4.0, 0.5, 1.25)
+    before_total = float(s.food.sum())
+    w.seed_rng(7)
+    for _ in range(30):
+        w._grazer_act(s, 0)
+    after_total = float(s.food.sum())
+    assert after_total < before_total - 0.5
+
+    # In Migration mode at full pressure, dry land withers strongly while rain blooms flourish.
+    s2 = empty_field(56)
+    s2.challenge[0] = w.MIGRATION
+    s2.clock[w.TICK] = 2500
+    s2.fertility[:] = 0.8
+    s2.food[:] = 0.4
+    s2.weather[:] = 0.0
+    s2.weather[0, 100, 100] = 0.8  # rain bloom tile
+    for _ in range(400):
+        w._land_lives(s2, 1.0)
+    assert float(s2.food[50, 50]) < 0.22  # dry land genuinely withers
+    assert float(s2.food[100, 100]) > 0.75  # rain bloom becomes an oasis
+
+
+
 

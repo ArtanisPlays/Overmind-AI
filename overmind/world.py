@@ -59,7 +59,7 @@ BASE_EGG_COST = (0.70, 0.95, 2.0)  # worker base, fighter base, outpost
 OUTPOST_FEED = 0.02  # an outpost egg also eats this much per tick while it grows, or waits
 EGG_TICKS = (150.0, 200.0, 300.0)
 CLUTCH = 3  # eggs per laying decision; outposts come one at a time
-DISTANCE_COST = 1 / 40  # an egg 40 tiles from the nearest nest costs twice as much
+DISTANCE_COST = 1 / 55  # an egg 55 tiles from the nearest nest costs twice as much
 CROWD_RADIUS = 2
 CROWDING = 0.15  # each egg this close slows hatching by 15%
 
@@ -67,7 +67,7 @@ CROWDING = 0.15  # each egg this close slows hatching by 15%
 MAX_NODES = 10  # slot 0 is the Overmind itself; slots 1..9 are grown Cerebrates
 OUTPOST_HP = 5.5
 OUTPOST_UPKEEP = 0.008  # stored food per tick; an unpaid Cerebrate withers
-OUTPOST_SPACING = 24
+OUTPOST_SPACING = 32
 OUTPOST_HIVE_SIZE = 75
 CEREBRATE_RADIUS = 18  # tiles of sharp local tactical aura around each grown Cerebrate
 
@@ -101,8 +101,8 @@ REWARD_SHARING = 0.4  # how much of a unit's reward is its neighbours' average
 SHARING_RADIUS = 5
 
 # --- plants & rhythms ------------------------------------------------------
-GROWTH = 0.006
-SEEDING = 0.0003
+GROWTH = 0.0028
+SEEDING = 0.00012
 MEAT_DECAY = 0.9995  # a behemoth carcass lasts long enough for freight trains of Harvesters
 YEAR = 4000
 DAY_LENGTH = 500  # diurnal rhythm: bright foraging days vs nocturnal stalker nights
@@ -191,9 +191,10 @@ SOLDIER_VISION = 7
 MAX_GRAZERS = 160
 MAX_STALKERS = 22
 MUTATION = 0.08
-GRAZER_UPKEEP, STALKER_UPKEEP = 0.004, 0.0035
-GRAZER_BITE = 0.08
-GRAZER_FOOD_ENERGY = 0.3
+GRAZER_UPKEEP, STALKER_UPKEEP = 0.007, 0.0035
+GRAZER_BITE = 0.18
+GRAZER_MOVE_BITE = 0.08  # grazers nibble/trample grass even while migrating or fleeing
+GRAZER_FOOD_ENERGY = 0.10
 STALKER_DAMAGE = 0.35
 STALKER_BITE_CHANCE = 0.6
 STALKER_MEAL = 0.45
@@ -1358,25 +1359,45 @@ def _grazer_act(s, i):
         while s.c_acc[i] >= 1:
             s.c_acc[i] -= 1
             _flee(s, i, s.c_vision[i], True, True)
+            ny, nx = s.c_y[i], s.c_x[i]
+            if s.food[ny, nx] > 0.04:
+                take = min(s.food[ny, nx] - 0.04, GRAZER_MOVE_BITE)
+                s.food[ny, nx] -= take
+                s.c_energy[i] = min(1.25, s.c_energy[i] + take * GRAZER_FOOD_ENERGY * 0.5)
         return
 
-    if s.food[y, x] > 0.12 and s.c_energy[i] < 1.2:
-        take = min(s.food[y, x], GRAZER_BITE)
+    if s.food[y, x] > 0.06 and s.c_energy[i] < 1.2:
+        take = min(s.food[y, x] - 0.02, GRAZER_BITE)
         s.food[y, x] -= take
         s.c_energy[i] += take * GRAZER_FOOD_ENERGY
         s.c_dy[i] = s.c_dx[i] = 0
         return
-    if np.random.random() < 0.4:
-        best, best_food = -1, s.food[y, x] + 0.05
+    if np.random.random() < 0.55:
+        # Sniff up to 4 tiles along each open cardinal ray so herds sweep into fresh pasture.
+        best, best_food = -1, s.food[y, x] * 2.2 + 0.05
         for k in range(4):
             dy, dx = _direction(k)
-            if _free(s, y + dy, x + dx) and s.food[y + dy, x + dx] > best_food:
-                best, best_food = k, s.food[y + dy, x + dx]
+            if not _free(s, y + dy, x + dx):
+                continue
+            score = 0.0
+            for step in range(1, 5):
+                yy, xx = y + dy * step, x + dx * step
+                if yy < 0 or yy >= SIZE or xx < 0 or xx >= SIZE or s.terrain[yy, xx] != LAND:
+                    break
+                score += s.food[yy, xx] * (1.0 - 0.15 * (step - 1))
+            if score > best_food:
+                best, best_food = k, score
         if best >= 0:
             dy, dx = _direction(best)
             _critter_move(s, i, dy, dx)
         else:
             _wander(s, i)
+        # Moving grazers still strip/trample grass beneath them so sitting next to a herd drains your lawn.
+        ny, nx = s.c_y[i], s.c_x[i]
+        if s.food[ny, nx] > 0.04:
+            take = min(s.food[ny, nx] - 0.04, GRAZER_MOVE_BITE)
+            s.food[ny, nx] -= take
+            s.c_energy[i] = min(1.25, s.c_energy[i] + take * GRAZER_FOOD_ENERGY)
 
 
 @njit(cache=True)
@@ -2248,8 +2269,8 @@ def _land_lives(s, dt=1.0):
                 cap = min(1.0, cap + 0.5 * rain)
                 # Food withers when the rain moves on. Waiting on an old
                 # stockpile becomes less attractive than finding the next one.
-                f *= max(0.0, 1 - dt * (0.001 * max(0.0, strength - 2 * rain) + 0.018 * storm))
-                growth = 1 - 0.55 * strength + 3.0 * rain
+                f *= max(0.0, 1 - dt * (0.0025 * max(0.0, strength - 2 * rain) + 0.018 * storm))
+                growth = 1 - 0.85 * strength + 3.8 * rain
                 if f < cap:
                     f = min(cap, f + growth * (g * f * (1 - f / cap) + seed) * (0.3 + cap))
                 s.food[y, x] = f

@@ -808,7 +808,7 @@ class Hive:
                                     self._strains(worlds), self._mean_traits(worlds)], 1).astype(np.float32)
         v[:, KNOWN + 2:KNOWN + 2 + GLOBALS] = torch.from_numpy(situation).to(self.device)[:, :, None, None]
 
-        before = self.recall[:n]
+        before = self.recall[:n].clone()
         use_bf16 = torch.get_float32_matmul_precision() != "highest"
         with torch.autocast(self.device.type, torch.bfloat16, enabled=use_bf16):
             raw, laying, recall = self.brain.overmind(v[None], before)
@@ -883,7 +883,7 @@ class Hive:
         senses = self.stats[world, unit]
 
         starting = self.learning and self.t % THOUGHT_EVERY == 0
-        before = self.recall
+        before = self.recall.clone() if self.learning and (self.t == 0 or self.t == ROLLOUT) else self.recall
         if starting or self.since_thought >= THOUGHT_EVERY:
             self._think(self._survey())
             self.since_thought = 0
