@@ -1289,3 +1289,31 @@ def test_cerebrate_hierarchy_bottleneck_and_ablation():
     assert torch.isfinite(hive.brain.cerebrate.head.weight).all()
 
 
+def test_inference_pauses_hidden_dreams_and_syncs_cerebrate_death():
+    """Learning-off pauses hidden dreams (~4x faster) without affecting eval islands, and clears dead Cerebrate ghosts."""
+    hive = b.Hive(seed=52, device="cpu", dreams=2)
+    s = hive.world
+    ny, nx = min(w.SIZE - 24, int(s.core[0]) + 40), min(w.SIZE - 24, int(s.core[1]) + 40)
+    s.n_alive[1], s.n_y[1], s.n_x[1], s.n_hp[1] = True, ny, nx, w.OUTPOST_HP
+    hive.set_learning(False)
+    dream_tick = int(hive.worlds[1].clock[w.TICK])
+    for _ in range(10):
+        hive.tick()
+    assert int(hive.worlds[0].clock[w.TICK]) == 10
+    assert int(hive.worlds[1].clock[w.TICK]) == dream_tick  # hidden dream paused!
+    assert float(hive.all_known[0, w.NEST_CHANNEL, ny, nx]) > 0.5
+    # Kill the Cerebrate with no drone nearby: its NEST_CHANNEL clears immediately (zero ghost).
+    s.u_alive[:] = False
+    s.occ[:] = 0
+    s.n_alive[1] = False
+    hive.since_thought = b.THOUGHT_EVERY
+    hive.tick()
+    assert float(hive.all_known[0, w.NEST_CHANNEL, ny, nx]) == 0.0
+    # Toggling learning back ON resumes hidden dreams cleanly.
+    hive.set_learning(True)
+    hive.tick()
+    assert int(hive.worlds[1].clock[w.TICK]) == dream_tick + 1
+    hive.pool.shutdown()
+
+
+

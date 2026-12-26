@@ -22,6 +22,7 @@ def main():
     parser.add_argument("--size", choices=("standard", "large", "xl"),
                         help="Overmind size (inferred from --brain, otherwise standard)")
     parser.add_argument("--headless", type=int, metavar="TICKS")
+    parser.add_argument("--watch", action="store_true", help="inference-only mode (pauses hidden dreams, ~4x faster)")
     args = parser.parse_args()
 
     print("Waking the hive (the first start after a rules change compiles for up to a minute)...", flush=True)
@@ -58,6 +59,9 @@ def main():
     elif latest.exists():
         hive.load(latest)
         print("Continuing the saved world")
+    if args.watch:
+        hive.set_learning(False)
+        print("Watch mode: learning paused (~4x faster inference)")
     if args.brain:
         hive.load(args.brain)
         print(f"Loaded brain from {args.brain}")
