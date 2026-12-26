@@ -639,22 +639,41 @@ class Viewer:
             name = w.CRITTER_NAMES[ck]
             if ck == w.CAMP:
                 c = int(s.c_home[j])
-                store = s.colonies[c, 3] if 0 <= c < w.MAX_COLONIES else 0.0
-                alarm = int(s.colonies[c, 4]) if 0 <= c < w.MAX_COLONIES else 0
+                if 0 <= c < w.MAX_COLONIES and s.colonies[c, w.C_ALIVE] > 0:
+                    store = s.colonies[c, w.C_STORE]
+                    alarm = int(s.colonies[c, w.C_ALARM])
+                    genes = s.colonies[c, w.C_GENE:w.C_GENE + w.H_TRAITS]
+                    gen = int(s.colonies[c, w.C_GEN])
+                    age = int(s.colonies[c, w.C_AGE])
+                    max_hp = w._camp_max_hp(float(genes[w.H_FORTIFY]))
+                    label = w.human_archetype(genes)
+                    return [
+                        f"{name} {c + 1}   /   Gen {gen}  ({label})",
+                        f"Health {s.c_hp[j]:.1f}/{max_hp:.0f}    Stockpile {store:.1f}    Age {age:,}t",
+                        f"Genes   Mil {genes[0]:.2f}  Fort {genes[1]:.2f}  Noc {genes[2]:.2f}  High {genes[3]:.2f}  Agi {genes[4]:.2f}",
+                        f"Status   {'ALARM (' + str(alarm) + 't)' if alarm > 0 else 'Quiet'}",
+                    ]
                 return [
                     f"{name} {c + 1}",
-                    f"Health {s.c_hp[j]:.1f}/{w.CRITTER_HP[w.CAMP]:.0f}    Stockpile {store:.1f}",
-                    f"Status   {'ALARM (' + str(alarm) + 't)' if alarm > 0 else 'Quiet'}",
+                    f"Health {s.c_hp[j]:.1f}/{w.CRITTER_HP[w.CAMP]:.0f}",
                 ]
             if ck in (w.SETTLER, w.SOLDIER):
                 c = int(s.c_home[j])
-                camp_ok = 0 <= c < w.MAX_COLONIES and s.colonies[c, 0] > 0
-                role = (f"Carrying {s.c_energy[j]:.2f}/{w.SETTLER_CARGO:.1f}" if ck == w.SETTLER
-                        else ("Raiding" if camp_ok and s.c_bold[j] > 0.65 and s.colonies[c, 3] >= w.COLONY_RAID_STORE
-                              else "Alarm" if camp_ok and s.colonies[c, 4] > 0 else "Patrol"))
+                camp_ok = 0 <= c < w.MAX_COLONIES and s.colonies[c, w.C_ALIVE] > 0
+                if camp_ok:
+                    genes = s.colonies[c, w.C_GENE:w.C_GENE + w.H_TRAITS]
+                    cargo = w._camp_settler_cargo(float(genes[w.H_AGILITY]))
+                    raid_store = w._camp_raid_store(float(genes[w.H_MILITANCY]))
+                    max_hp = w._camp_soldier_hp(float(genes[w.H_FORTIFY])) if ck == w.SOLDIER else w.CRITTER_HP[ck]
+                    label = w.human_archetype(genes)
+                else:
+                    cargo, raid_store, max_hp, label = w.SETTLER_CARGO, w.COLONY_RAID_STORE, w.CRITTER_HP[ck], "Orphan"
+                role = (f"Carrying {s.c_energy[j]:.2f}/{cargo:.2f}" if ck == w.SETTLER
+                        else ("Raiding" if camp_ok and s.c_bold[j] > 0.62 and s.colonies[c, w.C_STORE] >= raid_store
+                              else "Alarm" if camp_ok and s.colonies[c, w.C_ALARM] > 0 else "Patrol"))
                 return [
-                    f"{name} {-o}   /   Camp {c + 1}",
-                    f"Health {s.c_hp[j]:.2f}/{w.CRITTER_HP[ck]:.1f}    {role}",
+                    f"{name} {-o}   /   Camp {c + 1}  ({label})",
+                    f"Health {s.c_hp[j]:.2f}/{max_hp:.1f}    {role}",
                 ]
             return [
                 f"{name} {-o}",
@@ -746,7 +765,9 @@ class Viewer:
                   f"{c[w.KILLED_BEHEMOTHS]:,}b  {c[w.KILLED_SETTLERS] + c[w.KILLED_SOLDIERS]:,}h  {c[w.CAMPS_SACKED]:,} camps",
                   (x, y + 18), self.small, DIM)
         if camps or humans:
-            self.text(f"Humans   {camps} camps   {humans} alive", (x, y + 36), self.small, HUMAN_CAMP)
+            top_gen = int(max((s.colonies[k, w.C_GEN] for k in range(w.MAX_COLONIES) if s.colonies[k, w.C_ALIVE] > 0), default=0))
+            gen_txt = f"   Gen {top_gen}" if camps else ""
+            self.text(f"Humans   {camps} camps   {humans} alive{gen_txt}", (x, y + 36), self.small, HUMAN_CAMP)
             y += 60
         else:
             y += 44

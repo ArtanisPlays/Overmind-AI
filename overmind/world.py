@@ -139,8 +139,27 @@ CRITTER_SIZE = (0.0, 0.3, 0.6, 1.0, 0.8, 0.45, 0.65, 1.0)
 CRITTER_HP = (0.0, 0.6, 1.0, 6.0, 8.0, 1.8, 3.6, 12.0)
 CRITTER_MEAT = (0.0, 1.8, 2.5, 7.0, 18.0, 3.5, 5.5, 12.0)
 
-# Scripted human colonies: patterned gatherers, alarm-driven guards, gated palisades, and lootable stockpiles.
+# Darwinian human colonies: heritable 5-gene lineages, local fission, and a mainland gene pool.
 MAX_COLONIES = 2
+H_MILITANCY, H_FORTIFY, H_NOCTURNAL, H_HIGHLAND, H_AGILITY = range(5)
+H_TRAITS = 5
+H_TRAIT_NAMES = ("Militancy", "Fortify", "Nocturnal", "Highland", "Agility")
+C_ALIVE, C_Y, C_X, C_STORE, C_ALARM, C_AY, C_AX = range(7)
+C_GENE = 7  # 7..11: camp genome in [0, 1]
+C_AGE = 12
+C_HARVESTED = 13
+C_OFFSPRING = 14
+C_GEN = 15
+COLONY_COLS = 16
+HUMAN_POOL_SIZE = 16
+POOL_FIT = H_TRAITS
+POOL_GEN = H_TRAITS + 1
+POOL_USED = H_TRAITS + 2
+POOL_COLS = H_TRAITS + 3
+HUMAN_IMMIGRANT_RATE = 0.20  # fresh random expeditions act as a diversity normalizer
+HUMAN_MUTATION_STD = 0.11
+HUMAN_MILESTONE_TICKS = 1500
+HUMAN_POOL_DECAY = 0.94
 COLONY_HIVE_SIZE = 82
 COLONY_DELIVERIES = 400
 COLONY_PATIENCE = 800
@@ -312,7 +331,8 @@ class State(NamedTuple):
     ledger: np.ndarray  # per laying decision: value gained, food spent
     blooms: np.ndarray  # y, x, dy, dx, age, lifetime
     herds: np.ndarray  # y, x, where it is heading (y, x), ticks since it was last a herd
-    colonies: np.ndarray  # per human colony: alive, y, x, store, alarm_ticks, alarm_y, alarm_x
+    colonies: np.ndarray  # per human colony: alive, y, x, store, alarm, ay, ax, 5 genes, age, harvested, offspring, gen
+    human_pool: np.ndarray  # mainland/archipelago gene pool: 5 genes, fitness, gen, used
     casualties: np.ndarray  # fading death-scent map where drones fell
     combat: np.ndarray  # fading combat/kill flash map
     gathered: np.ndarray  # all the plants and meat ever picked up, in stored food
@@ -481,7 +501,8 @@ def new_world(seed=0):
         ledger=np.zeros((LEDGER, 2), np.float64),
         blooms=np.zeros((N_BLOOMS, 6), np.float64),
         herds=np.zeros((HERDS, 5), np.float64),
-        colonies=np.zeros((MAX_COLONIES, 7), np.float64),
+        colonies=np.zeros((MAX_COLONIES, COLONY_COLS), np.float64),
+        human_pool=np.zeros((HUMAN_POOL_SIZE, POOL_COLS), np.float64),
         casualties=np.zeros((SIZE, SIZE), np.float32),
         combat=np.zeros((SIZE, SIZE), np.float32),
         gathered=np.zeros(2, np.float64),
@@ -494,6 +515,15 @@ def new_world(seed=0):
     )
     s.n_alive[0], s.n_hp[0] = True, 1.0
     s.n_y[0], s.n_x[0] = core
+    # Seed the mainland human gene pool with diverse founding archetypes covering the 5D trait space.
+    for p in range(HUMAN_POOL_SIZE):
+        for g in range(H_TRAITS):
+            lo = 0.5 * ((p >> g) & 1) if g < 4 else 0.0
+            span = 0.5 if g < 4 else 1.0
+            s.human_pool[p, g] = float(lo + rng.uniform(0.0, span))
+        s.human_pool[p, POOL_FIT] = 0.5
+        s.human_pool[p, POOL_GEN] = 0.0
+        s.human_pool[p, POOL_USED] = 1.0
     seed_rng(seed)
     for i in range(N_BLOOMS):
         _new_bloom(s, i)
@@ -1103,12 +1133,11 @@ def kill_critter(s, i):
     drop = CRITTER_MEAT[kind] * _bulk(s, i)
     if kind == CAMP:
         c = s.c_home[i]
-        if 0 <= c < MAX_COLONIES and s.colonies[c, 0] > 0:
-            drop += s.colonies[c, 3] * COLONY_PLUNDER_SCALE
-            _palisade(s, int(s.colonies[c, 1]), int(s.colonies[c, 2]), False)
-            s.colonies[c, 0] = 0
-            s.colonies[c, 3] = 0
-            s.colonies[c, 4] = 0
+        if 0 <= c < MAX_COLONIES and s.colonies[c, C_ALIVE] > 0:
+            _record_colony_fitness(s, c)
+            drop += s.colonies[c, C_STORE] * COLONY_PLUNDER_SCALE
+            _palisade(s, int(s.colonies[c, C_Y]), int(s.colonies[c, C_X]), False)
+            s.colonies[c, :] = 0.0
     _drop_meat(s, y, x, drop)
     s.c_kind[i] = NONE
 
@@ -1610,22 +1639,211 @@ def _herds_live(s):
 
 
 @njit(cache=True)
+def _camp_max_settlers(militancy):
+    return int(round(6.0 - 3.0 * militancy))
+
+
+@njit(cache=True)
+def _camp_max_soldiers(militancy):
+    return int(round(1.0 + 3.0 * militancy))
+
+
+@njit(cache=True)
+def _camp_raid_store(militancy):
+    return 15.0 - 7.0 * militancy
+
+
+@njit(cache=True)
+def _camp_max_hp(fortify):
+    return 9.0 + 9.0 * fortify
+
+
+@njit(cache=True)
+def _camp_expand_cost(fortify):
+    return 13.0 + 7.0 * fortify
+
+
+@njit(cache=True)
+def _camp_repair_rate(fortify):
+    return 0.010 + 0.015 * fortify
+
+
+@njit(cache=True)
+def _camp_soldier_hp(fortify):
+    return 2.6 + 1.4 * fortify
+
+
+@njit(cache=True)
+def _camp_soldier_speed(fortify):
+    return 1.12 - 0.24 * fortify
+
+
+@njit(cache=True)
+def _camp_soldier_vision(agility):
+    return 5.5 + 3.0 * agility
+
+
+@njit(cache=True)
+def _camp_soldier_leash(agility):
+    return 10 + int(10.0 * agility)
+
+
+@njit(cache=True)
+def _camp_soldier_damage(agility):
+    return 0.55 - 0.18 * agility
+
+
+@njit(cache=True)
+def _camp_settler_speed(agility):
+    return 0.75 + 0.35 * agility
+
+
+@njit(cache=True)
+def _camp_settler_reach(agility):
+    return 14 + int(8.0 * agility)
+
+
+@njit(cache=True)
+def _camp_settler_cargo(agility):
+    return 0.75 - 0.30 * agility
+
+
+def human_archetype(genes):
+    """Readable strain label from a camp's 5-gene vector (for UI and diagnostics)."""
+    mil, fort, noc, high, agi = [float(x) for x in genes]
+    prefix = "Highland" if high >= 0.65 else ("Valley" if high <= 0.35 else ("Nocturnal" if noc >= 0.65 else ""))
+    if mil >= 0.65:
+        role = "Raiders"
+    elif fort >= 0.65:
+        role = "Citadel"
+    elif noc >= 0.65 and prefix != "Nocturnal":
+        role = "Night-Watch"
+    elif agi >= 0.65:
+        role = "Scouts"
+    elif mil <= 0.35:
+        role = "Settlers"
+    else:
+        role = "Balanced"
+    return f"{prefix} {role}".strip()
+
+
+@njit(cache=True)
+def _record_colony_fitness(s, c):
+    """Record a camp's Darwinian reproductive success into the mainland gene pool."""
+    fit = s.colonies[c, C_AGE] / 1000.0 + 2.5 * s.colonies[c, C_OFFSPRING] + 0.15 * s.colonies[c, C_HARVESTED]
+    if fit <= 0.05:
+        return
+    # Soft recency decay lets the pool track the current Overmind rather than freezing on old wins.
+    for p in range(HUMAN_POOL_SIZE):
+        if s.human_pool[p, POOL_USED] > 0:
+            s.human_pool[p, POOL_FIT] *= HUMAN_POOL_DECAY
+    target = -1
+    worst_fit = 1e18
+    best_idx = 0
+    best_fit = -1.0
+    for p in range(HUMAN_POOL_SIZE):
+        if s.human_pool[p, POOL_USED] == 0:
+            target = p
+            break
+        f = s.human_pool[p, POOL_FIT]
+        if f < worst_fit:
+            worst_fit = f
+            target = p
+        if f > best_fit:
+            best_fit = f
+            best_idx = p
+    if s.human_pool[target, POOL_USED] > 0 and fit < worst_fit:
+        if np.random.random() < 0.10 and fit > 0.35:
+            cand = np.random.randint(HUMAN_POOL_SIZE)
+            if cand != best_idx:
+                target = cand
+            else:
+                return
+        else:
+            return
+    for g in range(H_TRAITS):
+        s.human_pool[target, g] = s.colonies[c, C_GENE + g]
+    s.human_pool[target, POOL_FIT] = fit
+    s.human_pool[target, POOL_GEN] = s.colonies[c, C_GEN]
+    s.human_pool[target, POOL_USED] = 1.0
+
+
+@njit(cache=True)
+def _tournament_pick(s):
+    best = -1
+    best_fit = -1.0
+    for _ in range(3):
+        idx = np.random.randint(HUMAN_POOL_SIZE)
+        if s.human_pool[idx, POOL_USED] > 0 and s.human_pool[idx, POOL_FIT] > best_fit:
+            best_fit = s.human_pool[idx, POOL_FIT]
+            best = idx
+    if best < 0:
+        for p in range(HUMAN_POOL_SIZE):
+            if s.human_pool[p, POOL_USED] > 0:
+                return p
+    return best
+
+
+@njit(cache=True)
+def _pick_human_genome(s, parent_slot):
+    """Select a camp genome via local fission mutation or mainland tournament crossover."""
+    genes = np.empty(H_TRAITS, np.float64)
+    if parent_slot >= 0 and parent_slot < MAX_COLONIES and s.colonies[parent_slot, C_ALIVE] > 0:
+        for g in range(H_TRAITS):
+            v = s.colonies[parent_slot, C_GENE + g] + np.random.normal(0.0, HUMAN_MUTATION_STD)
+            genes[g] = 0.0 if v < 0.0 else (1.0 if v > 1.0 else v)
+        return genes, s.colonies[parent_slot, C_GEN] + 1.0
+    # Fresh random immigrant expedition keeps selection from collapsing to a single monoculture.
+    if np.random.random() < HUMAN_IMMIGRANT_RATE:
+        for g in range(H_TRAITS):
+            genes[g] = np.random.random()
+        return genes, 0.0
+    pa = _tournament_pick(s)
+    pb = _tournament_pick(s)
+    if pa < 0:
+        for g in range(H_TRAITS):
+            genes[g] = np.random.random()
+        return genes, 0.0
+    if pb < 0:
+        pb = pa
+    for g in range(H_TRAITS):
+        base = s.human_pool[pa, g] if np.random.random() < 0.5 else s.human_pool[pb, g]
+        v = base + np.random.normal(0.0, HUMAN_MUTATION_STD)
+        genes[g] = 0.0 if v < 0.0 else (1.0 if v > 1.0 else v)
+    gen = max(s.human_pool[pa, POOL_GEN], s.human_pool[pb, POOL_GEN]) + 1.0
+    return genes, gen
+
+
+@njit(cache=True)
 def _spawn_human(s, c, kind, cy, cx):
+    mil = s.colonies[c, C_GENE + H_MILITANCY]
+    fort = s.colonies[c, C_GENE + H_FORTIFY]
+    agi = s.colonies[c, C_GENE + H_AGILITY]
     for _ in range(30):
         yy = cy + np.random.randint(-2, 3)
         xx = cx + np.random.randint(-2, 3)
         if _inside(yy, xx) and place_wild_critter(s, kind, yy, xx):
-            s.c_home[-s.occ[yy, xx] - 1] = c
+            idx = -s.occ[yy, xx] - 1
+            s.c_home[idx] = c
+            if kind == SETTLER:
+                s.c_speed[idx] = _camp_settler_speed(agi)
+                s.c_vision[idx] = 5.5 + 2.0 * agi
+            elif kind == SOLDIER:
+                s.c_hp[idx] = _camp_soldier_hp(fort)
+                s.c_speed[idx] = _camp_soldier_speed(fort)
+                s.c_vision[idx] = _camp_soldier_vision(agi)
+                b = 0.25 + 0.55 * mil + 0.20 * np.random.random()
+                s.c_bold[idx] = 0.0 if b < 0.0 else (1.0 if b > 1.0 else b)
             return True
     return False
 
 
 @njit(cache=True)
-def found_colony_at(s, cy, cx):
-    """Establish a scripted human camp with a gated palisade, settlers, and a guard."""
+def found_colony_with_genome(s, cy, cx, genes, gen):
+    """Establish a human camp at (cy, cx) with an explicit 5-gene phenotype and generation."""
     slot = -1
     for c in range(MAX_COLONIES):
-        if s.colonies[c, 0] == 0:
+        if s.colonies[c, C_ALIVE] == 0:
             slot = c
             break
     if slot < 0 or not _free(s, cy, cx) or _near_core(s, cy, cx, SANCTUARY + 4):
@@ -1634,37 +1852,66 @@ def found_colony_at(s, cy, cx):
         return False
     camp_id = -s.occ[cy, cx] - 1
     s.c_home[camp_id] = slot
-    s.colonies[slot, 0] = 1.0
-    s.colonies[slot, 1] = cy
-    s.colonies[slot, 2] = cx
-    s.colonies[slot, 3] = COLONY_START_STORE
-    s.colonies[slot, 4] = 0.0
-    s.colonies[slot, 5] = cy
-    s.colonies[slot, 6] = cx
+    s.c_hp[camp_id] = _camp_max_hp(genes[H_FORTIFY])
+    s.colonies[slot, C_ALIVE] = 1.0
+    s.colonies[slot, C_Y] = cy
+    s.colonies[slot, C_X] = cx
+    s.colonies[slot, C_STORE] = COLONY_START_STORE
+    s.colonies[slot, C_ALARM] = 0.0
+    s.colonies[slot, C_AY] = cy
+    s.colonies[slot, C_AX] = cx
+    for g in range(H_TRAITS):
+        s.colonies[slot, C_GENE + g] = genes[g]
+    s.colonies[slot, C_AGE] = 0.0
+    s.colonies[slot, C_HARVESTED] = 0.0
+    s.colonies[slot, C_OFFSPRING] = 0.0
+    s.colonies[slot, C_GEN] = gen
     _palisade(s, cy, cx, True)
-    for _ in range(3):
+    start_settlers = min(3, _camp_max_settlers(genes[H_MILITANCY]))
+    for _ in range(start_settlers):
         _spawn_human(s, slot, SETTLER, cy, cx)
     _spawn_human(s, slot, SOLDIER, cy, cx)
     return True
 
 
 @njit(cache=True)
-def _found_colony(s):
+def found_colony_at(s, cy, cx):
+    """Establish a human camp at (cy, cx) drawing its genome from the mainland gene pool."""
+    genes, gen = _pick_human_genome(s, -1)
+    return found_colony_with_genome(s, cy, cx, genes, gen)
+
+
+@njit(cache=True)
+def _found_colony(s, parent_slot=-1):
+    genes, gen = _pick_human_genome(s, parent_slot)
+    highland = genes[H_HIGHLAND]
     near = COLONY_DRILL_DISTANCE if s.drill[0] else COLONY_DISTANCE
     reach = COLONY_DRILL_REACH if s.drill[0] else SIZE
+    best_score = -1e9
+    best_y, best_x = -1, -1
+    found = 0
     for _ in range(500):
         yy, xx = np.random.randint(10, SIZE - 10), np.random.randint(10, SIZE - 10)
-        if not (s.mainland[yy, xx] and _free(s, yy, xx) and s.fertility[yy, xx] > 0.25):
+        if not (s.mainland[yy, xx] and _free(s, yy, xx) and s.fertility[yy, xx] > 0.22):
             continue
         if _near_core(s, yy, xx, near) or not _near_core(s, yy, xx, reach):
             continue
         far_enough = True
         for c in range(MAX_COLONIES):
-            if s.colonies[c, 0] > 0 and max(abs(yy - int(s.colonies[c, 1])), abs(xx - int(s.colonies[c, 2]))) < COLONY_SPACING:
+            if s.colonies[c, C_ALIVE] > 0 and max(abs(yy - int(s.colonies[c, C_Y])), abs(xx - int(s.colonies[c, C_X]))) < COLONY_SPACING:
                 far_enough = False
                 break
-        if far_enough and found_colony_at(s, yy, xx):
-            return True
+        if not far_enough:
+            continue
+        elev = s.elevation[yy, xx]
+        score = s.fertility[yy, xx] * (1.15 - 0.65 * highland) + elev * (1.25 * highland) - 0.25 * abs(elev - highland)
+        if score > best_score:
+            best_score, best_y, best_x = score, yy, xx
+        found += 1
+        if found >= 14:
+            break
+    if best_y >= 0:
+        return found_colony_with_genome(s, best_y, best_x, genes, gen)
     return False
 
 
@@ -1672,7 +1919,7 @@ def _found_colony(s):
 def _settler_act(s, i):
     """Harvests nearby food and carries it along a readable supply trail back to camp."""
     y, x, c = s.c_y[i], s.c_x[i], s.c_home[i]
-    camp_alive = 0 <= c < MAX_COLONIES and s.colonies[c, 0] > 0
+    camp_alive = 0 <= c < MAX_COLONIES and s.colonies[c, C_ALIVE] > 0
     # Flee nearby drones.
     for yy in range(max(0, y - 3), min(SIZE, y + 4)):
         for xx in range(max(0, x - 3), min(SIZE, x + 4)):
@@ -1688,43 +1935,52 @@ def _settler_act(s, i):
             s.c_acc[i] -= 1
             _wander(s, i)
         return
-    cy, cx = int(s.colonies[c, 1]), int(s.colonies[c, 2])
+    cy, cx = int(s.colonies[c, C_Y]), int(s.colonies[c, C_X])
+    noc = s.colonies[c, C_GENE + H_NOCTURNAL]
+    agi = s.colonies[c, C_GENE + H_AGILITY]
+    cargo_cap = _camp_settler_cargo(agi)
+    reach = _camp_settler_reach(agi)
+    night = is_night(s)
     # Drop off cargo when adjacent to camp.
     if s.c_energy[i] > 0.05 and max(abs(y - cy), abs(x - cx)) <= 2:
-        s.colonies[c, 3] = min(COLONY_STORE_CAP, s.colonies[c, 3] + s.c_energy[i])
+        delivered = s.c_energy[i]
+        s.colonies[c, C_STORE] = min(COLONY_STORE_CAP, s.colonies[c, C_STORE] + delivered)
+        s.colonies[c, C_HARVESTED] += delivered
         s.c_energy[i] = 0.0
         return
-    # At night settlers shelter inside the palisade instead of harvesting exposed fields.
-    if is_night(s):
+    # Diurnal strains shelter inside the palisade at night; nocturnal strains keep harvesting.
+    if night and noc < 0.5:
         s.c_acc[i] += s.c_speed[i]
         if s.c_acc[i] >= 1:
             s.c_acc[i] -= 1
             if max(abs(y - cy), abs(x - cx)) > 2:
                 _approach(s, i, cy, cx)
         return
+    # Trade-off: nocturnal strains are slightly slower in bright daylight, faster at night.
+    eff = (0.75 + 0.25 * noc) if night else (1.0 - 0.25 * noc)
     # Harvest here if unloaded and standing on decent food.
-    if s.c_energy[i] < SETTLER_CARGO - 0.02 and s.food[y, x] > 0.15 and max(abs(y - cy), abs(x - cx)) > 3:
-        take = min(s.food[y, x], SETTLER_BITE, SETTLER_CARGO - s.c_energy[i])
+    if s.c_energy[i] < cargo_cap - 0.02 and s.food[y, x] > 0.15 and max(abs(y - cy), abs(x - cx)) > 3:
+        take = min(s.food[y, x], SETTLER_BITE * eff, cargo_cap - s.c_energy[i])
         s.food[y, x] -= take
         s.c_energy[i] += take
         s.c_dy[i] = s.c_dx[i] = 0
         return
-    s.c_acc[i] += s.c_speed[i]
+    s.c_acc[i] += s.c_speed[i] * eff
     if s.c_acc[i] < 1:
         return
     s.c_acc[i] -= 1
-    if s.c_energy[i] >= SETTLER_CARGO * 0.75:
+    if s.c_energy[i] >= cargo_cap * 0.75:
         _approach(s, i, cy, cx)
         return
-    # Seek the best nearby food tile within SETTLER_REACH of camp.
+    # Seek the best nearby food tile within camp reach.
     best_f, ty, tx = 0.18, -1, -1
     for yy in range(max(0, y - 5), min(SIZE, y + 6)):
         for xx in range(max(0, x - 5), min(SIZE, x + 6)):
-            if s.terrain[yy, xx] == LAND and s.food[yy, xx] > best_f and max(abs(yy - cy), abs(xx - cx)) <= SETTLER_REACH and max(abs(yy - cy), abs(xx - cx)) > 3:
+            if s.terrain[yy, xx] == LAND and s.food[yy, xx] > best_f and max(abs(yy - cy), abs(xx - cx)) <= reach and max(abs(yy - cy), abs(xx - cx)) > 3:
                 best_f, ty, tx = s.food[yy, xx], yy, xx
     if ty >= 0:
         _approach(s, i, ty, tx)
-    elif max(abs(y - cy), abs(x - cx)) > SETTLER_REACH:
+    elif max(abs(y - cy), abs(x - cx)) > reach:
         _approach(s, i, cy, cx)
     else:
         _wander(s, i)
@@ -1734,19 +1990,27 @@ def _settler_act(s, i):
 def _soldier_act(s, i, reward, done):
     """Patrols the camp, rallies to alarms, and occasionally joins a raiding party."""
     y, x, c = s.c_y[i], s.c_x[i], s.c_home[i]
-    camp_alive = 0 <= c < MAX_COLONIES and s.colonies[c, 0] > 0
-    cy, cx = (int(s.colonies[c, 1]), int(s.colonies[c, 2])) if camp_alive else (y, x)
+    camp_alive = 0 <= c < MAX_COLONIES and s.colonies[c, C_ALIVE] > 0
+    cy, cx = (int(s.colonies[c, C_Y]), int(s.colonies[c, C_X])) if camp_alive else (y, x)
+    mil = s.colonies[c, C_GENE + H_MILITANCY] if camp_alive else 0.5
+    noc = s.colonies[c, C_GENE + H_NOCTURNAL] if camp_alive else 0.0
+    agi = s.colonies[c, C_GENE + H_AGILITY] if camp_alive else 0.5
+    leash = _camp_soldier_leash(agi)
+    dmg = _camp_soldier_damage(agi)
+    raid_store = _camp_raid_store(mil)
     night = is_night(s)
-    raider = camp_alive and not night and s.c_bold[i] > 0.65 and s.colonies[c, 3] >= COLONY_RAID_STORE and s.colonies[c, 4] <= 0
+    can_raid_now = (not night) or (noc >= 0.60)
+    raider = camp_alive and can_raid_now and s.c_bold[i] > 0.62 and s.colonies[c, C_STORE] >= raid_store and s.colonies[c, C_ALARM] <= 0
 
-    # Find nearest drone target within vision (reduced at night for stealth/night-raid windows).
+    # Find nearest drone target within vision (diurnal strains lose night vision; night-watch keeps it).
     target, best = -1, 99
-    r = max(3, int(s.c_vision[i]) - (2 if night else 0))
+    night_pen = int(round(2.0 * (1.0 - noc))) if night else 0
+    r = max(3, int(s.c_vision[i]) - night_pen)
     for yy in range(max(0, y - r), min(SIZE, y + r + 1)):
         for xx in range(max(0, x - r), min(SIZE, x + r + 1)):
             o = s.occ[yy, xx]
             if o > 0 and not _near_core(s, yy, xx, SANCTUARY):
-                if camp_alive and not raider and max(abs(yy - cy), abs(xx - cx)) > SOLDIER_LEASH:
+                if camp_alive and not raider and max(abs(yy - cy), abs(xx - cx)) > leash:
                     continue
                 d = max(abs(yy - y), abs(xx - x))
                 if d < best:
@@ -1760,11 +2024,11 @@ def _soldier_act(s, i, reward, done):
 
     if target >= 0 and best <= 1:
         if np.random.random() < SOLDIER_HIT_CHANCE:
-            _bite_drone(s, i, target, SOLDIER_DAMAGE, reward, done)
+            _bite_drone(s, i, target, dmg, reward, done)
         return
     if outpost_hit >= 0:
         if np.random.random() < SOLDIER_HIT_CHANCE:
-            s.n_hp[outpost_hit] -= SOLDIER_DAMAGE
+            s.n_hp[outpost_hit] -= dmg
             if s.n_hp[outpost_hit] <= 0:
                 _lose_outpost(s, outpost_hit)
         return
@@ -1775,9 +2039,9 @@ def _soldier_act(s, i, reward, done):
     s.c_acc[i] -= 1
     if target >= 0:
         _approach(s, i, s.u_y[target], s.u_x[target])
-    elif camp_alive and s.colonies[c, 4] > 0:
+    elif camp_alive and s.colonies[c, C_ALARM] > 0:
         # Rally to camp alarm!
-        _approach(s, i, int(s.colonies[c, 5]), int(s.colonies[c, 6]))
+        _approach(s, i, int(s.colonies[c, C_AY]), int(s.colonies[c, C_AX]))
     elif raider:
         # Raid nearest outpost if one exists, otherwise push toward outer hive edge.
         ry, rx = s.core[0], s.core[1]
@@ -1805,7 +2069,7 @@ def _soldier_act(s, i, reward, done):
 
 @njit(cache=True)
 def _colonies_live(s):
-    """Manage human colony alarms, camp repairs, training, and expansion."""
+    """Manage human colony alarms, camp repairs, training, Darwinian expansion, and milestone selection."""
     settlers = np.zeros(MAX_COLONIES, np.int64)
     soldiers = np.zeros(MAX_COLONIES, np.int64)
     for i in range(MAX_CRITTERS):
@@ -1819,40 +2083,48 @@ def _colonies_live(s):
                     soldiers[c] += 1
     active = 0
     for c in range(MAX_COLONIES):
-        if s.colonies[c, 0] > 0:
-            cy, cx = int(s.colonies[c, 1]), int(s.colonies[c, 2])
+        if s.colonies[c, C_ALIVE] > 0:
+            cy, cx = int(s.colonies[c, C_Y]), int(s.colonies[c, C_X])
             o = s.occ[cy, cx]
             if o < 0 and s.c_kind[-o - 1] == CAMP:
                 active += 1
             else:
                 # Camp was cleared externally (e.g. empty_field / smite); sync state cleanly.
-                s.colonies[c, 0] = 0
-                s.colonies[c, 3] = 0
-                s.colonies[c, 4] = 0
+                s.colonies[c, :] = 0.0
     for c in range(MAX_COLONIES):
-        if s.colonies[c, 0] == 0:
+        if s.colonies[c, C_ALIVE] == 0:
             continue
-        cy, cx = int(s.colonies[c, 1]), int(s.colonies[c, 2])
+        cy, cx = int(s.colonies[c, C_Y]), int(s.colonies[c, C_X])
         o = s.occ[cy, cx]
         if not (o < 0 and s.c_kind[-o - 1] == CAMP):
             continue
         ci = -o - 1
-        if s.colonies[c, 4] > 0:
-            s.colonies[c, 4] -= 1
-        elif settlers[c] > 0 and s.c_hp[ci] < CRITTER_HP[CAMP]:
-            s.c_hp[ci] = min(CRITTER_HP[CAMP], s.c_hp[ci] + 0.015)
+        s.colonies[c, C_AGE] += 1.0
+        if int(s.colonies[c, C_AGE]) % HUMAN_MILESTONE_TICKS == 0:
+            _record_colony_fitness(s, c)
+        mil = s.colonies[c, C_GENE + H_MILITANCY]
+        fort = s.colonies[c, C_GENE + H_FORTIFY]
+        max_hp = _camp_max_hp(fort)
+        if s.colonies[c, C_ALARM] > 0:
+            s.colonies[c, C_ALARM] -= 1.0
+        elif settlers[c] > 0 and s.c_hp[ci] < max_hp:
+            s.c_hp[ci] = min(max_hp, s.c_hp[ci] + _camp_repair_rate(fort))
         if s.clock[TICK] % 20 == 0:
-            if settlers[c] < COLONY_MAX_SETTLERS and s.colonies[c, 3] >= COLONY_SETTLER_COST:
+            max_set = _camp_max_settlers(mil)
+            max_sol = _camp_max_soldiers(mil)
+            exp_cost = _camp_expand_cost(fort)
+            if settlers[c] < max_set and s.colonies[c, C_STORE] >= COLONY_SETTLER_COST:
                 if _spawn_human(s, c, SETTLER, cy, cx):
-                    s.colonies[c, 3] -= COLONY_SETTLER_COST
+                    s.colonies[c, C_STORE] -= COLONY_SETTLER_COST
                     settlers[c] += 1
-            elif soldiers[c] < COLONY_MAX_SOLDIERS and s.colonies[c, 3] >= COLONY_SOLDIER_COST:
+            elif soldiers[c] < max_sol and s.colonies[c, C_STORE] >= COLONY_SOLDIER_COST:
                 if _spawn_human(s, c, SOLDIER, cy, cx):
-                    s.colonies[c, 3] -= COLONY_SOLDIER_COST
+                    s.colonies[c, C_STORE] -= COLONY_SOLDIER_COST
                     soldiers[c] += 1
-            elif active < MAX_COLONIES and s.colonies[c, 3] >= COLONY_EXPAND_COST:
-                if _found_colony(s):
-                    s.colonies[c, 3] -= COLONY_EXPAND_COST
+            elif active < MAX_COLONIES and s.colonies[c, C_STORE] >= exp_cost:
+                if _found_colony(s, c):
+                    s.colonies[c, C_STORE] -= exp_cost
+                    s.colonies[c, C_OFFSPRING] += 1.0
                     active += 1
 
 
@@ -1879,8 +2151,9 @@ def _critters_live(s, reward, done):
         if kind == SOLDIER:
             _soldier_act(s, i, reward, done)
             c = s.c_home[i]
-            if 0 <= c < MAX_COLONIES and s.colonies[c, 0] > 0:
-                s.c_hp[i] = min(CRITTER_HP[kind], s.c_hp[i] + 0.006)
+            if 0 <= c < MAX_COLONIES and s.colonies[c, C_ALIVE] > 0:
+                max_hp = _camp_soldier_hp(s.colonies[c, C_GENE + H_FORTIFY])
+                s.c_hp[i] = min(max_hp, s.c_hp[i] + 0.006)
             else:
                 s.c_hp[i] -= 0.004  # orphaned soldiers fade without a camp
                 if s.c_hp[i] <= 0:

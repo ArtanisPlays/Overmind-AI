@@ -1124,12 +1124,12 @@ def test_day_night_rhythm_governs_settlers_stalkers_and_growth():
     w._land_lives(s_night)
     assert s_day.food.mean() > s_night.food.mean() + 1e-4
 
-    # At night, settlers outside camp retreat toward their camp instead of harvesting.
+    # At night, diurnal settlers retreat toward camp, while nocturnal settlers keep harvesting.
     s = empty_field(33)
     s.food[:] = 0.8
     cy, cx = (25, 25) if not w._near_core(s, 25, 25, 20) else (100, 100)
-    assert w.found_colony_at(s, cy, cx)
-    # Place a settler 8 tiles away at midnight and verify it moves closer to camp.
+    diurnal = np.array([0.5, 0.5, 0.1, 0.5, 0.5], np.float64)
+    assert w.found_colony_with_genome(s, cy, cx, diurnal, 0.0)
     assert w.place_wild_critter(s, w.SETTLER, cy, cx + 8)
     si = int(-s.occ[cy, cx + 8] - 1)
     s.c_home[si] = 0
@@ -1138,3 +1138,71 @@ def test_day_night_rhythm_governs_settlers_stalkers_and_growth():
     for _ in range(6):
         w._settler_act(s, si)
     assert abs(int(s.c_x[si]) - cx) < 8
+
+    # Nocturnal strain stays out and harvests at midnight instead of sheltering.
+    s2 = empty_field(34)
+    s2.food[:] = 0.8
+    nocturnal = np.array([0.5, 0.5, 0.9, 0.5, 0.5], np.float64)
+    assert w.found_colony_with_genome(s2, cy, cx, nocturnal, 0.0)
+    assert w.place_wild_critter(s2, w.SETTLER, cy, cx + 8)
+    si2 = int(-s2.occ[cy, cx + 8] - 1)
+    s2.c_home[si2] = 0
+    s2.c_energy[si2] = 0.0
+    s2.clock[w.TICK] = 3 * w.DAY_LENGTH // 4
+    for _ in range(3):
+        w._settler_act(s2, si2)
+    assert s2.c_energy[si2] > 0.1
+
+
+def test_darwinian_human_genetics_and_archipelago_pool():
+    """Human camps express 5 heritable genes, record fitness into a mainland pool, mutate on fission, and migrate across worlds."""
+    s = w.new_world(41)
+    # Founding pool covers diverse traits.
+    assert s.human_pool.shape == (w.HUMAN_POOL_SIZE, w.POOL_COLS)
+    assert (s.human_pool[:, w.POOL_USED] > 0).all()
+    assert s.human_pool[:, :w.H_TRAITS].std(axis=0).min() > 0.15
+
+    # Fortify scales camp HP & expand cost; militancy trades settlers for soldiers.
+    fort_genes = np.array([0.9, 0.95, 0.2, 0.8, 0.2], np.float64)
+    light_genes = np.array([0.1, 0.05, 0.8, 0.2, 0.8], np.float64)
+    assert w._camp_max_hp(fort_genes[w.H_FORTIFY]) > w._camp_max_hp(light_genes[w.H_FORTIFY]) + 6.0
+    assert w._camp_expand_cost(fort_genes[w.H_FORTIFY]) > w._camp_expand_cost(light_genes[w.H_FORTIFY]) + 4.0
+    assert w._camp_max_soldiers(fort_genes[w.H_MILITANCY]) > w._camp_max_soldiers(light_genes[w.H_MILITANCY])
+    assert w._camp_max_settlers(light_genes[w.H_MILITANCY]) > w._camp_max_settlers(fort_genes[w.H_MILITANCY])
+    assert w.human_archetype(fort_genes) == "Highland Raiders"
+    assert w.human_archetype(light_genes) == "Valley Night-Watch"
+
+    # Founding a camp with explicit genes sets camp HP, generation, and inherits on fission.
+    sf = empty_field(42)
+    cy, cx = (25, 25) if not w._near_core(sf, 25, 25, 20) else (100, 100)
+    assert w.found_colony_with_genome(sf, cy, cx, fort_genes, 3.0)
+    camp_id = int(-sf.occ[cy, cx] - 1)
+    assert abs(float(sf.c_hp[camp_id]) - w._camp_max_hp(fort_genes[w.H_FORTIFY])) < 1e-4
+    # Trigger local fission from parent slot 0.
+    assert w._found_colony(sf, 0)
+    assert sf.colonies[1, w.C_ALIVE] == 1.0
+    assert sf.colonies[1, w.C_GEN] == 4.0
+    child_genes = sf.colonies[1, w.C_GENE:w.C_GENE + w.H_TRAITS]
+    assert np.all((child_genes >= 0.0) & (child_genes <= 1.0))
+    assert np.abs(child_genes - fort_genes).mean() < 0.35
+
+    # Recording a high-fitness camp enters the pool, and Hive migrates champions across regular islands only.
+    sf.colonies[0, w.C_AGE] = 4000.0
+    sf.colonies[0, w.C_OFFSPRING] = 2.0
+    sf.colonies[0, w.C_HARVESTED] = 25.0
+    w.kill_critter(sf, camp_id)
+    assert sf.human_pool[:, w.POOL_FIT].max() > 8.0
+
+    hive = b.Hive(seed=43, device="cpu", dreams=4)
+    regular = [s for s in hive.worlds if s.drill[0] == 0]
+    drills = [s for s in hive.worlds if s.drill[0] > 0]
+    assert len(regular) >= 2 and len(drills) >= 1
+    w0, w1, w_drill = regular[0], regular[1], drills[0]
+    w0.human_pool[0, :w.H_TRAITS] = fort_genes
+    w0.human_pool[0, w.POOL_FIT] = 12.0
+    w0.human_pool[0, w.POOL_GEN] = 7.0
+    w0.human_pool[0, w.POOL_USED] = 1.0
+    hive._migrate_human_pools()
+    assert w1.human_pool[:, w.POOL_FIT].max() > 10.0
+    assert w_drill.human_pool[:, w.POOL_FIT].max() < 1.0
+

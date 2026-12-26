@@ -37,9 +37,10 @@ from . import world as w
 
 torch.set_float32_matmul_precision("high")  # plenty for this, and noticeably faster
 
-SAVE_VERSION = 11  # 1: splitting hive. 2,3: early. 4: smart drones. 5: dim nests. 6: no strains/herds.
+SAVE_VERSION = 12  # 1: splitting hive. 2,3: early. 4: smart drones. 5: dim nests. 6: no strains/herds.
 # 7: 4 identical strains. 8: fixed 4 morphs. 9: continuous egg traits + micro.
-# 10: swarm awareness + human colonies + GRU guardrail. 11: topographic elevation + day/night rhythms
+# 10: swarm awareness + human colonies + GRU guardrail. 11: topographic elevation + day/night rhythms.
+# 12: Darwinian human camp lineages + archipelago gene pool.
 
 DREAMS = 7  # hidden worlds lived alongside the real one
 SPARRING = 3  # how many of them are training grounds for fighters
@@ -765,6 +766,8 @@ class Hive:
         self.crowd += alive.reshape(len(self.worlds), -1).sum(1)
         self.crowd_ticks += 1
         self._step()
+        if self.learning and len(self.worlds) > 1 and int(self.worlds[0].clock[w.TICK]) % 500 == 0:
+            self._migrate_human_pools()
 
         if self.learning:
             self.recording.reward[self.t] = self.reward.ravel()
@@ -780,6 +783,44 @@ class Hive:
     @staticmethod
     def _sample(logp):
         return (logp - torch.empty_like(logp).exponential_().log()).argmax(-1)
+
+    def _migrate_human_pools(self):
+        """Share top-performing human lineages across regular training islands (archipelago selection)."""
+        regular = [s for s in self.worlds if s.drill[0] == 0]
+        if len(regular) < 2:
+            return
+        champions = []
+        for src in regular:
+            used = src.human_pool[:, w.POOL_USED] > 0
+            if not used.any():
+                continue
+            fits = np.where(used, src.human_pool[:, w.POOL_FIT], -1.0)
+            best = int(fits.argmax())
+            if fits[best] > 0.55:
+                champions.append((src, src.human_pool[best].copy()))
+        for src, champ in champions:
+            migrant_fit = float(champ[w.POOL_FIT]) * 0.95
+            for dst in regular:
+                if dst is src:
+                    continue
+                pool = dst.human_pool
+                used = pool[:, w.POOL_USED] > 0
+                if used.any():
+                    dists = np.abs(pool[:, :w.H_TRAITS] - champ[:w.H_TRAITS]).max(axis=1)
+                    close = np.flatnonzero(used & (dists < 0.08))
+                    if len(close):
+                        slot = int(close[0])
+                        if migrant_fit > pool[slot, w.POOL_FIT]:
+                            pool[slot, w.POOL_FIT] = migrant_fit
+                            pool[slot, w.POOL_GEN] = max(pool[slot, w.POOL_GEN], champ[w.POOL_GEN])
+                        continue
+                empty = np.flatnonzero(~used)
+                slot = int(empty[0]) if len(empty) else int(pool[:, w.POOL_FIT].argmin())
+                if not used[slot] or migrant_fit > pool[slot, w.POOL_FIT]:
+                    pool[slot, :w.H_TRAITS] = champ[:w.H_TRAITS]
+                    pool[slot, w.POOL_FIT] = migrant_fit
+                    pool[slot, w.POOL_GEN] = champ[w.POOL_GEN]
+                    pool[slot, w.POOL_USED] = 1.0
 
     # --- laying eggs ---------------------------------------------------------
 

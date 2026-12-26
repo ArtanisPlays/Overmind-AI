@@ -52,7 +52,7 @@ def main():
         print(f"Previous world kept as {backup.name}")
         if outdated:
             print("It comes from an older kind of hive that can't run here, so a new one begins.")
-        tag = {1: "v1-splitting-hive", 4: "v2-smart-drones", 5: "3af6854", 6: "9309554", 7: "1afb1ff", 8: "bcbc18f", 9: "e24d7d5", 10: "e536716"}.get(version)
+        tag = {1: "v1-splitting-hive", 4: "v2-smart-drones", 5: "3af6854", 6: "9309554", 7: "1afb1ff", 8: "bcbc18f", 9: "e24d7d5", 10: "e536716", 11: "6364854"}.get(version)
         if tag and outdated:
             print(f"To revisit it: git checkout {tag}, then rename the file back to latest.pt")
     elif latest.exists():
