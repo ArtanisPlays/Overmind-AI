@@ -186,3 +186,8 @@ numbers worth tuning are at the top of `world.py` and `brain.py`.
 - Nothing protects the hive from forgetting old skills.
 - Saves from before version 13 can't be continued here. The launcher keeps them and tells you
   which commit to check out.
+
+---
+
+A free, non-commercial fan project made for fun. Not affiliated with or endorsed by Blizzard
+Entertainment. StarCraft and related names belong to their owners.
