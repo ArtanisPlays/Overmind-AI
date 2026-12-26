@@ -1344,5 +1344,33 @@ def test_grazers_deplete_grass_on_move_and_dry_land_withers():
     assert float(s2.food[100, 100]) > 0.75  # rain bloom becomes an oasis
 
 
+def test_winter_torpor_and_human_camp_upkeep():
+    """Grazers conserve energy in winter torpor, and human camps burn upkeep and collapse if starved."""
+    s_sum, s_win = empty_field(57), empty_field(57)
+    s_sum.clock[w.TICK] = w.YEAR // 4      # summer peak (chill == 0)
+    s_win.clock[w.TICK] = 3 * w.YEAR // 4  # deep winter (chill == 1)
+    assert w.winter_chill(s_sum) == 0.0 and w.winter_chill(s_win) == 1.0
+    assert w.place_critter(s_sum, w.GRAZER, 60, 60, 1.0, 4.0, 0.5, 1.0)
+    assert w.place_critter(s_win, w.GRAZER, 60, 60, 1.0, 4.0, 0.5, 1.0)
+    r, d = np.zeros(w.MAX_UNITS, np.float32), np.zeros(w.MAX_UNITS, np.bool_)
+    w.seed_rng(11)
+    for _ in range(80):
+        w._critters_live(s_sum, r, d)
+        w._critters_live(s_win, r, d)
+    # Winter torpor cuts metabolic burn in half on barren ground.
+    assert float(s_win.c_energy[0]) > float(s_sum.c_energy[0]) + 0.15
+
+    # A human camp with zero food around it burns its pantry and eventually collapses.
+    sc = empty_field(58)
+    sc.food[:] = 0.0
+    cy, cx = (40, 40) if not w._near_core(sc, 40, 40, 25) else (120, 120)
+    assert w.found_colony_at(sc, cy, cx)
+    sc.colonies[0, w.C_STORE] = 0.2
+    for _ in range(2500):
+        w._colonies_live(sc)
+    assert sc.colonies[0, w.C_ALIVE] == 0.0 and w.count_critters(sc, w.CAMP) == 0
+
+
+
 
 

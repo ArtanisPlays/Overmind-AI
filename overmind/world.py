@@ -170,6 +170,9 @@ COLONY_SPACING = 24
 COLONY_DRILL_DISTANCE, COLONY_DRILL_REACH = 14, 28
 COLONY_START_STORE = 3.0
 COLONY_STORE_CAP = 20.0
+COLONY_UPKEEP_BASE = 0.0020  # camp maintenance + garrison food upkeep so camps can't sit at 20/20 forever
+COLONY_UPKEEP_SETTLER = 0.0014
+COLONY_UPKEEP_SOLDIER = 0.0024
 COLONY_PLUNDER_SCALE = 2.0  # extra meat/plunder burst per unit of human stockpile on sack
 COLONY_SETTLER_COST = 2.0
 COLONY_SOLDIER_COST = 3.5
@@ -188,13 +191,13 @@ SOLDIER_DAMAGE = 0.45
 SOLDIER_HIT_CHANCE = 0.65
 SOLDIER_LEASH = 14
 SOLDIER_VISION = 7
-MAX_GRAZERS = 160
+MAX_GRAZERS = 300  # safety ceiling inside MAX_CRITTERS=512; real carrying capacity regulates ~120-170
 MAX_STALKERS = 22
 MUTATION = 0.08
-GRAZER_UPKEEP, STALKER_UPKEEP = 0.0045, 0.0035
-GRAZER_BITE = 0.16
-GRAZER_MOVE_BITE = 0.06  # grazers nibble/trample grass even while migrating or fleeing
-GRAZER_FOOD_ENERGY = 0.14
+GRAZER_UPKEEP, STALKER_UPKEEP = 0.0068, 0.0035
+GRAZER_BITE = 0.20
+GRAZER_MOVE_BITE = 0.08  # grazers nibble/trample grass even while migrating or fleeing
+GRAZER_FOOD_ENERGY = 0.095
 STALKER_DAMAGE = 0.35
 STALKER_BITE_CHANCE = 0.6
 STALKER_MEAL = 0.45
@@ -212,7 +215,7 @@ GUARDIANS_AFTER = 10  # stalkers the hive must kill before guardians appear
 # Behemoths: a feast on legs. They mind their own business until hurt, and then a lone
 # drone won't live to tell. Herds move on every season and only grow back if some are spared.
 HERDS = 5
-HERD_START, HERD_MAX = 5, 8
+HERD_START, HERD_MAX = 5, 12  # safety ceiling; natural elder attrition regulates herds around ~5-7
 CALVES = 2  # of the first five. One worker can take a calf, but a herd without calves has no future
 CALF = 0.2  # size at birth, of everything: health, kick and meat
 GROWING_UP = 1500  # ticks
@@ -221,7 +224,8 @@ HERD_SPREAD = 5  # tiles a behemoth strays from it
 HERD_DISTANCE = 20  # herds never settle this close to the Overmind...
 FIRST_REACH = 36  # ...but a newborn hive finds them no further than this
 DRILL_DISTANCE, DRILL_REACH = 9, 22  # and in training worlds they stay close
-BREEDING = 0.001  # chance per tick and grown behemoth, while at least two are left and there is room
+BREEDING = 0.0008  # chance per tick and grown behemoth, while at least two are left and there is room
+BEHEMOTH_BITE = 0.12  # megafauna herds strip grass corridors as they amble
 BEHEMOTH_DAMAGE = 0.38
 BEHEMOTH_KICK_CHANCE = 0.45
 BEHEMOTH_REGEN = 0.06
@@ -687,6 +691,12 @@ def growth_factor(s):
     if s.clock[TICK] < s.clock[DROUGHT_UNTIL]:
         return DROUGHT_GROWTH
     return 1.0 + SEASON_STRENGTH * np.sin(2 * np.pi * s.clock[TICK] / YEAR)
+
+
+@njit(cache=True)
+def winter_chill(s):
+    """Seasonal torpor in [0, 1]: 0 in spring/summer, ramping to 1 in deep winter or drought."""
+    return min(1.0, max(0.0, (0.85 - growth_factor(s)) / 0.50))
 
 
 @njit(cache=True)
@@ -1346,6 +1356,7 @@ def _flee(s, i, vision, from_units, from_stalkers):
 @njit(cache=True)
 def _grazer_act(s, i):
     y, x = s.c_y[i], s.c_x[i]
+    chill = winter_chill(s)
     r = int(s.c_vision[i])
     nearest = 99
     for yy in range(max(0, y - r), min(SIZE, y + r + 1)):
@@ -1353,9 +1364,9 @@ def _grazer_act(s, i):
             o = s.occ[yy, xx]
             if o > 0 or (o < 0 and _hunts(s.c_kind[-o - 1])):
                 nearest = min(nearest, max(abs(yy - y), abs(xx - x)))
-    # Bold grazers let things get closer; all of them zone out now and then.
+    # Bold grazers let things get closer; in winter torpor they flee more sluggishly.
     if nearest <= s.c_vision[i] * (1 - 0.5 * s.c_bold[i]) and np.random.random() > 0.08:
-        s.c_acc[i] += s.c_speed[i]
+        s.c_acc[i] += s.c_speed[i] * (1.0 - 0.35 * chill)
         while s.c_acc[i] >= 1:
             s.c_acc[i] -= 1
             _flee(s, i, s.c_vision[i], True, True)
@@ -1364,6 +1375,11 @@ def _grazer_act(s, i):
                 take = min(s.food[ny, nx] - 0.02, GRAZER_MOVE_BITE)
                 s.food[ny, nx] -= take
                 s.c_energy[i] = min(1.25, s.c_energy[i] + take * GRAZER_FOOD_ENERGY * 0.5)
+        return
+
+    # Winter torpor: hunker down most ticks instead of burning energy wandering barren steppe.
+    if chill > 0.0 and np.random.random() < 0.55 * chill:
+        s.c_dy[i] = s.c_dx[i] = 0
         return
 
     if s.food[y, x] > 0.03 and s.c_energy[i] < 1.2:
@@ -1602,6 +1618,9 @@ def _behemoth_act(s, i, reward, done):
         _approach(s, i, hy, hx)
     elif np.random.random() < 0.3:
         _wander(s, i)
+    ny, nx = s.c_y[i], s.c_x[i]
+    if s.food[ny, nx] > 0.03:
+        s.food[ny, nx] -= min(s.food[ny, nx] - 0.03, BEHEMOTH_BITE * _bulk(s, i))
 
 
 @njit(cache=True)
@@ -1661,6 +1680,10 @@ def _herds_live(s):
     for i in range(MAX_CRITTERS):
         if s.c_kind[i] == BEHEMOTH:
             h = s.c_home[i]
+            if s.c_energy[i] >= 1 and size[h] >= 5 and np.random.random() < 0.00025 * (size[h] - 4):
+                kill_critter(s, i)  # elder turnover drops wild carrion and prevents 40/40 saturation
+                size[h] -= 1
+                continue
             if s.c_energy[i] >= 1 and 2 <= size[h] < HERD_MAX and np.random.random() < BREEDING:
                 dy, dx = _direction(np.random.randint(4))
                 size[h] += _join_herd(s, h, s.c_y[i] + dy, s.c_x[i] + dx, CALF)
@@ -2157,9 +2180,24 @@ def _colonies_live(s):
         mil = s.colonies[c, C_GENE + H_MILITANCY]
         fort = s.colonies[c, C_GENE + H_FORTIFY]
         max_hp = _camp_max_hp(fort)
+        # Real garrison food upkeep: camps burn winter pantries and collapse if left in barren steppe.
+        upkeep = COLONY_UPKEEP_BASE + COLONY_UPKEEP_SETTLER * settlers[c] + COLONY_UPKEEP_SOLDIER * soldiers[c]
+        if s.colonies[c, C_STORE] >= upkeep:
+            s.colonies[c, C_STORE] -= upkeep
+        else:
+            s.colonies[c, C_STORE] = 0.0
+            s.c_hp[ci] -= 0.008
+            if s.c_hp[ci] <= 0:
+                _record_colony_fitness(s, c)
+                _palisade(s, cy, cx, False)
+                s.colonies[c, :] = 0.0
+                s.occ[cy, cx] = 0
+                s.c_kind[ci] = NONE
+                active -= 1
+                continue
         if s.colonies[c, C_ALARM] > 0:
             s.colonies[c, C_ALARM] -= 1.0
-        elif settlers[c] > 0 and s.c_hp[ci] < max_hp:
+        elif settlers[c] > 0 and s.colonies[c, C_STORE] > 0.2 and s.c_hp[ci] < max_hp:
             s.c_hp[ci] = min(max_hp, s.c_hp[ci] + _camp_repair_rate(fort))
         if s.clock[TICK] % 20 == 0:
             max_set = _camp_max_settlers(mil)
@@ -2223,7 +2261,10 @@ def _critters_live(s, reward, done):
             continue
         if kind == GRAZER:
             _grazer_act(s, i)
-            upkeep, birth, limit, crowd = GRAZER_UPKEEP, 1.0, MAX_GRAZERS, grazers
+            chill = winter_chill(s)
+            upkeep = GRAZER_UPKEEP * (1.0 - 0.50 * chill)  # winter torpor halves metabolic burn
+            birth = 1.15 + 0.45 * chill  # no blizzard births; spring/summer breeding boom
+            limit, crowd = MAX_GRAZERS, grazers
         else:
             _stalker_act(s, i, reward, done)
             # A dwindling hive can't feed a full pack, and spring/summer give the hive a calmer boom window.
@@ -2238,7 +2279,8 @@ def _critters_live(s, reward, done):
             _event(s, WILD_DEATH, 0, -i - 1, s.c_y[i], s.c_x[i], s.c_y[i], s.c_x[i], kind)
             s.occ[s.c_y[i], s.c_x[i]] = 0
             s.c_kind[i] = NONE
-        elif s.c_energy[i] >= birth and crowd < limit:
+        elif s.c_energy[i] >= birth and crowd < limit and (kind != GRAZER or np.random.random() < 0.025):
+            split = 0.42 if kind == GRAZER else 0.5  # gestation costs real energy (no free binary fission)
             for k in range(4):
                 dy, dx = _direction(k)
                 if place_critter(
@@ -2246,9 +2288,9 @@ def _critters_live(s, reward, done):
                     s.c_speed[i] * (1 + np.random.normal(0, MUTATION)),
                     s.c_vision[i] * (1 + np.random.normal(0, MUTATION)),
                     s.c_bold[i] + np.random.normal(0, MUTATION),
-                    s.c_energy[i] * 0.5,
+                    s.c_energy[i] * split,
                 ):
-                    s.c_energy[i] *= 0.5
+                    s.c_energy[i] *= split
                     if kind == GRAZER:
                         grazers += 1
                     else:
