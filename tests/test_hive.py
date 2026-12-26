@@ -631,7 +631,7 @@ def test_haul_store_lay_and_hatch():
         assert act(s, 0, w.GATHER) > 0
     assert s.u_cargo[0] == pytest.approx(w.PLANT_VALUE) and s.food[y, x + 4] == 0
     s.meat[y, x + 4] = 1.5
-    for _ in range(2):
+    while s.u_cargo[0] < cap - 1e-5:
         assert act(s, 0, w.GATHER) > 0
     assert s.u_cargo[0] == pytest.approx(cap) and s.store[0] == 0
     there = act(s, 0, w.LEFT)

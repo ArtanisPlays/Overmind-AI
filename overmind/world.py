@@ -49,8 +49,8 @@ STORE_ENERGY = 0.8  # concentrated pantry food feeds hungry drones at home effic
 UNIT_REGEN = 0.004
 
 # --- hauling: food only counts for the hive once it is carried home ---------
-MEAT_VALUE = 1.6  # stored food per unit of meat a worker brings back
-PLANT_VALUE = 0.18  # ...and per unit of plants. Grazing keeps you alive; hunting builds an empire
+MEAT_VALUE = 2.1  # stored food per unit of meat a worker brings back
+PLANT_VALUE = 0.42  # ...and per unit of plants. Efficient enough for 200+ drone empires while hunting still pays 5x more
 DROP_RADIUS = 2  # cargo drops off by itself this close to the Overmind or an outpost
 START_STORE = 6.0
 STORE_CAP = 80.0
@@ -63,14 +63,14 @@ MAX_EGGS = 160
 BASE_EGG_COST = (0.70, 0.95, 2.0)  # worker base, fighter base, outpost
 OUTPOST_FEED = 0.008  # an outpost egg also eats this much per tick while it grows, or waits
 EGG_TICKS = (150.0, 200.0, 300.0)
-CLUTCH = 3  # eggs per laying decision; outposts come one at a time
+CLUTCH = 4  # eggs per laying decision; outposts come one at a time
 DISTANCE_COST = 1 / 55  # an egg 55 tiles from the nearest nest costs twice as much
 CROWD_RADIUS = 2
 CROWDING = 0.15  # each egg this close slows hatching by 15%
 
 # --- cerebrates (outposts) ----------------------------------------------------
 MAX_NODES = 10  # slot 0 is the Overmind itself; slots 1..9 are grown Cerebrates
-OUTPOST_HP = 7.5
+OUTPOST_HP = 12.0
 CORE_HP = 25.0  # Hive Core health; raiders can siege, loot food, and collapse the Core
 CORE_REGEN = 0.015  # slow recovery when unattacked
 CORE_LOOT = 0.6  # stored food looted per raid blow on the Hive Core
