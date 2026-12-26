@@ -416,6 +416,21 @@ class Viewer:
             frame, events = self.frame, self.effects
         self.ground = frame.ground.copy()
         if not self.clip:
+            r = w.CREEP_RADIUS
+            creep_rgb = np.array([128.0, 58.0, 148.0], dtype=np.float32)
+            for node in np.flatnonzero(s.n_alive[1:] & ~s.n_moving[1:]) + 1:
+                cy, cx = int(s.n_y[node]), int(s.n_x[node])
+                y_a, y_b = max(0, cy - r), min(w.SIZE, cy + r + 1)
+                x_a, x_b = max(0, cx - r), min(w.SIZE, cx + r + 1)
+                yy, xx = np.ogrid[y_a:y_b, x_a:x_b]
+                d2 = (yy - cy) ** 2 + (xx - cx) ** 2
+                land = (s.terrain[y_a:y_b, x_a:x_b] == w.LAND) & (d2 <= r * r)
+                if land.any():
+                    alpha = (0.36 * (1.0 - np.sqrt(d2) / (r + 1.0)) * land).T[:, :, None]
+                    patch = self.ground[x_a:x_b, y_a:y_b].astype(np.float32)
+                    self.ground[x_a:x_b, y_a:y_b] = np.clip(
+                        patch * (1.0 - alpha) + creep_rgb * alpha, 0, 255
+                    ).astype(np.uint8)
             self.apply_overlay()
 
         size, scale = self.map_size, self.scale

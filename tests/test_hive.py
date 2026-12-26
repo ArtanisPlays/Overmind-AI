@@ -1975,6 +1975,46 @@ def test_overmind_whole_preserves_world_state_variance():
     assert laying[2].shape == (2,)
 
 
+def test_rooted_cerebrate_creep_harvests_grass_and_pauses_while_moving():
+    """Rooted Cerebrates siphon grass above CREEP_STUBBLE into store & n_inflow, and pause when crawling."""
+    s = w.new_world(13)
+    s.terrain[:, :] = w.LAND
+    s.food[:, :] = 0.80
+    s.meat[:, :] = 0.0
+    s.store[0] = 2.0
+    s.n_alive[1] = True
+    s.n_y[1], s.n_x[1] = 120, 120
+    s.n_hp[1] = w.OUTPOST_HP
+    s.n_age[1] = 0
+    s.n_inflow[1] = 0.0
+    s.n_pull[1] = (0.0, 0.0)
+
+    # Rooted: should harvest grass into store & n_inflow, respecting CREEP_CAP.
+    food_before = float(s.food[114:127, 114:127].sum())
+    w._outposts_live(s)
+    assert s.n_moving[1] == False
+    assert s.store[0] > 2.0 + 0.02 - w.OUTPOST_UPKEEP
+    assert s.n_inflow[1] > 0.02
+    assert float(s.food[114:127, 114:127].sum()) < food_before
+
+    # Moving: should pause Creep harvesting and spend move upkeep instead.
+    store_mid = float(s.store[0])
+    food_mid = float(s.food[114:127, 114:127].sum())
+    s.n_pull[1] = (1.0, 0.0)
+    w._outposts_live(s)
+    assert s.n_moving[1] == True
+    assert float(s.food[114:127, 114:127].sum()) == food_mid
+    assert s.store[0] < store_mid
+
+    # Stubble floor: grass below CREEP_STUBBLE is never stripped.
+    s.n_pull[1] = (0.0, 0.0)
+    s.food[:, :] = w.CREEP_STUBBLE * 0.5
+    s.n_inflow[1] = 0.0
+    w._outposts_live(s)
+    assert s.n_inflow[1] == 0.0
+    assert abs(float(s.food[120, 120]) - w.CREEP_STUBBLE * 0.5) < 1e-6
+
+
 
 
 

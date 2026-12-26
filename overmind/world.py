@@ -61,7 +61,7 @@ SAVING_RESERVE = RESERVE + 3.5
 # --- eggs --------------------------------------------------------------------
 MAX_EGGS = 160
 BASE_EGG_COST = (0.70, 0.95, 1.30)  # worker base, fighter base, outpost (unblocks frontier Cerebrates)
-OUTPOST_FEED = 0.008  # an outpost egg also eats this much per tick while it grows, or waits
+OUTPOST_FEED = 0.004  # an outpost egg also eats this much per tick while it grows (~2.50 total food)
 EGG_TICKS = (150.0, 200.0, 300.0)
 CLUTCH = 4  # eggs per laying decision; outposts come one at a time
 DISTANCE_COST = 1 / 55  # an egg 55 tiles from the nearest nest costs twice as much
@@ -82,6 +82,11 @@ CEREBRATE_MIN_SEP = 18  # minimum tile spacing between migrating nodes
 OUTPOST_SPACING = 32
 OUTPOST_HIVE_SIZE = 32
 CEREBRATE_RADIUS = 32  # tiles of sharp local tactical aura around each grown Cerebrate
+CREEP_RADIUS = 6  # rooted Cerebrate mycelium radius (< CEREBRATE_MIN_SEP/2 so patches never overlap)
+CREEP_STUBBLE = 0.12  # Creep thins meadows instead of stripping bare dirt
+CREEP_PLANT_RATE = 0.0005  # raw grass siphoned per lush tile per tick (~0.045 stored food/tick on full meadow)
+CREEP_MEAT_RATE = 0.008  # raw meat dissolved per tile per tick directly under Creep
+CREEP_CAP = 0.05  # max stored food/tick a single rooted Cerebrate can siphon
 
 # --- the ledger: every clutch is judged by what came out of it ----------------
 LEDGER = 4096
@@ -1243,6 +1248,51 @@ def _step_cerebrate(s, n, py, px):
 
 
 @njit(cache=True)
+def _creep_harvest(s, n):
+    """Rooted Cerebrate mycelium siphons ripe grass & carcasses within CREEP_RADIUS straight into hive store."""
+    cy, cx = int(s.n_y[n]), int(s.n_x[n])
+    r = CREEP_RADIUS
+    r2 = r * r
+    gained = 0.0
+    y0, y1 = max(0, cy - r), min(SIZE, cy + r + 1)
+    x0, x1 = max(0, cx - r), min(SIZE, cx + r + 1)
+    for y in range(y0, y1):
+        dy = y - cy
+        for x in range(x0, x1):
+            dx = x - cx
+            if dy * dy + dx * dx > r2 or s.terrain[y, x] != LAND:
+                continue
+            rem = CREEP_CAP - gained
+            if rem <= 1e-6:
+                break
+            if s.meat[y, x] > 0.02:
+                take = min(s.meat[y, x], CREEP_MEAT_RATE, rem / MEAT_VALUE)
+                if take > 0.0:
+                    s.meat[y, x] -= take
+                    val = take * MEAT_VALUE
+                    gained += val
+                    s.gathered[1] += val
+                    rem = CREEP_CAP - gained
+            if rem > 1e-6 and s.food[y, x] > CREEP_STUBBLE:
+                take = min(s.food[y, x] - CREEP_STUBBLE, CREEP_PLANT_RATE, rem / PLANT_VALUE)
+                if take > 0.0:
+                    s.food[y, x] -= take
+                    val = take * PLANT_VALUE
+                    gained += val
+                    s.gathered[0] += val
+        if gained >= CREEP_CAP - 1e-6:
+            break
+    if gained > 0.0:
+        space = max(0.0, STORE_CAP - s.store[0])
+        stored = min(gained, space)
+        s.store[0] += stored
+        s.n_inflow[n] += stored
+        if s.n_age[n] <= OUTPOST_JUDGE_TICKS:
+            s.ledger[s.n_brood[n], 0] += stored
+    return gained
+
+
+@njit(cache=True)
 def _outposts_live(s):
     s.n_inflow[0] *= 0.995
     if s.n_hp[0] < CORE_HP:
@@ -1266,6 +1316,7 @@ def _outposts_live(s):
         else:
             s.n_moving[n] = False
             s.n_acc[n] = 0.0
+            _creep_harvest(s, n)
             if s.store[0] >= OUTPOST_UPKEEP:
                 s.store[0] -= OUTPOST_UPKEEP
                 if s.n_age[n] <= OUTPOST_JUDGE_TICKS:
