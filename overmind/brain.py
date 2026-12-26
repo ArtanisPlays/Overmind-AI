@@ -606,25 +606,12 @@ def credit_regions(credit, group, pos, groups, cell=REGION, grid=REGIONS):
 
 
 def swarm_biomass(s):
-    """Single true organism-level objective: total living Swarm biomass (drones + Cerebrates + Core + eggs + pantry).
+    """Single un-hackable organism objective: living Swarm population (drones / 100).
 
-    Scaled in hundreds (B / 100) so V(s) = worth(whole) directly predicts expected future Swarm biomass
-    over the ~800-tick horizon with zero hand-tuned enemy price tables.
+    Zero fake outpost multipliers or egg-cost inflation: Cerebrates, Fighters, traits, and
+    reserves only pay off to the exact extent they sustain more living drones over the future.
     """
-    u = s.u_alive
-    if u.any():
-        t = s.u_traits[u]
-        is_f = s.u_kind[u] == w.FIGHTER
-        base = np.where(is_f, w.BASE_EGG_COST[w.FIGHTER], w.BASE_EGG_COST[w.WORKER])
-        load = t[:, 0] ** 1.6 * 0.55 + t[:, 1] ** 1.6 * 0.50 + t[:, 2] ** 1.6 * 0.45 + t[:, 3] ** 1.6 * 0.10
-        syn = 0.12 * (t[:, 0] + t[:, 1] + t[:, 2]) ** 2
-        drone_mass = float((base + load + syn).sum())
-    else:
-        drone_mass = 0.0
-    cer_mass = float(6.0 * (s.n_hp[1:][s.n_alive[1:]] / w.OUTPOST_HP).sum()) if s.n_alive[1:].any() else 0.0
-    core_mass = 12.0 * max(0.0, float(s.n_hp[0]) / w.CORE_HP)
-    egg_mass = 0.5 * float(s.e_alive.sum())
-    return (drone_mass + cer_mass + core_mass + egg_mass + float(s.store[0])) / 100.0
+    return float(s.u_alive.sum()) / 100.0
 
 
 class Memory:
