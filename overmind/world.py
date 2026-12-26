@@ -216,9 +216,10 @@ MAX_GRAZERS = 300  # safety ceiling inside MAX_CRITTERS=512; real carrying capac
 MAX_STALKERS = 22
 MUTATION = 0.08
 GRAZER_UPKEEP, STALKER_UPKEEP = 0.0068, 0.0035
-GRAZER_BITE = 0.20
-GRAZER_MOVE_BITE = 0.08  # grazers nibble/trample grass even while migrating or fleeing
-GRAZER_FOOD_ENERGY = 0.095
+GRAZER_BITE = 0.04  # slow chewing: ~25 ticks to graze down a lush tile
+GRAZER_MOVE_BITE = 0.015  # light nibble while moving (only when hungry)
+GRAZER_FOOD_ENERGY = 0.24
+GRAZER_STUBBLE = 0.06  # herds thin meadows instead of stripping to bare dirt
 STALKER_DAMAGE = 0.35
 STALKER_BITE_CHANCE = 0.6
 STALKER_MEAL = 0.45
@@ -1587,8 +1588,8 @@ def _grazer_act(s, i):
             s.c_acc[i] -= 1
             _flee(s, i, s.c_vision[i], True, True)
             ny, nx = s.c_y[i], s.c_x[i]
-            if s.food[ny, nx] > 0.02:
-                take = min(s.food[ny, nx] - 0.02, GRAZER_MOVE_BITE)
+            if s.c_energy[i] < 0.95 and s.food[ny, nx] > GRAZER_STUBBLE:
+                take = min(s.food[ny, nx] - GRAZER_STUBBLE, GRAZER_MOVE_BITE)
                 s.food[ny, nx] -= take
                 s.c_energy[i] = min(1.25, s.c_energy[i] + take * GRAZER_FOOD_ENERGY * 0.5)
         return
@@ -1598,8 +1599,8 @@ def _grazer_act(s, i):
         s.c_dy[i] = s.c_dx[i] = 0
         return
 
-    if s.food[y, x] > 0.03 and s.c_energy[i] < 1.2:
-        take = min(s.food[y, x] - 0.01, GRAZER_BITE)
+    if s.food[y, x] > GRAZER_STUBBLE + 0.01 and s.c_energy[i] < 1.2:
+        take = min(s.food[y, x] - GRAZER_STUBBLE, GRAZER_BITE)
         s.food[y, x] -= take
         s.c_energy[i] += take * GRAZER_FOOD_ENERGY
         s.c_dy[i] = s.c_dx[i] = 0
@@ -1629,10 +1630,10 @@ def _grazer_act(s, i):
             _critter_move(s, i, dy, dx)
         else:
             _wander(s, i)
-        # Moving grazers still strip/trample grass beneath them so sitting next to a herd drains your lawn.
+        # Hungry migrating grazers still nibble grass beneath them, but full grazers don't shred lawns.
         ny, nx = s.c_y[i], s.c_x[i]
-        if s.food[ny, nx] > 0.02:
-            take = min(s.food[ny, nx] - 0.02, GRAZER_MOVE_BITE)
+        if s.c_energy[i] < 0.95 and s.food[ny, nx] > GRAZER_STUBBLE:
+            take = min(s.food[ny, nx] - GRAZER_STUBBLE, GRAZER_MOVE_BITE)
             s.food[ny, nx] -= take
             s.c_energy[i] = min(1.25, s.c_energy[i] + take * GRAZER_FOOD_ENERGY)
 
