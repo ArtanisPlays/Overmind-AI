@@ -345,7 +345,7 @@ class Viewer:
             if w.found_colony_at(s, y, x):
                 s.clock[w.COLONIES_ON] = 1
             else:
-                self.say("A human camp needs open land away from the Overmind (max 3)")
+                self.say(f"A human camp needs open land away from the Overmind (max {w.MAX_COLONIES})")
         else:
             w.paint(s, y, x, self.radii[k], k - 1)
         self.frame = Frame.capture(s, False)
