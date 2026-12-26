@@ -98,7 +98,7 @@ HIDDEN = 16  # a drone's whole mind
 TEACHER = 64
 WIDTH = 256
 LAYERS = 2  # distinct transformer layers in the Overmind...
-LOOPS = 4  # ...and how many times each thought passes through them
+LOOPS = 6  # ...and how many times each thought passes through them (12 effective layers)
 HEADS = 8
 GEOMETRY = True  # regions know each other by where they lie from one another, not by fixed addresses
 PATTERNS = 32  # ways of looking around that each thought can mix
@@ -213,8 +213,12 @@ class LoopedThinker(nn.Module):
     def gather(self, step, past, keys):
         if len(past) == 1:
             return past[0]
-        weights = (torch.stack(keys) @ self.queries[step] / self.queries.size(1)**0.5).softmax(0)
-        return (weights.unsqueeze(-1) * torch.stack(past)).sum(0)
+        q = self.queries[step] / self.queries.size(1)**0.5
+        weights = torch.stack([k @ q for k in keys], dim=0).softmax(0)
+        out = weights[0].unsqueeze(-1) * past[0]
+        for i in range(1, len(past)):
+            out = out + weights[i].unsqueeze(-1) * past[i]
+        return out
 
     def forward(self, x):
         past, keys = [x], [self.key(x)]
@@ -1680,8 +1684,17 @@ class Hive:
             else:
                 if self.settled_moods is None:
                     with torch.no_grad():
-                        settled_macro, _, _ = self.brain.overmind(m.views, m.recall)
-                        settled_macro = settled_macro.float()
+                        n_w = len(self.worlds)
+                        if n_w > 4:
+                            chunks = []
+                            for s_i in range(0, n_w, 4):
+                                e_i = min(n_w, s_i + 4)
+                                rm, _, _ = self.brain.overmind(m.views[:, s_i:e_i], m.recall[s_i:e_i])
+                                chunks.append(rm.float().view(THOUGHTS, e_i - s_i, *rm.shape[1:]))
+                            settled_macro = torch.cat(chunks, dim=1).flatten(0, 1)
+                        else:
+                            settled_macro, _, _ = self.brain.overmind(m.views, m.recall)
+                            settled_macro = settled_macro.float()
                         self.settled_moods = self._voice(settled_macro + m.scatter.flatten(0, 1))
                         aura_all = m.aura.flatten(0, 1).float()
                         if self.overmind_on and self.cerebrates_on and aura_all.any():
@@ -1902,13 +1915,12 @@ class Hive:
                 self.seer.net.load_state_dict({key.removeprefix("net."): value for key, value in data["seer"].items()
                                                if key.startswith("net.")})
             self.seer.optimizer.load_state_dict(data["seer_optimizer"])
-            if legacy:
-                # Keep Adam momentum for unchanged params; reset resized heads cleanly.
-                for optimizer in [*self.optimizers, self.seer.optimizer]:
-                    stale = [param for param, st in optimizer.state.items()
-                             if any(k in st and st[k].shape != param.shape for k in ("exp_avg", "exp_avg_sq"))]
-                    for param in stale:
-                        optimizer.state.pop(param, None)
+            # Keep Adam momentum for unchanged params; reset any resized params (e.g. legacy heads or LOOPS change).
+            for optimizer in [*self.optimizers, self.seer.optimizer]:
+                stale = [param for param, st in optimizer.state.items()
+                         if any(k in st and st[k].shape != param.shape for k in ("exp_avg", "exp_avg_sq"))]
+                for param in stale:
+                    optimizer.state.pop(param, None)
             self.forecast[:n] = data["forecast"][:n].cpu().numpy()
             self.surprise[:n] = data["surprise"][:n].cpu().numpy()
             self.broods[:n] = data["broods"][:n]
@@ -2117,6 +2129,13 @@ def read_checkpoint(path, device):
         b["cerebrate.film2.weight"] = _migrate_messages(b["cerebrate.film2.weight"], dim=1, from_version=version)
         b["cerebrate.head.weight"] = _migrate_messages(b["cerebrate.head.weight"], dim=0, from_version=version)
         b["cerebrate.head.bias"] = _migrate_messages(b["cerebrate.head.bias"], dim=0, from_version=version)
+    b = data["brain"]
+    q = b.get("overmind.think.queries")
+    if q is not None and q.shape[0] != LOOPS + 1:
+        resized = q.new_zeros(LOOPS + 1, q.shape[1])
+        keep = min(q.shape[0], LOOPS + 1)
+        resized[:keep] = q[:keep]
+        b["overmind.think.queries"] = resized
     return data
 
 
