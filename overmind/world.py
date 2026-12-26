@@ -167,9 +167,11 @@ C_AGE = 12
 C_HARVESTED = 13
 C_OFFSPRING = 14
 C_GEN = 15
-C_RAID = 16  # active coordinated warband crusade timer (ticks remaining)
+C_RAID = 16  # >0: active warband crusade ticks remaining; <0: post-crusade cooldown ticks remaining
 COLONY_COLS = 17
 COLONY_CRUSADE_TICKS = 450
+COLONY_CRUSADE_COOLDOWN = 1200  # 1 full season between crusades (or after Core collapse)
+COLONY_CRUSADE_COST = 4.0  # camp food spent to provision a warband crusade
 HUMAN_POOL_SIZE = 16
 POOL_FIT = H_TRAITS
 POOL_GEN = H_TRAITS + 1
@@ -180,10 +182,10 @@ HUMAN_MUTATION_STD = 0.11
 HUMAN_MILESTONE_TICKS = 1500
 HUMAN_POOL_DECAY = 0.94
 HUMAN_NICHE_RADIUS = 0.14  # L-inf gene radius for niche-crowding so one strain can't clone over all 16 slots
-COLONY_HIVE_SIZE = 64
-COLONY_DELIVERIES = 200
+COLONY_HIVE_SIZE = 75
+COLONY_DELIVERIES = 350
 COLONY_PATIENCE = 800
-COLONY_DISTANCE = 32
+COLONY_DISTANCE = 48
 COLONY_SPACING = 24
 COLONY_DRILL_DISTANCE, COLONY_DRILL_REACH = 14, 28
 COLONY_START_STORE = 3.0
@@ -1937,7 +1939,7 @@ def _camp_repair_rate(fortify):
 
 @njit(cache=True)
 def _camp_soldier_hp(fortify):
-    return 2.6 + 1.4 * fortify
+    return 1.8 + 1.2 * fortify
 
 
 @njit(cache=True)
@@ -2294,17 +2296,21 @@ def _collapse_core(s, c, reward, done):
         if s.u_alive[u] and max(abs(s.u_y[u] - cy), abs(s.u_x[u] - cx)) <= 8:
             reward[u] += REWARD_DEATH
     s.n_hp[0] = 0.20 * CORE_HP
-    if 0 <= c < MAX_COLONIES:
-        s.colonies[c, C_RAID] = 0.0
+    # Victorious warbands withdraw with their plunder: all camps enter a 1-season crusade cooldown.
+    for col in range(MAX_COLONIES):
+        if s.colonies[col, C_ALIVE] > 0:
+            s.colonies[col, C_RAID] = -float(COLONY_CRUSADE_COOLDOWN)
 
 
 @njit(cache=True)
-def _soldier_strike(s, i, y, x, c, dmg, reward, done):
-    """Attempt an adjacent strike on an intercepting Fighter, Cerebrate, Hive Core, Hive egg, or Worker."""
+def _soldier_strike(s, i, y, x, c, dmg, crusade, reward, done):
+    """Attempt an adjacent strike on an intercepting Fighter, Cerebrate, Hive Core (during Crusade), egg, or Worker."""
     best_u, best_is_f = -1, False
     egg_hit = -1
     for yy in range(max(0, y - 1), min(SIZE, y + 2)):
         for xx in range(max(0, x - 1), min(SIZE, x + 2)):
+            if not crusade and _near_core(s, yy, xx, SANCTUARY):
+                continue
             o = s.occ[yy, xx]
             if o > 0:
                 u = o - 1
@@ -2318,7 +2324,7 @@ def _soldier_strike(s, i, y, x, c, dmg, reward, done):
         if s.n_alive[n] and max(abs(s.n_y[n] - y), abs(s.n_x[n] - x)) <= 1:
             outpost_hit = n
             break
-    core_hit = max(abs(s.core[0] - y), abs(s.core[1] - x)) <= 1
+    core_hit = crusade and max(abs(s.core[0] - y), abs(s.core[1] - x)) <= 1
     if best_u >= 0 and best_is_f:
         # An intercepting Fighter shields workers/Cerebrates/Core and earns real guard credit.
         reward[best_u] += REWARD_GUARD
@@ -2373,9 +2379,11 @@ def _soldier_act(s, i, reward, done):
     night = is_night(s)
     can_raid_now = (not night) or (noc >= 0.60)
     crusade = camp_alive and s.colonies[c, C_RAID] > 0
-    raider = crusade or (camp_alive and can_raid_now and s.c_bold[i] > 0.55 and s.colonies[c, C_STORE] >= raid_store and s.colonies[c, C_ALARM] <= 0)
+    on_cooldown = camp_alive and s.colonies[c, C_RAID] < 0
+    raider = crusade or (camp_alive and not on_cooldown and can_raid_now and s.c_bold[i] > 0.65
+                         and s.colonies[c, C_STORE] >= raid_store and s.colonies[c, C_ALARM] <= 0)
 
-    if _soldier_strike(s, i, y, x, c, dmg, reward, done):
+    if _soldier_strike(s, i, y, x, c, dmg, crusade, reward, done):
         s.c_acc[i] = min(s.c_acc[i], 0.99)
         return
 
@@ -2385,11 +2393,13 @@ def _soldier_act(s, i, reward, done):
     while s.c_acc[i] >= 1.0:
         s.c_acc[i] -= 1.0
         y, x = s.c_y[i], s.c_x[i]
-        # Scan nearest drone (and nearby eggs when raiding); soldiers can breach right into the Core.
+        # Scan nearest drone (and nearby eggs when raiding); only active Crusades breach inside SANCTUARY.
         target, best = -1, 99
         egg_y, egg_x, egg_d = -1, -1, 99
         for yy in range(max(0, y - r), min(SIZE, y + r + 1)):
             for xx in range(max(0, x - r), min(SIZE, x + r + 1)):
+                if not crusade and _near_core(s, yy, xx, SANCTUARY):
+                    continue
                 o = s.occ[yy, xx]
                 if o > 0:
                     if camp_alive and not raider and max(abs(yy - cy), abs(xx - cx)) > leash:
@@ -2421,7 +2431,7 @@ def _soldier_act(s, i, reward, done):
         elif camp_alive and s.colonies[c, C_ALARM] > 0 and not crusade:
             _approach(s, i, int(s.colonies[c, C_AY]), int(s.colonies[c, C_AX]))
         elif raider:
-            # March as an extermination warband onto the nearest Cerebrate; if none remain, siege the Hive Core!
+            # March as an extermination warband onto the nearest Cerebrate; if none remain, Crusades siege the Core!
             ry, rx = s.core[0], s.core[1]
             best_nd = 1e9
             for n in range(1, MAX_NODES):
@@ -2429,7 +2439,10 @@ def _soldier_act(s, i, reward, done):
                     d = abs(s.n_y[n] - y) + abs(s.n_x[n] - x)
                     if d < best_nd:
                         best_nd, ry, rx = d, s.n_y[n], s.n_x[n]
-            _approach(s, i, ry, rx)
+            if crusade or best_nd < 1e8 or max(abs(y - s.core[0]), abs(x - s.core[1])) > SANCTUARY + 3:
+                _approach(s, i, ry, rx)
+            else:
+                _wander(s, i)
         elif camp_alive:
             dist = max(abs(y - cy), abs(x - cx))
             if dist > 7:
@@ -2442,7 +2455,7 @@ def _soldier_act(s, i, reward, done):
             _wander(s, i)
 
         # Sprint tackle: if a step closes into melee range, strike immediately and stop moving.
-        if _soldier_strike(s, i, s.c_y[i], s.c_x[i], c, dmg, reward, done):
+        if _soldier_strike(s, i, s.c_y[i], s.c_x[i], c, dmg, crusade, reward, done):
             s.c_acc[i] = min(s.c_acc[i], 0.99)
             break
 
@@ -2507,16 +2520,22 @@ def _colonies_live(s):
         elif settlers[c] > 0 and s.colonies[c, C_STORE] > 0.2 and s.c_hp[ci] < max_hp:
             s.c_hp[ci] = min(max_hp, s.c_hp[ci] + _camp_repair_rate(fort))
         if s.colonies[c, C_RAID] > 0:
-            s.colonies[c, C_RAID] = max(0.0, s.colonies[c, C_RAID] - 1.0)
+            s.colonies[c, C_RAID] -= 1.0
+            if s.colonies[c, C_RAID] <= 0.0:
+                s.colonies[c, C_RAID] = -float(COLONY_CRUSADE_COOLDOWN)
+        elif s.colonies[c, C_RAID] < 0:
+            s.colonies[c, C_RAID] = min(0.0, s.colonies[c, C_RAID] + 1.0)
         if s.clock[TICK] % 20 == 0:
             max_set = _camp_max_settlers(mil)
             max_sol = _camp_max_soldiers(mil)
             exp_cost = _camp_expand_cost(fort)
             noc = s.colonies[c, C_GENE + H_NOCTURNAL]
             can_crusade = (not is_night(s)) or (noc >= 0.60)
-            if (can_crusade and soldiers[c] >= 2 and s.colonies[c, C_RAID] <= 0
-                    and s.colonies[c, C_ALARM] <= 0 and s.colonies[c, C_STORE] >= _camp_raid_store(mil)):
-                s.colonies[c, C_RAID] = COLONY_CRUSADE_TICKS
+            if (can_crusade and soldiers[c] >= 2 and s.colonies[c, C_RAID] == 0.0
+                    and s.colonies[c, C_ALARM] <= 0
+                    and s.colonies[c, C_STORE] >= max(_camp_raid_store(mil), COLONY_CRUSADE_COST)):
+                s.colonies[c, C_STORE] -= COLONY_CRUSADE_COST
+                s.colonies[c, C_RAID] = float(COLONY_CRUSADE_TICKS)
             if settlers[c] < max_set and s.colonies[c, C_STORE] >= COLONY_SETTLER_COST:
                 if _spawn_human(s, c, SETTLER, cy, cx):
                     s.colonies[c, C_STORE] -= COLONY_SETTLER_COST

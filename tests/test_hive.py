@@ -1738,6 +1738,7 @@ def test_warband_crusade_core_siege_and_collapse():
     s.clock[w.TICK] = 20  # trigger crusade launch on % 20 == 0
     w._colonies_live(s)
     assert s.colonies[0, w.C_RAID] == w.COLONY_CRUSADE_TICKS
+    assert s.colonies[0, w.C_STORE] < 12.0 - w.COLONY_CRUSADE_COST + 0.05
 
     # A soldier breaches right up to the Core, loots food, smashes eggs, and collapses the Core when HP hits 0.
     sol = next(i for i in range(w.MAX_CRITTERS) if s.c_kind[i] == w.SOLDIER)
@@ -1755,15 +1756,15 @@ def test_warband_crusade_core_siege_and_collapse():
         w._soldier_act(s, sol, r, d)
     assert s.n_hp[0] < w.CORE_HP and s.store[0] < 5.0
 
-    # Bring Core to brink of collapse -> final blow wipes pantry, crushes eggs, shocks nearby drones, ends crusade.
+    # Bring Core to brink of collapse -> final blow wipes pantry, crushes eggs, shocks nearby drones, puts camp on cooldown.
     s.n_hp[0] = 0.1
     s.store[0] = 4.0
     r.fill(0.0)
     for _ in range(10):
         w._soldier_act(s, sol, r, d)
-        if s.colonies[0, w.C_RAID] == 0.0:
+        if s.colonies[0, w.C_RAID] < 0.0:
             break
-    assert s.colonies[0, w.C_RAID] == 0.0
+    assert s.colonies[0, w.C_RAID] == -float(w.COLONY_CRUSADE_COOLDOWN)
     assert s.store[0] == 0.0
     assert s.e_alive.sum() == 0
     assert s.n_hp[0] == pytest.approx(0.20 * w.CORE_HP)
