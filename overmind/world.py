@@ -84,7 +84,7 @@ CEREBRATE_RADIUS = 32  # tiles of sharp local tactical aura around each grown Ce
 LEDGER = 4096
 JUDGE_TICKS = 500  # how much of a drone's life counts
 LIFE_VALUE = 1.0  # living through all of it repays a worker's egg
-KILL_VALUE = (0.0, 0.5, 3.5, 8.0, 6.5, 1.6, 2.4, 5.0)  # none, grazer, stalker, guardian, behemoth, settler, soldier, camp
+KILL_VALUE = (0.0, 0.5, 3.5, 8.0, 6.5, 2.2, 4.5, 9.0)  # none, grazer, stalker, guardian, behemoth, settler, soldier, camp
 OUTPOST_SHARE = 0.55  # a Cerebrate's share of food dropped off there
 OUTPOST_COMBAT_SHARE = 0.35  # a Cerebrate's share of combat/guard value earned by its own brood
 OUTPOST_JUDGE_TICKS = 1200  # productive life after gestation, including a seasonal change
@@ -1021,8 +1021,8 @@ def _unlocked(s, kind):
 
 
 @njit(cache=True, nogil=True)
-def lay_options(s, seen, region):
-    """Which regions the Overmind could lay each kind of egg in: visible, open and affordable."""
+def lay_options_for(s, seen, region, costs):
+    """Which regions the Overmind could lay each kind of egg in using per-region base costs."""
     n = SIZE // region
     out = np.zeros((N_BROODS, n, n), np.bool_)
     if s.e_alive.sum() > MAX_EGGS - CLUTCH - SPORE_FLOOR:  # leave slots for emergency eggs
@@ -1041,10 +1041,21 @@ def lay_options(s, seen, region):
             if not room:
                 continue
             cy, cx = ry * region + region // 2, rx * region + region // 2
+            dist = nearest_node(s, cy, cx)[1]
             for k in range(N_BROODS):
-                if unlocked[k] and s.store[0] >= egg_cost(s, k, cy, cx):
-                    out[k, ry, rx] = k != OUTPOST or nearest_node(s, cy, cx)[1] >= OUTPOST_SPACING
+                if unlocked[k] and s.store[0] >= costs[k, ry, rx] * (1 + DISTANCE_COST * dist):
+                    out[k, ry, rx] = k != OUTPOST or dist >= OUTPOST_SPACING
     return out
+
+
+@njit(cache=True, nogil=True)
+def lay_options(s, seen, region):
+    """Which regions the Overmind could lay each kind of egg in: visible, open and affordable."""
+    n = SIZE // region
+    costs = np.empty((N_BROODS, n, n), np.float32)
+    for k in range(N_BROODS):
+        costs[k, :, :] = trait_egg_cost(k, DEFAULT_TRAIT, DEFAULT_TRAIT, DEFAULT_TRAIT, DEFAULT_TRAIT)
+    return lay_options_for(s, seen, region, costs)
 
 
 @njit(cache=True)
@@ -1270,6 +1281,43 @@ def _palisade(s, cy, cx, build):
 
 
 @njit(cache=True)
+def _orphan_colony(s, c):
+    """Sever all settlers and soldiers from a dead/replaced camp so they can never re-attach to slot c."""
+    for i in range(MAX_CRITTERS):
+        k = s.c_kind[i]
+        if (k == SETTLER or k == SOLDIER) and s.c_home[i] == c:
+            s.c_home[i] = -1
+
+
+def sanitize_colonies(s):
+    """Clean up pre-fix glitched excess settlers/soldiers bound to reused colony slots on load."""
+    removed = 0
+    for i in range(MAX_CRITTERS):
+        k = int(s.c_kind[i])
+        if k == SETTLER or k == SOLDIER:
+            c = int(s.c_home[i])
+            if not (0 <= c < MAX_COLONIES and s.colonies[c, C_ALIVE] > 0):
+                s.c_home[i] = -1
+    for c in range(MAX_COLONIES):
+        if s.colonies[c, C_ALIVE] <= 0:
+            continue
+        cy, cx = float(s.colonies[c, C_Y]), float(s.colonies[c, C_X])
+        mil = float(s.colonies[c, C_GENE + H_MILITANCY])
+        for kind, cap in ((SETTLER, _camp_max_settlers(mil)), (SOLDIER, _camp_max_soldiers(mil))):
+            members = [i for i in range(MAX_CRITTERS) if s.c_kind[i] == kind and s.c_home[i] == c]
+            if len(members) > cap:
+                members.sort(key=lambda i: (float(s.c_y[i]) - cy) ** 2 + (float(s.c_x[i]) - cx) ** 2)
+                for i in members[cap:]:
+                    y, x = int(s.c_y[i]), int(s.c_x[i])
+                    if s.occ[y, x] == -(i + 1):
+                        s.occ[y, x] = 0
+                    s.c_kind[i] = NONE
+                    s.c_home[i] = -1
+                    removed += 1
+    return removed
+
+
+@njit(cache=True)
 def kill_critter(s, i):
     kind, y, x = s.c_kind[i], s.c_y[i], s.c_x[i]
     s.occ[y, x] = 0
@@ -1281,6 +1329,7 @@ def kill_critter(s, i):
             drop += s.colonies[c, C_STORE] * COLONY_PLUNDER_SCALE
             _palisade(s, int(s.colonies[c, C_Y]), int(s.colonies[c, C_X]), False)
             s.colonies[c, :] = 0.0
+            _orphan_colony(s, c)
     _drop_meat(s, y, x, drop)
     s.c_kind[i] = NONE
 
@@ -1853,7 +1902,7 @@ def _camp_max_soldiers(militancy):
 
 @njit(cache=True)
 def _camp_raid_store(militancy):
-    return 13.0 - 6.0 * militancy
+    return 8.5 - 4.0 * militancy
 
 
 @njit(cache=True)
@@ -1878,7 +1927,7 @@ def _camp_soldier_hp(fortify):
 
 @njit(cache=True)
 def _camp_soldier_speed(fortify):
-    return 1.12 - 0.24 * fortify
+    return 1.18 - 0.20 * fortify
 
 
 @njit(cache=True)
@@ -2094,6 +2143,7 @@ def found_colony_with_genome(s, cy, cx, genes, gen):
     s.colonies[slot, C_OFFSPRING] = 0.0
     s.colonies[slot, C_GEN] = gen
     _palisade(s, cy, cx, True)
+    _orphan_colony(s, slot)
     start_settlers = min(2, _camp_max_settlers(genes[H_MILITANCY]))
     for _ in range(start_settlers):
         _spawn_human(s, slot, SETTLER, cy, cx)
@@ -2214,8 +2264,49 @@ def _settler_act(s, i):
 
 
 @njit(cache=True)
+def _soldier_strike(s, i, y, x, dmg, reward, done):
+    """Attempt an adjacent strike on a drone (preferring intercepting Fighters) or Cerebrate."""
+    best_u, best_is_f = -1, False
+    for yy in range(max(0, y - 1), min(SIZE, y + 2)):
+        for xx in range(max(0, x - 1), min(SIZE, x + 2)):
+            o = s.occ[yy, xx]
+            if o > 0 and not _near_core(s, yy, xx, SANCTUARY):
+                u = o - 1
+                is_f = s.u_kind[u] == FIGHTER
+                if best_u < 0 or (is_f and not best_is_f):
+                    best_u, best_is_f = u, is_f
+    outpost_hit = -1
+    for n in range(1, MAX_NODES):
+        if s.n_alive[n] and max(abs(s.n_y[n] - y), abs(s.n_x[n] - x)) <= 1:
+            outpost_hit = n
+            break
+    if best_u >= 0 and best_is_f:
+        # An intercepting Fighter shields workers/Cerebrates and earns real guard credit.
+        reward[best_u] += REWARD_GUARD
+        if s.u_age[best_u] <= JUDGE_TICKS:
+            _credit(s, s.u_brood[best_u], GUARD_VALUE)
+        owner = s.u_owner[best_u]
+        if owner > 0 and s.n_alive[owner] and s.n_age[owner] <= OUTPOST_JUDGE_TICKS:
+            _credit(s, s.n_brood[owner], OUTPOST_COMBAT_SHARE * GUARD_VALUE)
+        if np.random.random() < SOLDIER_HIT_CHANCE:
+            _bite_drone(s, i, best_u, dmg, reward, done)
+        return True
+    if outpost_hit >= 0:
+        if np.random.random() < SOLDIER_HIT_CHANCE:
+            s.n_hp[outpost_hit] -= dmg
+            if s.n_hp[outpost_hit] <= 0:
+                _lose_outpost(s, outpost_hit)
+        return True
+    if best_u >= 0:
+        if np.random.random() < SOLDIER_HIT_CHANCE:
+            _bite_drone(s, i, best_u, dmg, reward, done)
+        return True
+    return False
+
+
+@njit(cache=True)
 def _soldier_act(s, i, reward, done):
-    """Patrols the camp, rallies to alarms, and occasionally joins a raiding party."""
+    """Patrols the camp, hunts nearby drones/Cerebrates, rallies to alarms, and raids Swarm outposts."""
     y, x, c = s.c_y[i], s.c_x[i], s.c_home[i]
     camp_alive = 0 <= c < MAX_COLONIES and s.colonies[c, C_ALIVE] > 0
     cy, cx = (int(s.colonies[c, C_Y]), int(s.colonies[c, C_X])) if camp_alive else (y, x)
@@ -2227,71 +2318,74 @@ def _soldier_act(s, i, reward, done):
     raid_store = _camp_raid_store(mil)
     night = is_night(s)
     can_raid_now = (not night) or (noc >= 0.60)
-    raider = camp_alive and can_raid_now and s.c_bold[i] > 0.62 and s.colonies[c, C_STORE] >= raid_store and s.colonies[c, C_ALARM] <= 0
+    raider = camp_alive and can_raid_now and s.c_bold[i] > 0.42 and s.colonies[c, C_STORE] >= raid_store and s.colonies[c, C_ALARM] <= 0
 
-    # Find nearest drone target within vision (diurnal strains lose night vision; night-watch keeps it).
-    target, best = -1, 99
+    if _soldier_strike(s, i, y, x, dmg, reward, done):
+        s.c_acc[i] = min(s.c_acc[i], 0.99)
+        return
+
     night_pen = int(round(2.0 * (1.0 - noc))) if night else 0
     r = max(3, int(s.c_vision[i]) - night_pen)
-    for yy in range(max(0, y - r), min(SIZE, y + r + 1)):
-        for xx in range(max(0, x - r), min(SIZE, x + r + 1)):
-            o = s.occ[yy, xx]
-            if o > 0 and not _near_core(s, yy, xx, SANCTUARY):
-                if camp_alive and not raider and max(abs(yy - cy), abs(xx - cx)) > leash:
-                    continue
-                d = max(abs(yy - y), abs(xx - x))
-                if d < best:
-                    target, best = o - 1, d
-    # Check adjacent hive outpost to raid.
-    outpost_hit = -1
-    for n in range(1, MAX_NODES):
-        if s.n_alive[n] and max(abs(s.n_y[n] - y), abs(s.n_x[n] - x)) <= 1:
-            outpost_hit = n
-            break
-
-    if target >= 0 and best <= 1:
-        if np.random.random() < SOLDIER_HIT_CHANCE:
-            _bite_drone(s, i, target, dmg, reward, done)
-        return
-    if outpost_hit >= 0:
-        if np.random.random() < SOLDIER_HIT_CHANCE:
-            s.n_hp[outpost_hit] -= dmg
-            if s.n_hp[outpost_hit] <= 0:
-                _lose_outpost(s, outpost_hit)
-        return
-
-    s.c_acc[i] += s.c_speed[i]
-    if s.c_acc[i] < 1:
-        return
-    s.c_acc[i] -= 1
-    if target >= 0:
-        _approach(s, i, s.u_y[target], s.u_x[target])
-    elif camp_alive and s.colonies[c, C_ALARM] > 0:
-        # Rally to camp alarm!
-        _approach(s, i, int(s.colonies[c, C_AY]), int(s.colonies[c, C_AX]))
-    elif raider:
-        # Raid nearest outpost if one exists, otherwise push toward outer hive edge.
-        ry, rx = s.core[0], s.core[1]
-        best_nd = 1e9
+    s.c_acc[i] = min(2.0, s.c_acc[i] + s.c_speed[i])
+    while s.c_acc[i] >= 1.0:
+        s.c_acc[i] -= 1.0
+        y, x = s.c_y[i], s.c_x[i]
+        # Scan nearest drone within vision (patrollers stay within leash; raiders hunt freely).
+        target, best = -1, 99
+        for yy in range(max(0, y - r), min(SIZE, y + r + 1)):
+            for xx in range(max(0, x - r), min(SIZE, x + r + 1)):
+                o = s.occ[yy, xx]
+                if o > 0 and not _near_core(s, yy, xx, SANCTUARY):
+                    if camp_alive and not raider and max(abs(yy - cy), abs(xx - cx)) > leash:
+                        continue
+                    d = max(abs(yy - y), abs(xx - x))
+                    if d < best:
+                        target, best = o - 1, d
+        # Scan nearest visible Cerebrate (patrollers also sally out against Cerebrates inside camp leash).
+        node_seen, node_dist = -1, 99
         for n in range(1, MAX_NODES):
             if s.n_alive[n]:
-                d = abs(s.n_y[n] - y) + abs(s.n_x[n] - x)
-                if d < best_nd:
-                    best_nd, ry, rx = d, s.n_y[n], s.n_x[n]
-        if max(abs(y - s.core[0]), abs(x - s.core[1])) > SANCTUARY + 3:
-            _approach(s, i, ry, rx)
+                ny, nx = s.n_y[n], s.n_x[n]
+                d = max(abs(ny - y), abs(nx - x))
+                in_sight = d <= r + (4 if raider else 0)
+                in_leash = (not camp_alive) or raider or max(abs(ny - cy), abs(nx - cx)) <= leash
+                if in_sight and in_leash and d < node_dist:
+                    node_seen, node_dist = n, d
+
+        if node_seen >= 0 and (raider or target < 0 or node_dist <= best + 1) and not (target >= 0 and best <= 2):
+            _approach(s, i, s.n_y[node_seen], s.n_x[node_seen])
+        elif target >= 0 and (not raider or best <= 4 or node_seen < 0):
+            _approach(s, i, s.u_y[target], s.u_x[target])
+        elif camp_alive and s.colonies[c, C_ALARM] > 0:
+            _approach(s, i, int(s.colonies[c, C_AY]), int(s.colonies[c, C_AX]))
+        elif raider:
+            # March on the nearest Cerebrate; if none exist, push toward outer Hive worker lines.
+            ry, rx = s.core[0], s.core[1]
+            best_nd = 1e9
+            for n in range(1, MAX_NODES):
+                if s.n_alive[n]:
+                    d = abs(s.n_y[n] - y) + abs(s.n_x[n] - x)
+                    if d < best_nd:
+                        best_nd, ry, rx = d, s.n_y[n], s.n_x[n]
+            if best_nd < 1e8 or max(abs(y - s.core[0]), abs(x - s.core[1])) > SANCTUARY + 3:
+                _approach(s, i, ry, rx)
+            else:
+                _wander(s, i)
+        elif camp_alive:
+            dist = max(abs(y - cy), abs(x - cx))
+            if dist > 7:
+                _approach(s, i, cy, cx)
+            elif dist < 4:
+                _approach(s, i, y + (y - cy), x + (x - cx))
+            else:
+                _wander(s, i)
         else:
             _wander(s, i)
-    elif camp_alive:
-        dist = max(abs(y - cy), abs(x - cx))
-        if dist > 7:
-            _approach(s, i, cy, cx)
-        elif dist < 4:
-            _approach(s, i, y + (y - cy), x + (x - cx))
-        else:
-            _wander(s, i)
-    else:
-        _wander(s, i)
+
+        # Sprint tackle: if a step closes into melee range, strike immediately and stop moving.
+        if _soldier_strike(s, i, s.c_y[i], s.c_x[i], dmg, reward, done):
+            s.c_acc[i] = min(s.c_acc[i], 0.99)
+            break
 
 
 @njit(cache=True)
@@ -2318,6 +2412,7 @@ def _colonies_live(s):
             else:
                 # Camp was cleared externally (e.g. empty_field / smite); sync state cleanly.
                 s.colonies[c, :] = 0.0
+                _orphan_colony(s, c)
     for c in range(MAX_COLONIES):
         if s.colonies[c, C_ALIVE] == 0:
             continue
@@ -2343,6 +2438,7 @@ def _colonies_live(s):
                 _record_colony_fitness(s, c)
                 _palisade(s, cy, cx, False)
                 s.colonies[c, :] = 0.0
+                _orphan_colony(s, c)
                 s.occ[cy, cx] = 0
                 s.c_kind[ci] = NONE
                 active -= 1

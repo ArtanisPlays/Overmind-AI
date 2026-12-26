@@ -68,10 +68,13 @@ class Trial(Hive):
                            self.all_signals, self.reward, self.done))
 
     def _lay(self, laying, seen):
-        # lay_options checks the default design before a custom genome is drawn.
-        # Even the cheapest location is unavailable below this store level.
-        minimum = w.trait_egg_cost(w.WORKER, *([w.DEFAULT_TRAIT] * w.N_TRAITS))
-        self.below_cost += [s.store[0] < minimum for s in self.worlds]
+        # lay_options_for checks the Overmind's actual designed genome costs per region.
+        if self.overmind_on:
+            costs = self._designed_costs(laying[4])
+            self.below_cost += [s.store[0] < float(costs[k, w.WORKER].min()) for k, s in enumerate(self.worlds)]
+        else:
+            minimum = w.trait_egg_cost(w.WORKER, *([w.DEFAULT_TRAIT] * w.N_TRAITS))
+            self.below_cost += [s.store[0] < minimum for s in self.worlds]
         self.thought_count += 1
         super()._lay(laying, seen)
 

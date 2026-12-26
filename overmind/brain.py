@@ -1085,12 +1085,32 @@ class Hive:
 
     # --- laying eggs ---------------------------------------------------------
 
+    @staticmethod
+    def _designed_costs(trait_mu):
+        """Per-region base egg costs (n, N_BROODS, REGIONS, REGIONS) for the Overmind's designed genomes."""
+        t = trait_mu.sigmoid().view(-1, REGIONS, REGIONS, 2, w.N_TRAITS)
+        weights = torch.tensor([0.55, 0.50, 0.45, 0.25], device=t.device, dtype=t.dtype)
+        load = (t.pow(1.6) * weights).sum(-1)
+        synergy = 0.12 * t.sum(-1).square()
+        out = torch.empty((t.shape[0], w.N_BROODS, REGIONS, REGIONS), device=t.device, dtype=torch.float32)
+        out[:, w.WORKER] = w.BASE_EGG_COST[w.WORKER] + load[..., 0] + synergy[..., 0]
+        out[:, w.FIGHTER] = w.BASE_EGG_COST[w.FIGHTER] + load[..., 1] + synergy[..., 1]
+        out[:, w.OUTPOST] = w.BASE_EGG_COST[w.OUTPOST]
+        return out.detach().cpu().numpy()
+
     def _lay(self, laying, seen):
         n = len(seen)
         worlds = self.worlds[:n]
         for s in worlds:
             s.reserve[0] = w.BROOD_RESERVE if self.overmind_on else w.RESERVE
-        if n == 1:
+        if self.overmind_on:
+            costs = self._designed_costs(laying[4])
+            if n == 1:
+                options = w.lay_options_for(worlds[0], seen[0], REGION, costs[0])[None]
+            else:
+                options = np.stack(list(self.pool.map(
+                    lambda s, eyes, c: w.lay_options_for(s, eyes, REGION, c), worlds, seen, costs)))
+        elif n == 1:
             options = w.lay_options(worlds[0], seen[0], REGION)[None]
         else:
             options = np.stack(list(self.pool.map(lambda s, eyes: w.lay_options(s, eyes, REGION), worlds, seen)))
@@ -1773,6 +1793,7 @@ class Hive:
                     s.n_pull.fill(0.0)
                     s.n_acc.fill(0.0)
                     s.n_moving.fill(False)
+                w.sanitize_colonies(s)
                 w.update_weather(s)
             if pre_v15:
                 self.last_losses[:n] = np.stack([s.losses for s in self.worlds[:n]])

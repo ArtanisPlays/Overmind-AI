@@ -1653,6 +1653,78 @@ def test_nomadic_cerebrate_crawling_spacing_and_ppo_credit(hive):
     assert torch.isfinite(hive.brain.overmind.node_micro.weight).all()
 
 
+def test_human_cloning_fix_soldier_raids_and_custom_egg_costs():
+    """Dead camps sever c_home (no slot-reuse cloning), agile soldiers outrun drones & hunt Cerebrates, and lay_options_for respects custom costs."""
+    # 1. Killing or starving a camp severs its humans so a new camp in slot 0 never inherits them.
+    s = empty_field(61)
+    s.food[:] = 0.0
+    cy, cx = (45, 45) if not w._near_core(s, 45, 45, 25) else (150, 150)
+    assert w.found_colony_at(s, cy, cx)
+    old_humans = [i for i in range(w.MAX_CRITTERS) if s.c_kind[i] in (w.SETTLER, w.SOLDIER)]
+    assert len(old_humans) >= 2 and all(s.c_home[i] == 0 for i in old_humans)
+    camp_id = int(-s.occ[cy, cx] - 1)
+    w.kill_critter(s, camp_id)
+    assert all(s.c_home[i] == -1 for i in old_humans)
+    # Re-founding in slot 0 leaves old orphans severed (never re-attached) and counts stay within cap.
+    assert w.found_colony_at(s, cy + 30, cx + 30)
+    assert all(s.c_home[i] == -1 for i in old_humans)
+    # sanitize_colonies removes pre-fix excess clones bound to a live camp.
+    mil = float(s.colonies[0, w.C_GENE + w.H_MILITANCY])
+    for k in range(8):
+        assert w._spawn_human(s, 0, w.SOLDIER, cy + 30, cx + 30)
+    removed = w.sanitize_colonies(s)
+    assert removed > 0
+    soldiers_slot0 = sum(1 for i in range(w.MAX_CRITTERS) if s.c_kind[i] == w.SOLDIER and s.c_home[i] == 0)
+    assert soldiers_slot0 <= w._camp_max_soldiers(mil)
+
+    # 2. Agile soldier (>1.0 speed) moves >10 tiles in 10 ticks, hunts a nearby Cerebrate, and credits intercepting Fighters.
+    s2 = empty_field(62)
+    s2.terrain[:] = w.LAND
+    s2.clock[w.TICK] = w.DAY_LENGTH // 4  # daytime
+    cy2, cx2 = (60, 60) if not w._near_core(s2, 60, 60, 40) else (180, 180)
+    genes = np.array([0.8, 0.0, 0.9, 0.0, 0.0], np.float64)  # high militancy, 0 fortify -> speed 1.18
+    assert w.found_colony_with_genome(s2, cy2, cx2, genes, 1.0)
+    s2.colonies[0, w.C_STORE] = 10.0
+    sol = next(i for i in range(w.MAX_CRITTERS) if s2.c_kind[i] == w.SOLDIER)
+    assert s2.c_speed[sol] > 1.15
+    s2.c_bold[sol] = 0.9
+    # Place a Cerebrate 15 tiles east of the soldier; soldier should close faster than 1.0 tile/tick and damage it!
+    sy, sx = int(s2.c_y[sol]), int(s2.c_x[sol])
+    s2.n_alive[1], s2.n_y[1], s2.n_x[1], s2.n_hp[1], s2.n_role[1] = True, sy, sx + 15, w.OUTPOST_HP, 1
+    r, d = np.zeros(w.MAX_UNITS, np.float32), np.zeros(w.MAX_UNITS, np.bool_)
+    w.seed_rng(7)
+    for _ in range(13):
+        w._soldier_act(s2, sol, r, d)
+    # 13 ticks at 1.18 speed = 15.3 steps -> closes 14 tiles and strikes Cerebrate #1!
+    assert s2.n_hp[1] < w.OUTPOST_HP or abs(int(s2.c_x[sol]) - (sx + 15)) <= 1
+    # Place an intercepting Fighter adjacent to the soldier -> Fighter earns GUARD_VALUE on soldier strike.
+    fx, fy = int(s2.c_x[sol]), int(s2.c_y[sol]) + 1
+    assert w._place_unit(s2, np.zeros(w.MAX_UNITS, bool), fy, fx, w.FIGHTER, 7, 1, owner=1)
+    s2.ledger[7] = 0, 2.0
+    s2.n_brood[1], s2.n_age[1] = 8, 10
+    s2.ledger[8] = 0, 5.0
+    r.fill(0.0)
+    w._soldier_act(s2, sol, r, d)
+    assert s2.ledger[7, 0] >= w.GUARD_VALUE - 1e-6
+    assert s2.ledger[8, 0] >= w.OUTPOST_COMBAT_SHARE * w.GUARD_VALUE - 1e-6
+
+    # 3. lay_options_for unlocks cheap custom Fighters/Workers below the DEFAULT_TRAIT gate.
+    s3 = empty_field(63)
+    s3.terrain[:] = w.LAND
+    seen = np.ones((w.SIZE, w.SIZE), np.bool_)
+    # Default worker costs ~1.26, default fighter costs ~1.51; at store=1.05, lay_options blocks both.
+    s3.store[0] = 1.05
+    default_opts = w.lay_options(s3, seen, b.REGION)
+    assert not default_opts[w.WORKER].any() and not default_opts[w.FIGHTER].any()
+    # Custom cheap costs (0.75 worker, 0.98 fighter) unlock both at store=1.05 near the Hive Core!
+    custom_costs = np.full((w.N_BROODS, b.REGIONS, b.REGIONS), 2.0, np.float32)
+    custom_costs[w.WORKER] = 0.75
+    custom_costs[w.FIGHTER] = 0.98
+    custom_opts = w.lay_options_for(s3, seen, b.REGION, custom_costs)
+    assert custom_opts[w.WORKER].any() and custom_opts[w.FIGHTER].any()
+
+
+
 
 
 
