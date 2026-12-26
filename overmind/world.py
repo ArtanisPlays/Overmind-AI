@@ -71,7 +71,11 @@ CROWDING = 0.15  # each egg this close slows hatching by 15%
 # --- cerebrates (outposts) ----------------------------------------------------
 MAX_NODES = 10  # slot 0 is the Overmind itself; slots 1..9 are grown Cerebrates
 OUTPOST_HP = 7.5
-OUTPOST_UPKEEP = 0.004  # stored food per tick; an unpaid Cerebrate withers
+OUTPOST_UPKEEP = 0.004  # stored food per tick while rooted; an unpaid Cerebrate withers
+CEREBRATE_MOVE_UPKEEP = 0.012  # 3x upkeep while uprooted & crawling (and HP regen pauses)
+CEREBRATE_SPEED = 0.08  # tiles/tick at full pull (~1 tile every 12-13 ticks)
+CEREBRATE_DEADZONE = 0.25  # pull below this keeps the Cerebrate rooted
+CEREBRATE_MIN_SEP = 18  # minimum tile spacing between migrating nodes
 OUTPOST_SPACING = 32
 OUTPOST_HIVE_SIZE = 48
 CEREBRATE_RADIUS = 32  # tiles of sharp local tactical aura around each grown Cerebrate
@@ -302,7 +306,8 @@ N_SENSES = CAN_GATHER + 1
 STRAIN = N_SENSES + 7  # routing only (never seen by drone or teacher): brood channel 0..STRAINS-1
 LINK = STRAIN + 1  # 1.0 if linked to Core or a living Cerebrate, 0.0 if Feral
 CEREB_AURA = LINK + 1  # 0.0 for Core/Feral; smooth [0, 1] inside own Cerebrate's tactical aura
-N_STATS = CEREB_AURA + 1
+OWNER = CEREB_AURA + 1  # owning node slot (0 = Core, 1..MAX_NODES-1 = Cerebrate, -1 = Feral)
+N_STATS = OWNER + 1
 PADDED = SIZE + 2 * VIEW
 
 
@@ -361,6 +366,9 @@ class State(NamedTuple):
     n_age: np.ndarray
     n_role: np.ndarray  # 0 for Core, 1..CEREBRATE_BROODS for grown Cerebrates
     n_inflow: np.ndarray  # recent food actually deposited, fading over a few hundred ticks
+    n_pull: np.ndarray  # (MAX_NODES, 2) Overmind migration vector (dy, dx) for crawling Cerebrates
+    n_acc: np.ndarray  # sub-tile crawl accumulator per Cerebrate
+    n_moving: np.ndarray  # whether each Cerebrate is currently uprooted and crawling
     store: np.ndarray
     reserve: np.ndarray
     delivered: np.ndarray  # stored food, after clipping at pantry capacity
@@ -539,6 +547,9 @@ def new_world(seed=0):
         n_age=nodes(np.int64),
         n_role=nodes(np.int64),
         n_inflow=nodes(np.float64),
+        n_pull=np.zeros((MAX_NODES, 2), np.float32),
+        n_acc=nodes(np.float32),
+        n_moving=nodes(np.bool_),
         store=np.array([START_STORE], np.float64),
         reserve=np.array([BROOD_RESERVE], np.float64),
         delivered=np.zeros(1, np.float64),
@@ -1109,6 +1120,8 @@ def _brood_lives(s, acted):
                     s.n_brood[n], s.n_age[n] = s.e_brood[i], 0
                     s.n_role[n] = max(1, min(CEREBRATE_BROODS, s.e_strain[i] if s.e_strain[i] > 0 else 1))
                     s.n_inflow[n] = 0
+                    s.n_pull[n, 0], s.n_pull[n, 1] = 0.0, 0.0
+                    s.n_acc[n], s.n_moving[n] = 0.0, False
                     s.counters[FOUNDED_OUTPOSTS] += 1
                     _event(s, FOUNDED, 0, 0, y, x, y, x)
                     break
@@ -1147,6 +1160,8 @@ def living_broods(s):
 def _lose_outpost(s, n):
     s.n_alive[n] = False
     s.n_role[n] = 0
+    s.n_pull[n, 0], s.n_pull[n, 1] = 0.0, 0.0
+    s.n_acc[n], s.n_moving[n] = 0.0, False
     # True Zerg brood failure: losing a Cerebrate severs its entire brood into Feral drones.
     for i in range(MAX_UNITS):
         if s.u_alive[i] and s.u_owner[i] == n:
@@ -1159,6 +1174,37 @@ def _lose_outpost(s, n):
 
 
 @njit(cache=True)
+def _step_cerebrate(s, n, py, px):
+    """Attempt one 8-neighbor crawl step along (py, px), respecting terrain and node spacing."""
+    y, x = s.n_y[n], s.n_x[n]
+    best_score, by, bx = 0.15, y, x
+    for dy in (-1, 0, 1):
+        for dx in (-1, 0, 1):
+            if dy == 0 and dx == 0:
+                continue
+            ty, tx = y + dy, x + dx
+            if not _inside(ty, tx) or s.terrain[ty, tx] != LAND:
+                continue
+            blocked = False
+            for other in range(MAX_NODES):
+                if other != n and s.n_alive[other]:
+                    cur_d = np.hypot(s.n_y[other] - y, s.n_x[other] - x)
+                    new_d = np.hypot(s.n_y[other] - ty, s.n_x[other] - tx)
+                    if new_d < CEREBRATE_MIN_SEP and new_d < cur_d + 1e-6:
+                        blocked = True
+                        break
+            if blocked:
+                continue
+            score = (dy * py + dx * px) / np.hypot(float(dy), float(dx))
+            if score > best_score:
+                best_score, by, bx = score, ty, tx
+    if by != y or bx != x:
+        s.n_y[n], s.n_x[n] = by, bx
+        return True
+    return False
+
+
+@njit(cache=True)
 def _outposts_live(s):
     s.n_inflow[0] *= 0.995
     for n in range(1, MAX_NODES):
@@ -1166,13 +1212,27 @@ def _outposts_live(s):
             continue
         s.n_age[n] += 1
         s.n_inflow[n] *= 0.995
-        if s.store[0] >= OUTPOST_UPKEEP:
-            s.store[0] -= OUTPOST_UPKEEP
+        py, px = float(s.n_pull[n, 0]), float(s.n_pull[n, 1])
+        mag = np.hypot(py, px)
+        if mag >= CEREBRATE_DEADZONE and s.store[0] >= CEREBRATE_MOVE_UPKEEP:
+            s.n_moving[n] = True
+            s.store[0] -= CEREBRATE_MOVE_UPKEEP
             if s.n_age[n] <= OUTPOST_JUDGE_TICKS:
-                s.ledger[s.n_brood[n], 1] += OUTPOST_UPKEEP
-            s.n_hp[n] = min(OUTPOST_HP, s.n_hp[n] + 0.01)
+                s.ledger[s.n_brood[n], 1] += CEREBRATE_MOVE_UPKEEP
+            s.n_acc[n] += CEREBRATE_SPEED * min(1.0, mag)
+            if s.n_acc[n] >= 1.0:
+                s.n_acc[n] -= 1.0
+                _step_cerebrate(s, n, py / mag, px / mag)
         else:
-            s.n_hp[n] -= 0.02
+            s.n_moving[n] = False
+            s.n_acc[n] = 0.0
+            if s.store[0] >= OUTPOST_UPKEEP:
+                s.store[0] -= OUTPOST_UPKEEP
+                if s.n_age[n] <= OUTPOST_JUDGE_TICKS:
+                    s.ledger[s.n_brood[n], 1] += OUTPOST_UPKEEP
+                s.n_hp[n] = min(OUTPOST_HP, s.n_hp[n] + 0.01)
+            else:
+                s.n_hp[n] -= 0.02
         if s.n_hp[n] <= 0:
             _lose_outpost(s, n)
 
@@ -2755,6 +2815,7 @@ def feel(s, stats):
             stats[i, CEREB_AURA] = min(1.0, max(0.0, (outer - cdist) / max(1.0, outer - inner)))
         else:
             stats[i, CEREB_AURA] = 0.0
+        stats[i, OWNER] = float(owner)
 
 
 # ---------------------------------------------------------------------------

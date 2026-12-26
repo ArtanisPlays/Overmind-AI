@@ -449,6 +449,17 @@ class Viewer:
                 cx_px = round((nx + 0.5 - left) * scale)
                 cy_px = round((ny + 0.5 - top) * scale)
                 pygame.draw.circle(self.screen, MINT, (cx_px, cy_px), max(6, round(w.CEREBRATE_RADIUS * scale)), 1)
+        if not self.clip:
+            for node in np.flatnonzero(s.n_alive[1:] & s.n_moving[1:]) + 1:
+                ny, nx = float(s.n_y[node]), float(s.n_x[node])
+                py, px = float(s.n_pull[node, 0]), float(s.n_pull[node, 1])
+                mag = float(np.hypot(py, px))
+                if mag >= w.CEREBRATE_DEADZONE:
+                    cx_px, cy_px = round((nx + 0.5 - left) * scale), round((ny + 0.5 - top) * scale)
+                    tx_px = round((nx + 0.5 + px / mag * 6.0 - left) * scale)
+                    ty_px = round((ny + 0.5 + py / mag * 6.0 - top) * scale)
+                    pygame.draw.circle(self.screen, GOLD, (cx_px, cy_px), max(5, round(1.8 * scale)), 2)
+                    pygame.draw.line(self.screen, GOLD, (cx_px, cy_px), (tx_px, ty_px), 2)
         put(s.core[:1], s.core[1:], "overmind")
         if scale >= 13 and (self.clip or self.overlay == 0):
             tiles = frame.details[y0:y1, x0:x1]
@@ -568,7 +579,7 @@ class Viewer:
         n = calls.shape[-1]
         side = w.SIZE / n
         calls = calls.reshape(-1, 2, n, n)
-        empty, fighter = calls[1:1 + w.STRAINS], calls[1 + w.STRAINS:]
+        empty, fighter = calls[1:1 + w.STRAINS], calls[1 + w.STRAINS:1 + 2 * w.STRAINS]
         shown = (empty.mean(0), calls[0], fighter.mean(0)) if k == 0 else (empty[k - 1], calls[0], fighter[k - 1])
         for i in np.flatnonzero(s.u_alive & ((k == 0) | (s.u_strain == k - 1))):
             color = FERAL_COLOR if s.u_owner[i] < 0 else MORPH_COLORS[s.u_kind[i] * w.STRAINS + s.u_strain[i]]
@@ -591,7 +602,7 @@ class Viewer:
             fn = fcalls.shape[-1]
             fside = w.SIZE / fn
             fcalls = fcalls.reshape(-1, 2, fn, fn)
-            fempty, ffighter = fcalls[1:1 + w.STRAINS], fcalls[1 + w.STRAINS:]
+            fempty, ffighter = fcalls[1:1 + w.STRAINS], fcalls[1 + w.STRAINS:1 + 2 * w.STRAINS]
             fshown = (fempty.mean(0), fcalls[0], ffighter.mean(0)) if k == 0 else (fempty[k - 1], fcalls[0], ffighter[k - 1])
             aura0 = self.hive.aura[0, 0].cpu().numpy()
             stride = 1 if self.zoom >= 1.8 else 2
@@ -734,10 +745,12 @@ class Viewer:
                 role = int(s.n_role[n])
                 banner = w.BROOD_LABELS[role] if 0 <= role < w.STRAINS else "Brood"
                 brood_pop = int(np.count_nonzero(s.u_alive & (s.u_owner == n)))
+                crawling = bool(s.n_moving[n])
+                upkeep = w.CEREBRATE_MOVE_UPKEEP if crawling else w.OUTPOST_UPKEEP
                 return [
                     f"Cerebrate #{n}   /   {banner}",
                     f"Brood {brood_pop} drones    Health {s.n_hp[n] / w.OUTPOST_HP:.0%}    Age {s.n_age[n]:,}t",
-                    f"Aura {w.CEREBRATE_RADIUS}t    Upkeep {w.OUTPOST_UPKEEP:.3f}/t    "
+                    f"{'Crawling' if crawling else 'Rooted'} ({upkeep:.3f}/t)    Aura {w.CEREBRATE_RADIUS}t    "
                     f"{'Active' if self.hive.cerebrates_on else 'Muted'}",
                     f"Recent deposits {s.n_inflow[n]:.1f}",
                 ]

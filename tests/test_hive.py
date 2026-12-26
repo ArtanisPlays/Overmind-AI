@@ -546,8 +546,11 @@ def test_v13_transfer_preserves_old_columns_and_staggers_overage_survivors(tmp_p
     data["version"] = 13
     del data["last_losses"]
     old = data["worlds"][0]
-    for key in ("u_max_age", "reserve", "n_inflow", "losses", "delivered", "u_owner", "e_owner", "n_role"):
+    for key in ("u_max_age", "reserve", "n_inflow", "losses", "delivered", "u_owner", "e_owner", "n_role",
+                "n_pull", "n_acc", "n_moving"):
         del old[key]
+    for key in ("overmind.node_appeal.weight", "overmind.node_split.weight", "overmind.node_micro.weight"):
+        del data["brain"][key]
     old["counters"] = old["counters"][:-1]
     keep_maps = [*range(w.STRAIN_CHANNEL + 2), *range(w.SIGHT_CHANNEL, w.AGE_CHANNEL)]
     for weights, key in ((data, "known"), (data["brain"], "overmind.embed.weight"),
@@ -1076,7 +1079,7 @@ def test_morph_split_is_zero_mean(hive):
     calls = raw[:, b.MOODS:].view(2, b.CALLS, 2, b.REGIONS, b.REGIONS)
     # With base appeal and micro_base = 0, brood splits sum to zero within workers and within fighters (TF32 tol)
     assert calls[:, 1:1 + w.STRAINS].mean(1).abs().max().item() < 2e-4
-    assert calls[:, 1 + w.STRAINS:].mean(1).abs().max().item() < 2e-4
+    assert calls[:, 1 + w.STRAINS:b.DRONE_CALLS].mean(1).abs().max().item() < 2e-4
 
 
 def test_superlinear_trait_costs_and_micro_residuals(hive):
@@ -1596,6 +1599,59 @@ def test_true_brood_cerebrates_feral_fallback_and_combat_credit(hive):
     # Reusing Cerebrate slot 1 later never re-attaches old feral drones.
     s.n_alive[1], s.n_role[1] = True, 3
     assert s.u_owner[1] == w.FERAL
+
+
+def test_nomadic_cerebrate_crawling_spacing_and_ppo_credit(hive):
+    """Cerebrates stay rooted below deadzone, crawl slowly on strong pull, respect spacing/water, and update node heads."""
+    s = hive.world
+    s.terrain[:] = w.LAND
+    s.u_alive[:] = False
+    s.occ[:] = s.c_kind[:] = 0
+    s.store[0] = 40.0
+    cy, cx = (60, 60) if not w._near_core(s, 60, 60, 50) else (180, 180)
+    s.n_alive[1], s.n_y[1], s.n_x[1], s.n_hp[1], s.n_role[1] = True, cy, cx, w.OUTPOST_HP - 1.0, 2
+
+    # Below deadzone -> rooted, regens HP, does not move.
+    s.n_pull[1] = (0.1, 0.0)
+    for _ in range(25):
+        w._outposts_live(s)
+    assert (s.n_y[1], s.n_x[1]) == (cy, cx) and not s.n_moving[1] and s.n_hp[1] > w.OUTPOST_HP - 1.0
+
+    # Strong eastward pull -> uproots, burns 3x upkeep, pauses HP regen, and creeps east.
+    hp_before = float(s.n_hp[1])
+    store_before = float(s.store[0])
+    s.n_pull[1] = (0.0, 1.0)
+    for _ in range(30):
+        w._outposts_live(s)
+    assert s.n_moving[1] and s.n_x[1] > cx and s.n_y[1] == cy
+    assert float(s.n_hp[1]) == pytest.approx(hp_before)
+    assert store_before - float(s.store[0]) == pytest.approx(30 * w.CEREBRATE_MOVE_UPKEEP, abs=1e-4)
+
+    # Blocked by water ahead and by another Cerebrate within CEREBRATE_MIN_SEP.
+    s.terrain[s.n_y[1] - 1:s.n_y[1] + 2, s.n_x[1] + 1] = w.WATER
+    x_wall = int(s.n_x[1])
+    for _ in range(30):
+        w._outposts_live(s)
+    assert int(s.n_x[1]) == x_wall
+    s.terrain[:] = w.LAND
+    s.n_alive[2], s.n_y[2], s.n_x[2], s.n_hp[2], s.n_role[2] = True, s.n_y[1], s.n_x[1] + w.CEREBRATE_MIN_SEP, w.OUTPOST_HP, 1
+    for _ in range(30):
+        w._outposts_live(s)
+    assert int(s.n_x[1]) == x_wall  # refuses to crowd closer than CEREBRATE_MIN_SEP
+
+    # End-to-end PPO rollout updates Overmind node_appeal / node_micro weights cleanly.
+    s.n_alive[2] = False
+    for dy, dx in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+        w._place_unit(s, np.zeros(w.MAX_UNITS, bool), int(s.n_y[1]) + dy, int(s.n_x[1]) + dx, w.WORKER, 0, 2, owner=1)
+    before = hive.brain.overmind.node_micro.weight.detach().clone()
+    hive.set_learning(True)
+    for _ in range(b.ROLLOUT + 20):
+        hive.tick()
+    while hive.lessons:
+        hive._learn_one()
+    assert not torch.allclose(hive.brain.overmind.node_micro.weight, before)
+    assert torch.isfinite(hive.brain.overmind.node_micro.weight).all()
+
 
 
 
