@@ -1466,8 +1466,8 @@ class Hive:
         self.sample = [
             torch.from_numpy(a[keep]).to(self.device) for a in (m.stats, m.pos, m.choice)
         ] + [a[self.sample_t, self.sample_u] for a in (m.logp, advantage, advantage + m.value)]
-        # Scale worlds per lesson with parallel world count so 8/12/16 worlds stay at ~4 Overmind updates/rollout.
-        per_lesson = max(WORLDS_PER_LESSON, len(self.worlds) // 4)
+        # Keep Overmind backward batch capped at 3 worlds so 6 GB GPUs never spill over PCIe under WDDM.
+        per_lesson = min(3, max(WORLDS_PER_LESSON, len(self.worlds) // 4))
         self.lessons = []
         self.settled_moods = None  # settled Overmind macro voice once Overmind lessons finish
         self.settled_c_moods = None  # settled Cerebrate local voice once Overmind lessons finish
@@ -1696,10 +1696,10 @@ class Hive:
                 if self.settled_moods is None:
                     with torch.no_grad():
                         n_w = len(self.worlds)
-                        if n_w > 4:
+                        if n_w > 3:
                             chunks = []
-                            for s_i in range(0, n_w, 4):
-                                e_i = min(n_w, s_i + 4)
+                            for s_i in range(0, n_w, 3):
+                                e_i = min(n_w, s_i + 3)
                                 rm, _, _ = self.brain.overmind(m.views[:, s_i:e_i], m.recall[s_i:e_i])
                                 chunks.append(rm.float().view(THOUGHTS, e_i - s_i, *rm.shape[1:]))
                             settled_macro = torch.cat(chunks, dim=1).flatten(0, 1)
