@@ -38,7 +38,7 @@ def test_trial_retains_forecaster_without_copying_worlds(tmp_path):
         assert 0 <= row["below_worker_cost"] <= 1
         assert row["egg_spend"] >= 0
         assert 0 <= row["delivered"] <= row["gathered"] + 1e-5
-        assert sum(q["drone_ticks"] for q in row["squads"].values()) == w.SPORE_FLOOR * 9
+        assert sum(q["drone_ticks"] for q in row["squads"].values()) == w.START_DRONES * 9
         assert sum(q["designed_ticks"] for q in row["squads"].values()) == 0
         assert sum(q["aged_out"] for q in row["squads"].values()) == row["old age"]
     control = evaluate(path, ticks=96, islands=[100], seed=5, reveal=True)

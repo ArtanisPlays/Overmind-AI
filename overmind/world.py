@@ -71,6 +71,9 @@ CROWDING = 0.15  # each egg this close slows hatching by 15%
 # --- cerebrates (outposts) ----------------------------------------------------
 MAX_NODES = 10  # slot 0 is the Overmind itself; slots 1..9 are grown Cerebrates
 OUTPOST_HP = 7.5
+CORE_HP = 25.0  # Hive Core health; raiders can siege, loot food, and collapse the Core
+CORE_REGEN = 0.015  # slow recovery when unattacked
+CORE_LOOT = 0.6  # stored food looted per raid blow on the Hive Core
 OUTPOST_UPKEEP = 0.004  # stored food per tick while rooted; an unpaid Cerebrate withers
 CEREBRATE_MOVE_UPKEEP = 0.012  # 3x upkeep while uprooted & crawling (and HP regen pauses)
 CEREBRATE_SPEED = 0.08  # tiles/tick at full pull (~1 tile every 12-13 ticks)
@@ -164,7 +167,9 @@ C_AGE = 12
 C_HARVESTED = 13
 C_OFFSPRING = 14
 C_GEN = 15
-COLONY_COLS = 16
+C_RAID = 16  # active coordinated warband crusade timer (ticks remaining)
+COLONY_COLS = 17
+COLONY_CRUSADE_TICKS = 450
 HUMAN_POOL_SIZE = 16
 POOL_FIT = H_TRAITS
 POOL_GEN = H_TRAITS + 1
@@ -175,8 +180,8 @@ HUMAN_MUTATION_STD = 0.11
 HUMAN_MILESTONE_TICKS = 1500
 HUMAN_POOL_DECAY = 0.94
 HUMAN_NICHE_RADIUS = 0.14  # L-inf gene radius for niche-crowding so one strain can't clone over all 16 slots
-COLONY_HIVE_SIZE = 82
-COLONY_DELIVERIES = 400
+COLONY_HIVE_SIZE = 64
+COLONY_DELIVERIES = 200
 COLONY_PATIENCE = 800
 COLONY_DISTANCE = 32
 COLONY_SPACING = 24
@@ -246,11 +251,13 @@ BEHEMOTH_REGEN = 0.06
 # --- arrivals --------------------------------------------------------------
 START_GRAZERS = 72
 ELBOW_ROOM = 16  # the Overmind settles anywhere fertile, with this many tiles around it mostly land
-SPORE_FLOOR = 64  # below this many drones and eggs, free emergency eggs appear
-SPORE_RADIUS = 5  # inside the sanctuary, so raiders can't farm the emergency eggs
+START_DRONES = 64  # initial bootstrap colony on a fresh continent
+SPORE_FLOOR = 16  # emergency survival floor: losing a war truly collapses the Hive to a tiny remnant
+SPORE_INTERVAL = 15  # slow emergency drip so survival spores can't replace real reproduction
+SPORE_RADIUS = 5  # near the Core
 SPORE_TICKS = 60
-STALKER_HIVE_SIZE = 90  # stalkers come once the hive holds this size...
-STALKER_DELIVERIES = 500  # ...has learned to feed itself...
+STALKER_HIVE_SIZE = 72  # stalkers come once the hive holds this size...
+STALKER_DELIVERIES = 250  # ...has learned to feed itself...
 STALKER_PATIENCE = 1000  # ...for this many ticks
 RETURN_TICKS = 2500  # an extinct species wanders back in after this long
 
@@ -569,7 +576,7 @@ def new_world(seed=0):
         challenge=np.array([MIGRATION], np.int64),
         weather=np.zeros((2, SIZE, SIZE), np.float32),
     )
-    s.n_alive[0], s.n_hp[0] = True, 1.0
+    s.n_alive[0], s.n_hp[0] = True, CORE_HP
     s.n_y[0], s.n_x[0] = core
     # Seed the mainland human gene pool with diverse founding archetypes covering the 5D trait space.
     for p in range(HUMAN_POOL_SIZE):
@@ -588,7 +595,7 @@ def new_world(seed=0):
     immigrate(s, GRAZER, START_GRAZERS)
     for h in range(HERDS):
         _found_herd(s, h)
-    _scatter_drones(s, SPORE_FLOOR)
+    _scatter_drones(s, START_DRONES)
     s.counters[:] = 0
     s.events[0, 0] = 0
     return s
@@ -674,7 +681,7 @@ def trait_pack_weight(kind, bite, shell):
 
 @njit(cache=True)
 def trait_upkeep(bite, shell, haul, sight):
-    return 0.0026 + 0.0018 * (bite ** 1.5) + 0.0018 * (shell ** 1.5) + 0.0010 * (haul ** 1.5) + 0.0008 * (sight ** 1.5)
+    return 0.0026 + 0.0018 * (bite ** 1.5) + 0.0018 * (shell ** 1.5) + 0.0010 * (haul ** 1.5) + 0.0003 * (sight ** 1.5)
 
 
 @njit(cache=True)
@@ -686,8 +693,8 @@ def trait_move_cost(bite, shell, haul):
 def trait_egg_cost(kind, bite, shell, haul, sight):
     if kind == OUTPOST:
         return BASE_EGG_COST[OUTPOST]
-    load = 0.55 * (bite ** 1.6) + 0.50 * (shell ** 1.6) + 0.45 * (haul ** 1.6) + 0.25 * (sight ** 1.6)
-    synergy = 0.12 * (bite + shell + haul + sight) ** 2
+    load = 0.55 * (bite ** 1.6) + 0.50 * (shell ** 1.6) + 0.45 * (haul ** 1.6) + 0.10 * (sight ** 1.6)
+    synergy = 0.12 * (bite + shell + haul) ** 2
     return BASE_EGG_COST[kind] + load + synergy
 
 
@@ -1218,6 +1225,8 @@ def _step_cerebrate(s, n, py, px):
 @njit(cache=True)
 def _outposts_live(s):
     s.n_inflow[0] *= 0.995
+    if s.n_hp[0] < CORE_HP:
+        s.n_hp[0] = min(CORE_HP, s.n_hp[0] + CORE_REGEN)
     for n in range(1, MAX_NODES):
         if not s.n_alive[n]:
             continue
@@ -1496,7 +1505,13 @@ def _unit_act(s, i, action, signal, reward):
 
 @njit(cache=True)
 def _critter_can_enter(s, kind, y, x):
-    return _free(s, y, x) and not ((kind == STALKER or kind == SOLDIER) and _near_core(s, y, x, SANCTUARY))
+    if not _free(s, y, x):
+        return False
+    if kind == STALKER and _near_core(s, y, x, SANCTUARY):
+        return False
+    if kind == SOLDIER and y == s.core[0] and x == s.core[1]:
+        return False
+    return True
 
 
 @njit(cache=True)
@@ -2264,24 +2279,48 @@ def _settler_act(s, i):
 
 
 @njit(cache=True)
-def _soldier_strike(s, i, y, x, dmg, reward, done):
-    """Attempt an adjacent strike on a drone (preferring intercepting Fighters) or Cerebrate."""
+def _collapse_core(s, c, reward, done):
+    """Catastrophic Hive Core breach: wipes pantry, crushes all eggs, shocks nearby drones, ends the crusade."""
+    cy, cx = s.core[0], s.core[1]
+    s.store[0] = 0.0
+    for e in range(MAX_EGGS):
+        if s.e_alive[e]:
+            _credit(s, s.e_brood[e], -RAID_LOSS)
+            _remove_egg(s, e)
+    for yy in range(max(0, cy - 3), min(SIZE, cy + 4)):
+        for xx in range(max(0, cx - 3), min(SIZE, cx + 4)):
+            s.casualties[yy, xx] = 1.0
+    for u in range(MAX_UNITS):
+        if s.u_alive[u] and max(abs(s.u_y[u] - cy), abs(s.u_x[u] - cx)) <= 8:
+            reward[u] += REWARD_DEATH
+    s.n_hp[0] = 0.20 * CORE_HP
+    if 0 <= c < MAX_COLONIES:
+        s.colonies[c, C_RAID] = 0.0
+
+
+@njit(cache=True)
+def _soldier_strike(s, i, y, x, c, dmg, reward, done):
+    """Attempt an adjacent strike on an intercepting Fighter, Cerebrate, Hive Core, Hive egg, or Worker."""
     best_u, best_is_f = -1, False
+    egg_hit = -1
     for yy in range(max(0, y - 1), min(SIZE, y + 2)):
         for xx in range(max(0, x - 1), min(SIZE, x + 2)):
             o = s.occ[yy, xx]
-            if o > 0 and not _near_core(s, yy, xx, SANCTUARY):
+            if o > 0:
                 u = o - 1
                 is_f = s.u_kind[u] == FIGHTER
                 if best_u < 0 or (is_f and not best_is_f):
                     best_u, best_is_f = u, is_f
+            if egg_hit < 0 and s.egg[yy, xx] > 0:
+                egg_hit = s.egg[yy, xx] - 1
     outpost_hit = -1
     for n in range(1, MAX_NODES):
         if s.n_alive[n] and max(abs(s.n_y[n] - y), abs(s.n_x[n] - x)) <= 1:
             outpost_hit = n
             break
+    core_hit = max(abs(s.core[0] - y), abs(s.core[1] - x)) <= 1
     if best_u >= 0 and best_is_f:
-        # An intercepting Fighter shields workers/Cerebrates and earns real guard credit.
+        # An intercepting Fighter shields workers/Cerebrates/Core and earns real guard credit.
         reward[best_u] += REWARD_GUARD
         if s.u_age[best_u] <= JUDGE_TICKS:
             _credit(s, s.u_brood[best_u], GUARD_VALUE)
@@ -2297,6 +2336,21 @@ def _soldier_strike(s, i, y, x, dmg, reward, done):
             if s.n_hp[outpost_hit] <= 0:
                 _lose_outpost(s, outpost_hit)
         return True
+    if core_hit:
+        if np.random.random() < SOLDIER_HIT_CHANCE:
+            s.n_hp[0] -= dmg
+            loot = min(s.store[0], CORE_LOOT)
+            s.store[0] -= loot
+            if loot > 0.0:
+                _drop_meat(s, y, x, 0.5 * loot)
+            s.casualties[s.core[0], s.core[1]] = 1.0
+            if s.n_hp[0] <= 0.0:
+                _collapse_core(s, c, reward, done)
+        return True
+    if egg_hit >= 0:
+        _credit(s, s.e_brood[egg_hit], -RAID_LOSS)
+        _remove_egg(s, egg_hit)
+        return True
     if best_u >= 0:
         if np.random.random() < SOLDIER_HIT_CHANCE:
             _bite_drone(s, i, best_u, dmg, reward, done)
@@ -2306,7 +2360,7 @@ def _soldier_strike(s, i, y, x, dmg, reward, done):
 
 @njit(cache=True)
 def _soldier_act(s, i, reward, done):
-    """Patrols the camp, hunts nearby drones/Cerebrates, rallies to alarms, and raids Swarm outposts."""
+    """Patrols the camp, hunts nearby drones/Cerebrates, rallies to alarms, and marches in warband crusades."""
     y, x, c = s.c_y[i], s.c_x[i], s.c_home[i]
     camp_alive = 0 <= c < MAX_COLONIES and s.colonies[c, C_ALIVE] > 0
     cy, cx = (int(s.colonies[c, C_Y]), int(s.colonies[c, C_X])) if camp_alive else (y, x)
@@ -2318,9 +2372,10 @@ def _soldier_act(s, i, reward, done):
     raid_store = _camp_raid_store(mil)
     night = is_night(s)
     can_raid_now = (not night) or (noc >= 0.60)
-    raider = camp_alive and can_raid_now and s.c_bold[i] > 0.42 and s.colonies[c, C_STORE] >= raid_store and s.colonies[c, C_ALARM] <= 0
+    crusade = camp_alive and s.colonies[c, C_RAID] > 0
+    raider = crusade or (camp_alive and can_raid_now and s.c_bold[i] > 0.55 and s.colonies[c, C_STORE] >= raid_store and s.colonies[c, C_ALARM] <= 0)
 
-    if _soldier_strike(s, i, y, x, dmg, reward, done):
+    if _soldier_strike(s, i, y, x, c, dmg, reward, done):
         s.c_acc[i] = min(s.c_acc[i], 0.99)
         return
 
@@ -2330,17 +2385,22 @@ def _soldier_act(s, i, reward, done):
     while s.c_acc[i] >= 1.0:
         s.c_acc[i] -= 1.0
         y, x = s.c_y[i], s.c_x[i]
-        # Scan nearest drone within vision (patrollers stay within leash; raiders hunt freely).
+        # Scan nearest drone (and nearby eggs when raiding); soldiers can breach right into the Core.
         target, best = -1, 99
+        egg_y, egg_x, egg_d = -1, -1, 99
         for yy in range(max(0, y - r), min(SIZE, y + r + 1)):
             for xx in range(max(0, x - r), min(SIZE, x + r + 1)):
                 o = s.occ[yy, xx]
-                if o > 0 and not _near_core(s, yy, xx, SANCTUARY):
+                if o > 0:
                     if camp_alive and not raider and max(abs(yy - cy), abs(xx - cx)) > leash:
                         continue
                     d = max(abs(yy - y), abs(xx - x))
                     if d < best:
                         target, best = o - 1, d
+                if raider and s.egg[yy, xx] > 0:
+                    d = max(abs(yy - y), abs(xx - x))
+                    if d <= 3 and d < egg_d:
+                        egg_y, egg_x, egg_d = yy, xx, d
         # Scan nearest visible Cerebrate (patrollers also sally out against Cerebrates inside camp leash).
         node_seen, node_dist = -1, 99
         for n in range(1, MAX_NODES):
@@ -2354,12 +2414,14 @@ def _soldier_act(s, i, reward, done):
 
         if node_seen >= 0 and (raider or target < 0 or node_dist <= best + 1) and not (target >= 0 and best <= 2):
             _approach(s, i, s.n_y[node_seen], s.n_x[node_seen])
+        elif egg_y >= 0 and not (target >= 0 and best <= 1):
+            _approach(s, i, egg_y, egg_x)
         elif target >= 0 and (not raider or best <= 4 or node_seen < 0):
             _approach(s, i, s.u_y[target], s.u_x[target])
-        elif camp_alive and s.colonies[c, C_ALARM] > 0:
+        elif camp_alive and s.colonies[c, C_ALARM] > 0 and not crusade:
             _approach(s, i, int(s.colonies[c, C_AY]), int(s.colonies[c, C_AX]))
         elif raider:
-            # March on the nearest Cerebrate; if none exist, push toward outer Hive worker lines.
+            # March as an extermination warband onto the nearest Cerebrate; if none remain, siege the Hive Core!
             ry, rx = s.core[0], s.core[1]
             best_nd = 1e9
             for n in range(1, MAX_NODES):
@@ -2367,10 +2429,7 @@ def _soldier_act(s, i, reward, done):
                     d = abs(s.n_y[n] - y) + abs(s.n_x[n] - x)
                     if d < best_nd:
                         best_nd, ry, rx = d, s.n_y[n], s.n_x[n]
-            if best_nd < 1e8 or max(abs(y - s.core[0]), abs(x - s.core[1])) > SANCTUARY + 3:
-                _approach(s, i, ry, rx)
-            else:
-                _wander(s, i)
+            _approach(s, i, ry, rx)
         elif camp_alive:
             dist = max(abs(y - cy), abs(x - cx))
             if dist > 7:
@@ -2383,7 +2442,7 @@ def _soldier_act(s, i, reward, done):
             _wander(s, i)
 
         # Sprint tackle: if a step closes into melee range, strike immediately and stop moving.
-        if _soldier_strike(s, i, s.c_y[i], s.c_x[i], dmg, reward, done):
+        if _soldier_strike(s, i, s.c_y[i], s.c_x[i], c, dmg, reward, done):
             s.c_acc[i] = min(s.c_acc[i], 0.99)
             break
 
@@ -2447,10 +2506,17 @@ def _colonies_live(s):
             s.colonies[c, C_ALARM] -= 1.0
         elif settlers[c] > 0 and s.colonies[c, C_STORE] > 0.2 and s.c_hp[ci] < max_hp:
             s.c_hp[ci] = min(max_hp, s.c_hp[ci] + _camp_repair_rate(fort))
+        if s.colonies[c, C_RAID] > 0:
+            s.colonies[c, C_RAID] = max(0.0, s.colonies[c, C_RAID] - 1.0)
         if s.clock[TICK] % 20 == 0:
             max_set = _camp_max_settlers(mil)
             max_sol = _camp_max_soldiers(mil)
             exp_cost = _camp_expand_cost(fort)
+            noc = s.colonies[c, C_GENE + H_NOCTURNAL]
+            can_crusade = (not is_night(s)) or (noc >= 0.60)
+            if (can_crusade and soldiers[c] >= 2 and s.colonies[c, C_RAID] <= 0
+                    and s.colonies[c, C_ALARM] <= 0 and s.colonies[c, C_STORE] >= _camp_raid_store(mil)):
+                s.colonies[c, C_RAID] = COLONY_CRUSADE_TICKS
             if settlers[c] < max_set and s.colonies[c, C_STORE] >= COLONY_SETTLER_COST:
                 if _spawn_human(s, c, SETTLER, cy, cx):
                     s.colonies[c, C_STORE] -= COLONY_SETTLER_COST
@@ -2595,8 +2661,8 @@ def _pheromones_drift(s, dt=1.0):
 @njit(cache=True)
 def _arrivals(s):
     pop = s.u_alive.sum()
-    # The spore bank: the hive can crash, but never go extinct.
-    if pop + s.e_alive.sum() < SPORE_FLOOR and s.clock[TICK] % 3 == 0:
+    # The spore bank: the hive can crash hard to a tiny remnant, but never freeze at zero.
+    if pop + s.e_alive.sum() < SPORE_FLOOR and s.clock[TICK] % SPORE_INTERVAL == 0:
         for _try in range(60):
             y = s.core[0] + np.random.randint(-SPORE_RADIUS, SPORE_RADIUS + 1)
             x = s.core[1] + np.random.randint(-SPORE_RADIUS, SPORE_RADIUS + 1)
@@ -2833,7 +2899,7 @@ def survey(s, maps):
         if s.n_alive[n]:
             py, px = s.n_y[n] + VIEW, s.n_x[n] + VIEW
             maps[NEST_CHANNEL, py, px] = 255
-            maps[NODE_HP_CHANNEL, py, px] = 255 if n == 0 else int(255 * s.n_hp[n] / OUTPOST_HP)
+            maps[NODE_HP_CHANNEL, py, px] = int(255 * min(1.0, max(0.0, s.n_hp[n] / (CORE_HP if n == 0 else OUTPOST_HP))))
             maps[INFLOW_CHANNEL, py, px] = int(min(1.0, s.n_inflow[n] / 20.0) * 255)
             if n > 0 and 1 <= s.n_role[n] <= CEREBRATE_BROODS:
                 maps[NODE_ROLE_CHANNEL + s.n_role[n] - 1, py, px] = 255

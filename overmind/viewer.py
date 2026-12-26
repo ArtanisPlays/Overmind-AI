@@ -445,6 +445,11 @@ class Viewer:
             pygame.draw.rect(self.screen, HIVE if is_core else MINT,
                              ((nx - w.DROP_RADIUS - left) * scale, (ny - w.DROP_RADIUS - top) * scale, reach, reach),
                              1, border_radius=int(scale))
+            if is_core and s.n_hp[0] < w.CORE_HP - 0.05:
+                cx_px = round((nx + 0.5 - left) * scale)
+                cy_px = round((ny + 0.5 - top) * scale)
+                pulse = 1.6 + 0.4 * float(np.sin(frame.tick * 0.25))
+                pygame.draw.circle(self.screen, STALKER, (cx_px, cy_px), max(6, round(pulse * scale)), 2)
             if not is_core and self.hive.cerebrates_on and self.hive.overmind_on:
                 cx_px = round((nx + 0.5 - left) * scale)
                 cy_px = round((ny + 0.5 - top) * scale)
@@ -738,8 +743,9 @@ class Viewer:
             e = s.egg[y, x] - 1
             return [w.BROOD_NAMES[s.e_kind[e]].title() + " egg", f"Hatches in about {max(0, s.e_left[e]):.0f} ticks"]
         if (y, x) == tuple(s.core):
-            return ["The Overmind", f"Food stored {s.store[0]:.1f}    Eggs {s.e_alive.sum()}",
-                    f"Brood reserve target {s.reserve[0]:.1f}    Recent deposits {s.n_inflow[0]:.1f}"]
+            return ["The Overmind",
+                    f"Core HP {s.n_hp[0]:.1f}/{w.CORE_HP:.0f} ({s.n_hp[0] / w.CORE_HP:.0%})    Eggs {s.e_alive.sum()}",
+                    f"Food stored {s.store[0]:.1f}    Brood reserve {s.reserve[0]:.1f}    Inflow {s.n_inflow[0]:.1f}"]
         for n in np.flatnonzero(s.n_alive[1:]) + 1:
             if s.n_y[n] == y and s.n_x[n] == x:
                 role = int(s.n_role[n])
@@ -832,11 +838,19 @@ class Viewer:
                   (x, y + 18), self.small, DIM)
         if camps or humans:
             top_gen = int(max((s.colonies[k, w.C_GEN] for k in range(w.MAX_COLONIES) if s.colonies[k, w.C_ALIVE] > 0), default=0))
+            crusades = sum(1 for k in range(w.MAX_COLONIES)
+                           if s.colonies[k, w.C_ALIVE] > 0 and s.colonies[k, w.C_RAID] > 0)
             gen_txt = f"   Gen {top_gen}" if camps else ""
-            self.text(f"Humans   {camps} camps   {humans} alive{gen_txt}", (x, y + 36), self.small, HUMAN_CAMP)
+            raid_txt = f"   {crusades} crusade{'s' if crusades != 1 else ''}" if crusades else ""
+            self.text(f"Humans   {camps} camps   {humans} alive{raid_txt}{gen_txt}", (x, y + 36), self.small,
+                      STALKER if crusades else HUMAN_CAMP)
             y += 60
         else:
             y += 44
+        if s.n_hp[0] < w.CORE_HP - 0.05:
+            self.text(f"CORE UNDER SIEGE   {s.n_hp[0]:.1f}/{w.CORE_HP:.0f} HP ({s.n_hp[0] / w.CORE_HP:.0%})",
+                      (x, y), self.small, STALKER)
+            y += 20
         y = self.draw_brood(x, y, width)
         y = self.button_row(x, y, ["Play" if self.paused else "Pause"] + [n for n, _ in SPEEDS],
                             lambda k: self.paused if k == 0 else not self.paused and self.speed == k - 1,

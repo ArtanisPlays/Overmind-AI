@@ -130,7 +130,7 @@ BROOD_PIECE = 16  # ...taken this many at a time
 LEADUP = 32  # thoughts before a decision that its lesson relives, so memory learns what to keep
 HASTE = 0.8  # what a season's delay leaves of a payback
 MAX_SAVERS = 150  # waits one clutch can answer for
-WHAT_ENTROPY, STRAIN_ENTROPY, WHERE_ENTROPY, TRAIT_ENTROPY = 0.02, 0.02, 0.004, 0.004
+WHAT_ENTROPY, STRAIN_ENTROPY, WHERE_ENTROPY, TRAIT_ENTROPY = 0.04, 0.02, 0.004, 0.004
 CROWD = 100  # forecasts are in hundreds of drones
 SEER_YEARS = 3  # how much of every world's past the Seer keeps studying
 SEER_STEPS = 16  # its lessons per round
@@ -1089,9 +1089,9 @@ class Hive:
     def _designed_costs(trait_mu):
         """Per-region base egg costs (n, N_BROODS, REGIONS, REGIONS) for the Overmind's designed genomes."""
         t = trait_mu.sigmoid().view(-1, REGIONS, REGIONS, 2, w.N_TRAITS)
-        weights = torch.tensor([0.55, 0.50, 0.45, 0.25], device=t.device, dtype=t.dtype)
+        weights = torch.tensor([0.55, 0.50, 0.45, 0.10], device=t.device, dtype=t.dtype)
         load = (t.pow(1.6) * weights).sum(-1)
-        synergy = 0.12 * t.sum(-1).square()
+        synergy = 0.12 * t[..., :3].sum(-1).square()
         out = torch.empty((t.shape[0], w.N_BROODS, REGIONS, REGIONS), device=t.device, dtype=torch.float32)
         out[:, w.WORKER] = w.BASE_EGG_COST[w.WORKER] + load[..., 0] + synergy[..., 0]
         out[:, w.FIGHTER] = w.BASE_EGG_COST[w.FIGHTER] + load[..., 1] + synergy[..., 1]
@@ -1757,8 +1757,13 @@ class Hive:
                         s.losses.fill(0)
                         old_l = v.cpu().numpy()
                         s.losses[[0, 1, w.STRAINS, w.STRAINS + 1]] = old_l
+                    elif k == "colonies" and v.shape[1] < w.COLONY_COLS:
+                        s.colonies.fill(0.0)
+                        s.colonies[:, :v.shape[1]] = v.cpu().numpy()
                     elif hasattr(s, k):
                         getattr(s, k)[...] = v.cpu().numpy()
+                if s.n_hp[0] <= 1.05:
+                    s.n_hp[0] = w.CORE_HP
                 if version == 13:
                     # Reproducible grace for existing elders, even those older than a normal lifetime.
                     rng = np.random.default_rng([int(s.clock[w.TICK]), index, *map(int, s.core)])

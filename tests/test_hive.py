@@ -1724,6 +1724,53 @@ def test_human_cloning_fix_soldier_raids_and_custom_egg_costs():
     assert custom_opts[w.WORKER].any() and custom_opts[w.FIGHTER].any()
 
 
+def test_warband_crusade_core_siege_and_collapse():
+    """Camps with >=2 soldiers launch coordinated Crusades that breach the Core, smash eggs, loot food, and collapse Core HP."""
+    s = empty_field(64)
+    s.terrain[:] = w.LAND
+    s.clock[w.TICK] = w.DAY_LENGTH // 4  # daytime
+    hy, hx = int(s.core[0]), int(s.core[1])
+    cy, cx = (hy + 20, hx) if hy + 25 < w.SIZE else (hy - 20, hx)
+    genes = np.array([0.9, 0.0, 0.8, 0.0, 0.0], np.float64)
+    assert w.found_colony_with_genome(s, cy, cx, genes, 1.0)
+    assert w._spawn_human(s, 0, w.SOLDIER, cy, cx)  # >= 2 soldiers
+    s.colonies[0, w.C_STORE] = 12.0
+    s.clock[w.TICK] = 20  # trigger crusade launch on % 20 == 0
+    w._colonies_live(s)
+    assert s.colonies[0, w.C_RAID] == w.COLONY_CRUSADE_TICKS
+
+    # A soldier breaches right up to the Core, loots food, smashes eggs, and collapses the Core when HP hits 0.
+    sol = next(i for i in range(w.MAX_CRITTERS) if s.c_kind[i] == w.SOLDIER)
+    s.occ[s.c_y[sol], s.c_x[sol]] = 0
+    s.c_y[sol], s.c_x[sol] = hy + 1, hx
+    s.occ[hy + 1, hx] = -(sol + 1)
+    s.store[0] = 5.0
+    assert w._add_egg(s, w.WORKER, hy + 1, hx + 1, 50.0, 5, 0, owner=0)
+    assert w._place_unit(s, np.zeros(w.MAX_UNITS, bool), hy - 2, hx, w.WORKER, 0, 0, owner=0)
+    r, d = np.zeros(w.MAX_UNITS, np.float32), np.zeros(w.MAX_UNITS, np.bool_)
+    w.seed_rng(3)
+    # Strike Core while healthy -> damages Core HP and loots pantry food.
+    s.n_hp[0] = w.CORE_HP
+    for _ in range(5):
+        w._soldier_act(s, sol, r, d)
+    assert s.n_hp[0] < w.CORE_HP and s.store[0] < 5.0
+
+    # Bring Core to brink of collapse -> final blow wipes pantry, crushes eggs, shocks nearby drones, ends crusade.
+    s.n_hp[0] = 0.1
+    s.store[0] = 4.0
+    r.fill(0.0)
+    for _ in range(10):
+        w._soldier_act(s, sol, r, d)
+        if s.colonies[0, w.C_RAID] == 0.0:
+            break
+    assert s.colonies[0, w.C_RAID] == 0.0
+    assert s.store[0] == 0.0
+    assert s.e_alive.sum() == 0
+    assert s.n_hp[0] == pytest.approx(0.20 * w.CORE_HP)
+    assert r[0] <= w.REWARD_DEATH
+
+
+
 
 
 
