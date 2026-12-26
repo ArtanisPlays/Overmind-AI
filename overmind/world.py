@@ -101,8 +101,8 @@ REWARD_SHARING = 0.4  # how much of a unit's reward is its neighbours' average
 SHARING_RADIUS = 5
 
 # --- plants & rhythms ------------------------------------------------------
-GROWTH = 0.0028
-SEEDING = 0.00012
+GROWTH = 0.0032
+SEEDING = 0.00018
 MEAT_DECAY = 0.9995  # a behemoth carcass lasts long enough for freight trains of Harvesters
 YEAR = 4000
 DAY_LENGTH = 500  # diurnal rhythm: bright foraging days vs nocturnal stalker nights
@@ -191,10 +191,10 @@ SOLDIER_VISION = 7
 MAX_GRAZERS = 160
 MAX_STALKERS = 22
 MUTATION = 0.08
-GRAZER_UPKEEP, STALKER_UPKEEP = 0.007, 0.0035
-GRAZER_BITE = 0.18
-GRAZER_MOVE_BITE = 0.08  # grazers nibble/trample grass even while migrating or fleeing
-GRAZER_FOOD_ENERGY = 0.10
+GRAZER_UPKEEP, STALKER_UPKEEP = 0.0045, 0.0035
+GRAZER_BITE = 0.16
+GRAZER_MOVE_BITE = 0.06  # grazers nibble/trample grass even while migrating or fleeing
+GRAZER_FOOD_ENERGY = 0.14
 STALKER_DAMAGE = 0.35
 STALKER_BITE_CHANCE = 0.6
 STALKER_MEAL = 0.45
@@ -1360,21 +1360,21 @@ def _grazer_act(s, i):
             s.c_acc[i] -= 1
             _flee(s, i, s.c_vision[i], True, True)
             ny, nx = s.c_y[i], s.c_x[i]
-            if s.food[ny, nx] > 0.04:
-                take = min(s.food[ny, nx] - 0.04, GRAZER_MOVE_BITE)
+            if s.food[ny, nx] > 0.02:
+                take = min(s.food[ny, nx] - 0.02, GRAZER_MOVE_BITE)
                 s.food[ny, nx] -= take
                 s.c_energy[i] = min(1.25, s.c_energy[i] + take * GRAZER_FOOD_ENERGY * 0.5)
         return
 
-    if s.food[y, x] > 0.06 and s.c_energy[i] < 1.2:
-        take = min(s.food[y, x] - 0.02, GRAZER_BITE)
+    if s.food[y, x] > 0.03 and s.c_energy[i] < 1.2:
+        take = min(s.food[y, x] - 0.01, GRAZER_BITE)
         s.food[y, x] -= take
         s.c_energy[i] += take * GRAZER_FOOD_ENERGY
         s.c_dy[i] = s.c_dx[i] = 0
         return
     if np.random.random() < 0.55:
-        # Sniff up to 4 tiles along each open cardinal ray so herds sweep into fresh pasture.
-        best, best_food = -1, s.food[y, x] * 2.2 + 0.05
+        # Sniff grass nearby and rain on the horizon so herds migrate between blooms instead of starving in steppe.
+        best, best_food = -1, s.food[y, x] * 2.2 + 0.04
         for k in range(4):
             dy, dx = _direction(k)
             if not _free(s, y + dy, x + dx):
@@ -1385,6 +1385,11 @@ def _grazer_act(s, i):
                 if yy < 0 or yy >= SIZE or xx < 0 or xx >= SIZE or s.terrain[yy, xx] != LAND:
                     break
                 score += s.food[yy, xx] * (1.0 - 0.15 * (step - 1))
+            # Smell distant rain / lush pasture 8 and 16 tiles out (wildebeest migration).
+            for far in (8, 16):
+                yy, xx = y + dy * far, x + dx * far
+                if 0 <= yy < SIZE and 0 <= xx < SIZE and s.terrain[yy, xx] == LAND:
+                    score += 0.35 * s.food[yy, xx] + 0.45 * s.weather[0, yy, xx]
             if score > best_food:
                 best, best_food = k, score
         if best >= 0:
@@ -1394,8 +1399,8 @@ def _grazer_act(s, i):
             _wander(s, i)
         # Moving grazers still strip/trample grass beneath them so sitting next to a herd drains your lawn.
         ny, nx = s.c_y[i], s.c_x[i]
-        if s.food[ny, nx] > 0.04:
-            take = min(s.food[ny, nx] - 0.04, GRAZER_MOVE_BITE)
+        if s.food[ny, nx] > 0.02:
+            take = min(s.food[ny, nx] - 0.02, GRAZER_MOVE_BITE)
             s.food[ny, nx] -= take
             s.c_energy[i] = min(1.25, s.c_energy[i] + take * GRAZER_FOOD_ENERGY)
 
@@ -2269,8 +2274,8 @@ def _land_lives(s, dt=1.0):
                 cap = min(1.0, cap + 0.5 * rain)
                 # Food withers when the rain moves on. Waiting on an old
                 # stockpile becomes less attractive than finding the next one.
-                f *= max(0.0, 1 - dt * (0.0025 * max(0.0, strength - 2 * rain) + 0.018 * storm))
-                growth = 1 - 0.85 * strength + 3.8 * rain
+                f *= max(0.0, 1 - dt * (0.0016 * max(0.0, strength - 2 * rain) + 0.018 * storm))
+                growth = 1 - 0.72 * strength + 3.8 * rain
                 if f < cap:
                     f = min(cap, f + growth * (g * f * (1 - f / cap) + seed) * (0.3 + cap))
                 s.food[y, x] = f

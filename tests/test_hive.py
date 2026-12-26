@@ -1340,7 +1340,7 @@ def test_grazers_deplete_grass_on_move_and_dry_land_withers():
     s2.weather[0, 100, 100] = 0.8  # rain bloom tile
     for _ in range(400):
         w._land_lives(s2, 1.0)
-    assert float(s2.food[50, 50]) < 0.22  # dry land genuinely withers
+    assert float(s2.food[50, 50]) < 0.28  # dry land genuinely withers
     assert float(s2.food[100, 100]) > 0.75  # rain bloom becomes an oasis
 
 
