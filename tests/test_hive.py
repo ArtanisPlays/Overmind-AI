@@ -1771,6 +1771,55 @@ def test_warband_crusade_core_siege_and_collapse():
     assert r[0] <= w.REWARD_DEATH
 
 
+def test_water_masking_loaded_pull_and_tough_cerebrate_eggs():
+    """Drones never walk into blocked water/walls, ocean regions are zeroed in appeal, loaded pull is softer, and Outpost eggs resist 1-tick smash."""
+    # 1. Brain.forward masks blocked cardinal moves even under a maxed-out Overmind pull into water.
+    br = b.Brain()
+    stats = torch.zeros((2, w.N_STATS))
+    stats[:, w.AROUND + 4 * 3] = 1.0  # RIGHT is blocked (water/wall)
+    stats[0, w.LOAD] = 0.0  # empty worker -> PULL
+    stats[1, w.LOAD] = 1.0  # loaded worker -> LOADED_PULL
+    msg = torch.zeros((2, b.MESSAGES))
+    # Strong pull RIGHT (+dx = +1) on both Loaded W (call 0) and Core Empty W (call 1)
+    msg[:, b.MOODS + 1] = 1.0
+    msg[:, b.MOODS + 3] = 1.0
+    with torch.no_grad():
+        act_lp, _ = br(stats, msg)
+        probs = act_lp.exp()
+    assert float(probs[0, w.RIGHT]) < 1e-6 and float(probs[1, w.RIGHT]) < 1e-6
+    # On open ground, loaded pull is strictly gentler than empty pull.
+    stats[:, w.AROUND + 4 * 3] = 0.0
+    with torch.no_grad():
+        lp_open, _ = br(stats, msg)
+    assert float(lp_open[0, w.RIGHT] - lp_open[0, w.LEFT]) > float(lp_open[1, w.RIGHT] - lp_open[1, w.LEFT]) + 1.0
+
+    # 2. Pure-ocean regions (near[..., 0] >= 0.90) contribute zero appeal in Overmind.forward.
+    om = br.overmind
+    with torch.no_grad():
+        om.appeal.weight.fill_(0.05)
+        om.micro_base.weight.zero_()
+        om.micro_split.weight.zero_()
+        om.split.weight.zero_()
+        v = torch.zeros((1, 1, b.KNOWN + 2 + b.GLOBALS, b.REGIONS, b.REGIONS))
+        v[:, :, 0] = 1.0  # mark entire map as known ocean
+        rec = torch.zeros((1, b.TOKENS, om.recall.hidden_size))
+        raw, _, _ = om(v, rec)
+        calls = raw[0, b.MOODS:b.MOODS + 2 * b.DRONE_CALLS]
+    assert float(calls.abs().max()) < 1e-5
+
+    # 3. Incubating Outpost eggs survive a single soldier hit (carapace takes multiple blows).
+    s = empty_field(65)
+    s.terrain[:] = w.LAND
+    cy, cx = (60, 60) if not w._near_core(s, 60, 60, 30) else (160, 160)
+    assert w._add_egg(s, w.OUTPOST, cy, cx + 1, float(w.EGG_TICKS[w.OUTPOST]), 3, 1, owner=0)
+    assert w.place_wild_critter(s, w.SOLDIER, cy, cx)
+    sol = int(-s.occ[cy, cx] - 1)
+    r, d = np.zeros(w.MAX_UNITS, np.float32), np.zeros(w.MAX_UNITS, np.bool_)
+    w._soldier_strike(s, sol, cy, cx, -1, 0.5, False, r, d)
+    assert s.e_alive.sum() == 1 and s.e_left[0] > w.EGG_TICKS[w.OUTPOST]
+
+
+
 
 
 

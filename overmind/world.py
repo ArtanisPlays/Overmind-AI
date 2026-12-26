@@ -60,7 +60,7 @@ SAVING_RESERVE = RESERVE + 3.5
 
 # --- eggs --------------------------------------------------------------------
 MAX_EGGS = 160
-BASE_EGG_COST = (0.70, 0.95, 2.0)  # worker base, fighter base, outpost
+BASE_EGG_COST = (0.70, 0.95, 1.30)  # worker base, fighter base, outpost (unblocks frontier Cerebrates)
 OUTPOST_FEED = 0.008  # an outpost egg also eats this much per tick while it grows, or waits
 EGG_TICKS = (150.0, 200.0, 300.0)
 CLUTCH = 4  # eggs per laying decision; outposts come one at a time
@@ -80,7 +80,7 @@ CEREBRATE_SPEED = 0.08  # tiles/tick at full pull (~1 tile every 12-13 ticks)
 CEREBRATE_DEADZONE = 0.25  # pull below this keeps the Cerebrate rooted
 CEREBRATE_MIN_SEP = 18  # minimum tile spacing between migrating nodes
 OUTPOST_SPACING = 32
-OUTPOST_HIVE_SIZE = 48
+OUTPOST_HIVE_SIZE = 32
 CEREBRATE_RADIUS = 32  # tiles of sharp local tactical aura around each grown Cerebrate
 
 # --- the ledger: every clutch is judged by what came out of it ----------------
@@ -158,6 +158,7 @@ CRITTER_MEAT = (0.0, 1.8, 2.5, 7.0, 18.0, 3.5, 5.5, 12.0)
 
 # Darwinian human colonies: lean frontier tribes, heritable 5-gene lineages, local fission, and a niche-diverse mainland pool.
 MAX_COLONIES = 8
+ACTIVE_COLONIES_CAP = 5  # active expansion ceiling (keeps 8-slot save layout intact while giving breakout room)
 H_MILITANCY, H_FORTIFY, H_NOCTURNAL, H_HIGHLAND, H_AGILITY = range(5)
 H_TRAITS = 5
 H_TRAIT_NAMES = ("Militancy", "Fortify", "Nocturnal", "Highland", "Agility")
@@ -2354,8 +2355,15 @@ def _soldier_strike(s, i, y, x, c, dmg, crusade, reward, done):
                 _collapse_core(s, c, reward, done)
         return True
     if egg_hit >= 0:
-        _credit(s, s.e_brood[egg_hit], -RAID_LOSS)
-        _remove_egg(s, egg_hit)
+        if s.e_kind[egg_hit] == OUTPOST:
+            # Incubating Cerebrate eggs have a tough carapace: soldiers must hammer them down instead of 1-shotting.
+            s.e_left[egg_hit] += 35.0
+            if s.e_left[egg_hit] > EGG_TICKS[OUTPOST] * 2.5:
+                _credit(s, s.e_brood[egg_hit], -RAID_LOSS)
+                _remove_egg(s, egg_hit)
+        else:
+            _credit(s, s.e_brood[egg_hit], -RAID_LOSS)
+            _remove_egg(s, egg_hit)
         return True
     if best_u >= 0:
         if np.random.random() < SOLDIER_HIT_CHANCE:
@@ -2544,7 +2552,7 @@ def _colonies_live(s):
                 if _spawn_human(s, c, SOLDIER, cy, cx):
                     s.colonies[c, C_STORE] -= COLONY_SOLDIER_COST
                     soldiers[c] += 1
-            elif active < MAX_COLONIES and s.colonies[c, C_STORE] >= exp_cost:
+            elif active < ACTIVE_COLONIES_CAP and s.colonies[c, C_STORE] >= exp_cost:
                 if _found_colony(s, c):
                     s.colonies[c, C_STORE] -= exp_cost
                     s.colonies[c, C_OFFSPRING] += 1.0

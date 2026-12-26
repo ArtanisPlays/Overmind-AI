@@ -84,7 +84,8 @@ DRONE_CALLS = 1 + 2 * w.STRAINS  # loaded workers, then empty workers and fighte
 NODE_CALLS = w.CEREBRATE_BROODS  # migration vectors for Cerebrates of Brood I, II, III
 CALLS = DRONE_CALLS + NODE_CALLS
 LOADED = 0.5  # cargo that makes a worker follow the call for loaded ones
-PULL = 3.0  # how strongly a drone feels the loudest call, against its own reflexes
+PULL = 3.0  # how strongly empty workers & fighters feel the loudest call, against their own reflexes
+LOADED_PULL = 1.0  # gentler Overmind nudge on loaded haulers so homeward instinct beats coastal sinks
 MESSAGES = MOODS + 2 * CALLS  # each call points somewhere: dy, dx
 HIDDEN = 16  # a drone's whole mind
 TEACHER = 64
@@ -299,8 +300,13 @@ class Overmind(nn.Module):
         memory = memory.view(time, batch, TOKENS, self.recall.hidden_size)
         if last:
             x, memory = x[-1:], memory[-1:]
+        near_use = near[-1:] if last else near
         thought = self.think((x + self.recollect(memory)).flatten(0, 1))
         whole, thought = self.norm_hive(thought[:, 0]), self.norm_region(thought[:, 1:])
+
+        # Only passable (non-ocean) regions can attract or repel: known 100%-water blocks never act as sinks.
+        pass_f = (near_use[..., 0] < 0.90).reshape(-1, REGIONS * REGIONS, 1).to(thought.dtype)
+        pass_n = pass_f.sum(1, keepdim=True).clamp_min(1.0)
 
         # Only differences between regions count: nowhere is better than here if all are equal.
         # Keep squad splits zero-mean within each caste so appeal owns the shared strategy cleanly.
@@ -308,7 +314,7 @@ class Overmind(nn.Module):
         split = self.split(thought).unflatten(-1, (2, w.STRAINS))
         split = (split - split.mean(-1, keepdim=True)).flatten(-2)
         score = torch.cat((loaded, torch.cat(both, -1).repeat_interleave(w.STRAINS, -1) + split), -1)
-        score = (score - score.mean(1, keepdim=True)).transpose(1, 2)
+        score = ((score - (score * pass_f).sum(1, keepdim=True) / pass_n) * pass_f).transpose(1, 2)
         calls = F.linear(score, self.bearing).unflatten(2, (-1, 2))  # batch, call, region, (dy, dx)
 
         # Sharp local per-region micro residual (also zero-mean across squads within each caste).
@@ -322,7 +328,7 @@ class Overmind(nn.Module):
         ns = self.node_split(thought)
         ns = ns - ns.mean(-1, keepdim=True)
         n_score = self.node_appeal(thought).expand(-1, -1, w.CEREBRATE_BROODS) + ns
-        n_score = (n_score - n_score.mean(1, keepdim=True)).transpose(1, 2)
+        n_score = ((n_score - (n_score * pass_f).sum(1, keepdim=True) / pass_n) * pass_f).transpose(1, 2)
         n_calls = F.linear(n_score, self.bearing).unflatten(2, (-1, 2))
         nm = self.node_micro(thought).unflatten(-1, (1 + w.CEREBRATE_BROODS, 2))
         nm_split = nm[:, :, 1:] - nm[:, :, 1:].mean(2, keepdim=True)
@@ -486,12 +492,16 @@ class Brain(nn.Module):
         h = F.relu((1 + scale) * self.reflex(senses) + shift)
         workers, fighters = self.act(h).chunk(2, 1)
         calls = message[:, MOODS:].unflatten(1, (CALLS, 2))
-        dy, dx = calls[torch.arange(len(calls), device=calls.device), call_for(stats)].unbind(1)
-        pull = F.pad(PULL * torch.stack((-dy, dy, -dx, dx), 1), (w.UP, w.N_ACTIONS - w.RIGHT - 1))
+        c_idx = call_for(stats)
+        dy, dx = calls[torch.arange(len(calls), device=calls.device), c_idx].unbind(1)
+        strength = torch.where(c_idx == 0, LOADED_PULL, PULL).unsqueeze(1)
+        pull = F.pad(strength * torch.stack((-dy, dy, -dx, dx), 1), (w.UP, w.N_ACTIONS - w.RIGHT - 1))
         logits = workers + (fighters - workers) * senses[:, w.KIND:w.KIND + 1] + pull
-        # Biting air or chewing dirt is never offered, so what a drone learns about
-        # attacking comes only from moments when something was there to attack.
-        logits = logits.masked_fill(senses @ self.needs + self.always < 0.5, -1e9)
+        # Never offer impossible actions: biting air, chewing dirt, or walking into blocked water/walls/bodies.
+        blocked = torch.zeros_like(logits, dtype=torch.bool)
+        blocked[:, w.UP:w.RIGHT + 1] = senses[:, w.AROUND:w.AROUND + 16:4] > 0.5
+        invalid = (senses @ self.needs + self.always < 0.5) | blocked
+        logits = logits.masked_fill(invalid, -1e9)
         return F.log_softmax(logits, 1), F.log_softmax(self.signal(h), 1)
 
     def judge(self, stats):
