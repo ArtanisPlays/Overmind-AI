@@ -1890,14 +1890,20 @@ def test_siege_tank_flat_armor_cleave_and_heavy_crusade():
     s.u_energy[2] = 1.0
     s.u_traits[2] = [0.15, 0.08, 0.17, 0.20]
     s.occ[ty - 1, tx - 1] = 3
-    # Remove Fighter 1 briefly to test Worker 0 direct + Worker 2 splash guaranteed hit
+    # Remove Fighter 1 briefly to test Worker 0 direct + Worker 2 splash guaranteed hit + 4-tick cannon reload
     s.occ[ty, tx + 1] = 0
     s.u_alive[1] = False
     np.random.seed(1)
+    s.c_energy[tank_id] = 0.5  # mid-reload: holds position without firing
+    hp_w0_before = float(s.u_hp[0])
+    assert w._soldier_strike(s, tank_id, ty, tx, -1, w.TANK_DAMAGE, True, r, d)
+    assert float(s.u_hp[0]) == pytest.approx(hp_w0_before)
     for _ in range(10):
         if not s.u_alive[0]:
             break
+        s.c_energy[tank_id] = 1.0  # loaded shell
         w._soldier_strike(s, tank_id, ty, tx, -1, w.TANK_DAMAGE, True, r, d)
+        assert float(s.c_energy[tank_id]) == pytest.approx(0.0)  # spent shell -> 4-tick reload
     assert not s.u_alive[0]  # 1-shot by 0.85 direct shell (0.812 HP)
     assert s.u_hp[2] < w.trait_hp(w.WORKER, 0.08) - 0.40  # splashed by 0.45 cleave
 
@@ -1915,6 +1921,32 @@ def test_siege_tank_flat_armor_cleave_and_heavy_crusade():
     assert w.count_critters(s2, w.TANK) == 1
     assert s2.colonies[0, w.C_RAID] == pytest.approx(w.COLONY_HEAVY_CRUSADE_TICKS)
     assert s2.colonies[0, w.C_STORE] < 18.0 - (w.COLONY_CRUSADE_COST + w.COLONY_TANK_COST) + 0.1
+
+
+def test_unified_biomass_overmind_ppo_trains_all_heads():
+    """Single-objective Swarm Biomass B(t) PPO trains worth(whole), what, where, and traits directly in rollouts."""
+    h = b.Hive(11, dreams=3, size="standard")
+    try:
+        # Give regular worlds food so laying choices are active during the rollout.
+        for s in h.worlds:
+            if s.drill[0] == 0:
+                s.store[0] = 10.0
+        om = h.brain.overmind
+        w_worth0 = om.worth.weight.detach().clone()
+        w_what0 = om.what.weight.detach().clone()
+        w_traits0 = om.traits_mu.weight.detach().clone()
+        # Run 2 full rollouts + drain lessons so Overmind PPO executes cleanly.
+        for _ in range(2 * b.ROLLOUT + 2):
+            h.tick()
+        while h.lessons:
+            h._learn_one()
+        assert h.rounds >= 2
+        assert h.info["biomass"] > 0.0
+        assert not torch.equal(om.worth.weight.detach(), w_worth0)
+        assert not torch.equal(om.what.weight.detach(), w_what0)
+        assert not torch.equal(om.traits_mu.weight.detach(), w_traits0)
+    finally:
+        h.pool.shutdown()
 
 
 

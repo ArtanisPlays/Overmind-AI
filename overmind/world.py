@@ -223,6 +223,7 @@ TANK_DAMAGE = 0.85  # direct shell 1-shots unarmored workers; armored Fighters s
 TANK_SPLASH = 0.45  # 3x3 cleave wipes cheap worker clumps around the primary target
 TANK_SIEGE_MULT = 1.6  # heavy siege damage against Cerebrates and the Hive Core
 TANK_HIT_CHANCE = 0.75
+TANK_RELOAD = 0.25  # 4 ticks between booming artillery shells (fixes machine-gun firing)
 TANK_SPEED = 0.55  # lumbering juggernaut: slow enough for Fighters to rally and intercept
 TANK_VISION = 8
 MAX_GRAZERS = 300  # safety ceiling inside MAX_CRITTERS=512; real carrying capacity regulates ~120-170
@@ -2380,6 +2381,10 @@ def _soldier_strike(s, i, y, x, c, dmg, crusade, reward, done):
         owner = s.u_owner[best_u]
         if owner > 0 and s.n_alive[owner] and s.n_age[owner] <= OUTPOST_JUDGE_TICKS:
             _credit(s, s.n_brood[owner], g_mult * OUTPOST_COMBAT_SHARE * GUARD_VALUE)
+        if is_tank:
+            if s.c_energy[i] < 1.0:
+                return True  # reloading main cannon; hold position
+            s.c_energy[i] = 0.0
         if np.random.random() < hit_chance:
             by, bx = s.u_y[best_u], s.u_x[best_u]
             _bite_drone(s, i, best_u, dmg, reward, done)
@@ -2387,6 +2392,10 @@ def _soldier_strike(s, i, y, x, c, dmg, crusade, reward, done):
                 _tank_splash(s, i, by, bx, best_u, crusade, reward, done)
         return True
     if outpost_hit >= 0:
+        if is_tank:
+            if s.c_energy[i] < 1.0:
+                return True
+            s.c_energy[i] = 0.0
         if np.random.random() < hit_chance:
             ny, nx = s.n_y[outpost_hit], s.n_x[outpost_hit]
             s.n_hp[outpost_hit] -= dmg * (TANK_SIEGE_MULT if is_tank else 1.0)
@@ -2396,6 +2405,10 @@ def _soldier_strike(s, i, y, x, c, dmg, crusade, reward, done):
                 _lose_outpost(s, outpost_hit)
         return True
     if core_hit:
+        if is_tank:
+            if s.c_energy[i] < 1.0:
+                return True
+            s.c_energy[i] = 0.0
         if np.random.random() < hit_chance:
             s.n_hp[0] -= dmg * (TANK_SIEGE_MULT if is_tank else 1.0)
             loot = min(s.store[0], CORE_LOOT * (1.5 if is_tank else 1.0))
@@ -2409,6 +2422,10 @@ def _soldier_strike(s, i, y, x, c, dmg, crusade, reward, done):
                 _collapse_core(s, c, reward, done)
         return True
     if egg_hit >= 0:
+        if is_tank:
+            if s.c_energy[i] < 1.0:
+                return True
+            s.c_energy[i] = 0.0
         if s.e_kind[egg_hit] == OUTPOST:
             # Incubating Cerebrate eggs have a tough carapace: soldiers take many blows, Tanks crack them in ~3 shells.
             s.e_left[egg_hit] += 110.0 if is_tank else 35.0
@@ -2420,6 +2437,10 @@ def _soldier_strike(s, i, y, x, c, dmg, crusade, reward, done):
             _remove_egg(s, egg_hit)
         return True
     if best_u >= 0:
+        if is_tank:
+            if s.c_energy[i] < 1.0:
+                return True
+            s.c_energy[i] = 0.0
         if np.random.random() < hit_chance:
             by, bx = s.u_y[best_u], s.u_x[best_u]
             _bite_drone(s, i, best_u, dmg, reward, done)
@@ -2651,6 +2672,8 @@ def _critters_live(s, reward, done):
                     s.c_kind[i] = NONE
             continue
         if kind == SOLDIER or kind == TANK:
+            if kind == TANK and s.c_energy[i] < 1.0:
+                s.c_energy[i] = min(1.0, s.c_energy[i] + TANK_RELOAD)
             _soldier_act(s, i, reward, done)
             c = s.c_home[i]
             if 0 <= c < MAX_COLONIES and s.colonies[c, C_ALIVE] > 0:

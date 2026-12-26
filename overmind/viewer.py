@@ -965,8 +965,7 @@ class Viewer:
                   f"{np.count_nonzero(due & (s.u_kind == w.FIGHTER))}F{feral_tag}", (x, y), self.small, DIM)
         y += 18
         if hive.overmind_on:
-            paid = "    ".join(f"{name} {p:.1f}x" for name, p in zip(w.BROOD_NAMES, hive.payback) if p is not None)
-            line = "Payback   " + (paid or "waiting for the first clutch to grow up")
+            line = f"Biomass   {hive.info['biomass']:.1f}   /   Expected {hive.info['hive_value']:.1f}"
         else:
             line = "Overmind muted: laying workers at home by instinct"
         self.text(line, (x, y), self.small, DIM)

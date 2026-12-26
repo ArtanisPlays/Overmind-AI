@@ -27,6 +27,7 @@ fighting gets practised whatever the Overmind chooses to lay. World 0 is the rea
 
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
+import os
 
 import numpy as np
 import torch
@@ -37,13 +38,14 @@ from . import world as w
 
 torch.set_float32_matmul_precision("high")  # plenty for this, and noticeably faster
 
-SAVE_VERSION = 16  # 1: splitting hive. 2,3: early. 4: smart drones. 5: dim nests. 6: no strains/herds.
-LOADABLE_VERSIONS = (13, 14, 15, SAVE_VERSION)  # 16: Nomadic crawling Cerebrates
+SAVE_VERSION = 17  # 1: splitting hive. 2,3: early. 4: smart drones. 5: dim nests. 6: no strains/herds.
+LOADABLE_VERSIONS = (13, 14, 15, 16, SAVE_VERSION)  # 17: Unified single-objective Biomass Overmind PPO
 # 7: 4 identical strains. 8: fixed 4 morphs. 9: continuous egg traits + micro.
 # 10: swarm awareness + human colonies + GRU guardrail. 11: topographic elevation + day/night rhythms.
 # 12: Darwinian human camp lineages + archipelago gene pool. 13: 256x256 continent + Cerebrate tactical sub-brains.
 # 14: finite lives, replacement planning and nest economics. 15: True Brood-Cerebrates + feral broods.
 # 16: Nomadic crawling Cerebrates steered by dedicated Overmind migration calls.
+# 17: Single-objective future Swarm Biomass B(t) unified Overmind PPO (replaces hand-tuned ledger weights).
 
 DREAMS = 7  # hidden worlds lived alongside the real one
 SPARRING = 3  # how many of them are training grounds for fighters
@@ -62,12 +64,17 @@ RECALL_GATE_CAP = 2.5  # spectral-norm ceiling on GRU reset/update gates W_hh_r,
 DRONE_LEARNING_RATE = 1e-3
 GAMMA = 0.99
 LAMBDA = 0.95
+GAMMA_HIVE = 0.99  # per 8-tick Overmind thought (~800-tick / 1-season biomass horizon)
+LAMBDA_HIVE = 0.95
 CLIP = 0.2
 VALUE_WEIGHT = 0.5
+HIVE_LOSS_WEIGHT = 1.0  # first-class PPO weight for unified Swarm Biomass laying & critic
+HIVE_VALUE_WEIGHT = 1.0
+HIVE_VOICE_BLEND = 0.25  # organism Biomass advantage blended into regional voice & FiLM moods
 ENTROPY_WEIGHT = 0.01  # keeps the hive a little restless
 TARGET_KL = 0.03  # abandon a round once the brain has moved this far
-SHRINK_EVERY = 25  # learning rounds between shrink-and-perturb nudges
-SHRINK = 0.002  # how far each nudge moves the weights toward a newborn brain
+SHRINK_EVERY = 50  # gentle continual plasticity without erasing Transformer embeddings
+SHRINK = 0.0005
 
 THOUGHT_EVERY = 8  # ticks between Overmind thoughts; must divide ROLLOUT
 THOUGHTS = ROLLOUT // THOUGHT_EVERY
@@ -117,7 +124,7 @@ OVERMIND_CHANNELS = KNOWN + 2 + GLOBALS  # remembered map, weather in sight, and
 CEREBRATE_CHANNELS = KNOWN + 2 + 1  # strictly local 4x4 fine map + local weather + aura mask (no globals, no memory)
 CALM = 0.003  # penalty on loud moods, so they never saturate
 SCATTER = 0.3  # how much the Overmind varies what it says while learning, to find out what works
-VOICE_WEIGHT = 0.03  # say of those trials in the Overmind's lessons
+VOICE_WEIGHT = 0.15  # strong enough for Overmind moods/calls to actually train Transformer embeddings
 FORGETTING = 0.97  # how fast remembered places go stale, per thought
 
 WAIT = w.N_BROODS  # the fourth laying choice: save up, until the next thought
@@ -598,6 +605,28 @@ def credit_regions(credit, group, pos, groups, cell=REGION, grid=REGIONS):
     return out.view(2, groups, grid, grid)
 
 
+def swarm_biomass(s):
+    """Single true organism-level objective: total living Swarm biomass (drones + Cerebrates + Core + eggs + pantry).
+
+    Scaled in hundreds (B / 100) so V(s) = worth(whole) directly predicts expected future Swarm biomass
+    over the ~800-tick horizon with zero hand-tuned enemy price tables.
+    """
+    u = s.u_alive
+    if u.any():
+        t = s.u_traits[u]
+        is_f = s.u_kind[u] == w.FIGHTER
+        base = np.where(is_f, w.BASE_EGG_COST[w.FIGHTER], w.BASE_EGG_COST[w.WORKER])
+        load = t[:, 0] ** 1.6 * 0.55 + t[:, 1] ** 1.6 * 0.50 + t[:, 2] ** 1.6 * 0.45 + t[:, 3] ** 1.6 * 0.10
+        syn = 0.12 * (t[:, 0] + t[:, 1] + t[:, 2]) ** 2
+        drone_mass = float((base + load + syn).sum())
+    else:
+        drone_mass = 0.0
+    cer_mass = float(6.0 * (s.n_hp[1:][s.n_alive[1:]] / w.OUTPOST_HP).sum()) if s.n_alive[1:].any() else 0.0
+    core_mass = 12.0 * max(0.0, float(s.n_hp[0]) / w.CORE_HP)
+    egg_mass = 0.5 * float(s.e_alive.sum())
+    return (drone_mass + cer_mass + core_mass + egg_mass + float(s.store[0])) / 100.0
+
+
 class Memory:
     """One rollout in every world.
 
@@ -631,6 +660,20 @@ class Memory:
         self.node_pos = np.zeros((THOUGHTS, worlds, w.MAX_NODES, 2), np.int64)
         self.node_role = np.zeros((THOUGHTS, worlds, w.MAX_NODES), np.int64)
         self.node_inflow = np.zeros((THOUGHTS, worlds, w.MAX_NODES), np.float32)
+        # Unified Biomass Overmind PPO buffers (per 8-tick thought, per world).
+        self.hive_reward = torch.zeros((THOUGHTS, worlds), device=device)
+        self.hive_value = torch.zeros((THOUGHTS, worlds), device=device)
+        self.lay_active = torch.zeros((THOUGHTS, worlds), device=device, dtype=torch.bool)
+        self.lay_kind = torch.zeros((THOUGHTS, worlds), device=device, dtype=torch.long)
+        self.lay_region = torch.zeros((THOUGHTS, worlds), device=device, dtype=torch.long)
+        self.lay_strain = torch.zeros((THOUGHTS, worlds), device=device, dtype=torch.long)
+        self.lay_what_lp = torch.zeros((THOUGHTS, worlds), device=device)
+        self.lay_where_lp = torch.zeros((THOUGHTS, worlds), device=device)
+        self.lay_strain_lp = torch.zeros((THOUGHTS, worlds), device=device)
+        self.lay_trait_z = torch.zeros((THOUGHTS, worlds, w.N_TRAITS), device=device)
+        self.lay_trait_lp = torch.zeros((THOUGHTS, worlds), device=device)
+        self.lay_legal = torch.zeros((THOUGHTS, worlds, w.N_BROODS, REGIONS * REGIONS), device=device, dtype=torch.bool)
+        self.lay_may_wait = torch.zeros((THOUGHTS, worlds), device=device, dtype=torch.bool)
 
 
 class Hive:
@@ -652,7 +695,7 @@ class Hive:
         else:  # Evaluation islands start together with no sparring bonuses.
             self.worlds = [w.new_world(s) for s in islands]
         self.world = self.worlds[0]
-        self.pool = ThreadPoolExecutor(min(8, len(self.worlds)))
+        self.pool = ThreadPoolExecutor(min(os.cpu_count() or 8, len(self.worlds)))
         self.brain = Brain(size).to(self.device)
         self._new_optimizers()
         self.learning = True
@@ -660,7 +703,7 @@ class Hive:
         self.overmind_on = True
         self.cerebrates_on = True
         self.info = {"influence": 0.0, "reward": 0.0, "act_entropy": 1.0, "signal_entropy": 1.0,
-                     "kl": 0.0, "value_loss": 0.0}
+                     "kl": 0.0, "value_loss": 0.0, "biomass": 0.0, "hive_value": 0.0, "hive_value_loss": 0.0}
 
         count, n = len(self.worlds), w.MAX_UNITS
         self.recording = Memory(count, self.device, recall_size)
@@ -713,9 +756,15 @@ class Hive:
         self.judged = []
         self.laying_lessons = deque()
         self.brood_rounds = 0
-        self.payback = [None] * w.N_BROODS  # running average of value returned per food spent
+        self.payback = [None] * w.N_BROODS  # read-only telemetry (no longer drives Overmind training)
         self.last_clutch = None  # tick, kind, eggs, region y, region x
         self.wishes = torch.zeros(w.N_BROODS, REGIONS, REGIONS, device=self.device)
+        # Unified single-objective Biomass PPO state.
+        self.last_hive_value = torch.zeros(count, device=self.device)
+        self.last_lay = None
+        self.hive_advantage = torch.zeros((THOUGHTS, count), device=self.device)
+        self.hive_target = torch.zeros((THOUGHTS, count), device=self.device)
+        self.regular_mask = torch.tensor([s.drill[0] == 0 for s in self.worlds], device=self.device, dtype=torch.bool)
 
     def _new_optimizers(self):
         """Drones and the Overmind learn at their own pace. The Overmind's gradients are tiny, so
@@ -931,6 +980,9 @@ class Hive:
                 c_raw = torch.zeros_like(self.c_raw[:n])
         self.raw[:n], self.recall[:n], self.c_raw[:n] = raw.float(), recall.float(), c_raw.float()
         laying = tuple(t.float() for t in laying)
+        self.last_hive_value[:n] = laying[2]
+        self.info["hive_value"] = float(laying[2][0].item()) * 100.0
+        self.info["biomass"] = swarm_biomass(self.worlds[0]) * 100.0
         self.scatter[:n] = torch.randn_like(self.raw[:n]) * (SCATTER if self.learning and self.overmind_on else 0.0)
         if self.learning and self.overmind_on and self.cerebrates_on and aura.any():
             self.c_scatter[:n] = torch.randn_like(self.c_raw[:n]) * CEREBRATE_SCATTER * (aura > 0).float()
@@ -958,8 +1010,6 @@ class Hive:
         film = self.brain.film.weight
         self.info["influence"] = (self.moods[0, :MOODS].flatten(1).T @ film.T).abs().mean()
         self._lay(laying, seen[:, 0].cpu().numpy() > 0)
-        if self.learning:
-            self._judge()
 
     def _foresee(self, now, lived):
         """Compare the last forecast with how things went and how they look now."""
@@ -1058,6 +1108,21 @@ class Hive:
                 m.aura[k] = self.aura.half()
                 m.c_scatter[k] = self.c_scatter.half()
                 m.c_said[k] = (self.c_raw + self.c_scatter).half()
+                m.hive_value[k] = self.last_hive_value
+                m.lay_active[k].zero_()
+                if self.last_lay is not None:
+                    (act_m, l_kind, l_reg, l_str, l_wlp, l_plp, l_slp, l_tz, l_tlp, l_leg, l_mw) = self.last_lay
+                    m.lay_active[k] = act_m
+                    m.lay_kind[k] = l_kind
+                    m.lay_region[k] = l_reg
+                    m.lay_strain[k] = l_str
+                    m.lay_what_lp[k] = l_wlp
+                    m.lay_where_lp[k] = l_plp
+                    m.lay_strain_lp[k] = l_slp
+                    m.lay_trait_z[k] = l_tz
+                    m.lay_trait_lp[k] = l_tlp
+                    m.lay_legal[k] = l_leg
+                    m.lay_may_wait[k] = l_mw
                 for wi, s in enumerate(self.worlds):
                     m.node_pos[k, wi, :, 0] = s.n_y
                     m.node_pos[k, wi, :, 1] = s.n_x
@@ -1080,8 +1145,10 @@ class Hive:
             self.recording.reward[self.t] = self.reward.ravel()
             self.recording.done[self.t] = self.done.ravel()
             self.t += 1
-            if self.laying_lessons:
-                self._learn_one_clutch()
+            if self.t % THOUGHT_EVERY == 0:
+                k_done = self.t // THOUGHT_EVERY - 1
+                r_hive = [(1.0 - GAMMA_HIVE) * swarm_biomass(s) for s in self.worlds]
+                self.recording.hive_reward[k_done] = torch.tensor(r_hive, device=self.device, dtype=torch.float32)
             self.lesson_credit += self.lessons_per_tick
             while self.lesson_credit >= 1:
                 self.lesson_credit -= 1
@@ -1145,6 +1212,7 @@ class Hive:
         return out.detach().cpu().numpy()
 
     def _lay(self, laying, seen):
+        self.last_lay = None
         n = len(seen)
         worlds = self.worlds[:n]
         for s in worlds:
@@ -1209,20 +1277,11 @@ class Hive:
                 banner = 1 + strain if kind == w.OUTPOST else 0
                 self._place(k, kind, region // REGIONS, region % REGIONS, seen[k], banner, trait_list[k])
                 self.last_laid[k] = now[k]
-            if self.learning and len(self.album) == LEADUP:
-                decision = {
-                    "tick": int(now[k]), "thought": self.thoughts - 1, "world": int(k), "brood": self.broods[k],
-                    "kind": kind, "region": region, "what_logp": what_logp[k], "where_logp": place_logp[k],
-                    "strain": strain, "strain_logp": strain_logp[k],
-                    "trait_z": trait_z[k], "trait_logp": trait_logp[k],
-                    "worth": laying[2][k], "views": [view for view, _ in self.album], "recall": self.album[0][1],
-                    "legal": legal[k], "may_wait": may_wait[k],
-                }
-                self.pending[k].append(decision)
-                if kind == WAIT:
-                    self.saving[k].append(decision)
-                else:
-                    decision["savers"], self.saving[k] = list(self.saving[k]), deque(maxlen=MAX_SAVERS)
+        if self.learning and n == len(self.worlds):
+            active_mask = torch.zeros(n, device=self.device, dtype=torch.bool)
+            active_mask[torch.as_tensor(choosers, device=self.device, dtype=torch.long)] = True
+            self.last_lay = (active_mask, kinds, regions, strains, what_logp, place_logp, strain_logp,
+                             trait_z, trait_logp, legal, may_wait)
 
     def _place(self, k, kind, ry, rx, seen, strain=0, traits=None):
         if traits is None:
@@ -1380,6 +1439,24 @@ class Hive:
             running = delta + GAMMA * LAMBDA * going[t] * running
             advantage[t] = running
 
+        # Unified single-objective Swarm Biomass GAE across the 8-tick Overmind thought stream.
+        hive_adv = torch.zeros_like(m.hive_value)
+        h_run = torch.zeros_like(self.last_hive_value)
+        for k in reversed(range(THOUGHTS)):
+            nxt = self.last_hive_value if k == THOUGHTS - 1 else m.hive_value[k + 1]
+            delta = m.hive_reward[k] + GAMMA_HIVE * nxt - m.hive_value[k]
+            h_run = delta + GAMMA_HIVE * LAMBDA_HIVE * h_run
+            hive_adv[k] = h_run
+        self.hive_target = hive_adv + m.hive_value
+        reg = self.regular_mask
+        if reg.any():
+            ra = hive_adv[:, reg]
+            self.hive_advantage = (hive_adv - ra.mean()) / (ra.std() + 1e-4)
+        else:
+            self.hive_advantage = (hive_adv - hive_adv.mean()) / (hive_adv.std() + 1e-4)
+        if (m.lay_active & reg[None, :]).any():
+            self.brood_rounds += 1
+
         self._credit_voice(advantage)
         self.seer.study()
         ticks, units = np.nonzero(m.valid)
@@ -1390,7 +1467,8 @@ class Hive:
         self.sample = [
             torch.from_numpy(a[keep]).to(self.device) for a in (m.stats, m.pos, m.choice)
         ] + [a[self.sample_t, self.sample_u] for a in (m.logp, advantage, advantage + m.value)]
-        # Each lesson studies a couple of worlds, so the Overmind only has to rethink those.
+        # Scale worlds per lesson with parallel world count so 8/12/16 worlds stay at ~4 Overmind updates/rollout.
+        per_lesson = max(WORLDS_PER_LESSON, len(self.worlds) // 4)
         self.lessons = []
         self.settled_moods = None  # settled Overmind macro voice once Overmind lessons finish
         self.settled_c_moods = None  # settled Cerebrate local voice once Overmind lessons finish
@@ -1402,7 +1480,7 @@ class Hive:
             where = where.masked_fill(crowd & (torch.rand(len(ticks), device=self.device) < skip), -1)
         overmind_lessons, drone_lessons = [], []
         for epoch in range(EPOCHS):
-            for group in torch.randperm(len(self.worlds)).split(WORLDS_PER_LESSON):
+            for group in torch.randperm(len(self.worlds)).split(per_lesson):
                 group = group.sort().values.to(self.device)
                 rows = torch.isin(where, group).nonzero()[:, 0]
                 if len(rows):
@@ -1490,7 +1568,10 @@ class Hive:
         spread = ((credit_m.square() * self.listened).sum((0, 2, 3)) / active.clamp(min=1)).sqrt()
         # Damp sparse call channels so a handful of drones can't drown out the rest of the hive.
         trust = active / (active + 16.0)
-        self.voice_credit = credit_m * (trust / (spread + 0.15))[:, None, None]
+        # Blend organism-level Biomass advantage into voice & FiLM moods on regular worlds.
+        h_adv = self.hive_advantage.clamp(-3.0, 3.0) * self.regular_mask[None, :].float()
+        h_adv = h_adv.flatten()[:, None, None, None]
+        self.voice_credit = credit_m * (trust / (spread + 0.15))[:, None, None] + HIVE_VOICE_BLEND * h_adv
 
         # Fine 4x4 tactical voice credit: strictly a Cerebrate's own brood inside its own aura.
         brood_in = stats[:, w.CEREB_AURA] > 0.0
@@ -1527,6 +1608,59 @@ class Hive:
         loss = -torch.min(ratio * credit, ratio.clamp(1 - CLIP, 1 + CLIP) * credit)
         return (loss * listened).sum() / listened.sum().clamp(min=1)
 
+    def _hive_ppo_loss(self, laying, group):
+        """Unified single-objective Swarm Biomass PPO loss for worth(whole), what, where, strain, and traits."""
+        m = self.studying
+        reg_g = self.regular_mask[group].unsqueeze(0).expand(THOUGHTS, -1).flatten()
+        if not reg_g.any():
+            return laying[2].float().sum() * 0.0
+        worth = laying[2].float()[reg_g]
+        target_h = self.hive_target[:, group].flatten()[reg_g]
+        val_loss = F.smooth_l1_loss(worth, target_h)
+        self.info["hive_value_loss"] = float(val_loss.detach().item())
+        active = m.lay_active[:, group].flatten() & reg_g
+        if not active.any():
+            return HIVE_VALUE_WEIGHT * val_loss
+        lay_act = (*[t.float()[active] for t in laying[:5]], laying[5].float())
+        legal = m.lay_legal[:, group].flatten(0, 1)[active]
+        may_wait = m.lay_may_wait[:, group].flatten()[active]
+        what_lp, where_lp = laying_logp(lay_act, legal, may_wait)
+        kind = m.lay_kind[:, group].flatten()[active]
+        region = m.lay_region[:, group].flatten()[active]
+        strain = m.lay_strain[:, group].flatten()[active]
+        old_what = m.lay_what_lp[:, group].flatten()[active]
+        old_where = m.lay_where_lp[:, group].flatten()[active]
+        old_strain = m.lay_strain_lp[:, group].flatten()[active]
+        trait_z = m.lay_trait_z[:, group].flatten(0, 1)[active]
+        old_trait_lp = m.lay_trait_lp[:, group].flatten()[active]
+        adv = self.hive_advantage[:, group].flatten()[active]
+
+        rows = torch.arange(len(kind), device=self.device)
+        laid = (kind != WAIT).float()
+        hatches = (kind < w.OUTPOST).float()
+        founded = (kind == w.OUTPOST).float()
+        place = where_lp[rows, kind.clamp(max=w.N_BROODS - 1)]
+        banner_lp = F.log_softmax(lay_act[3], 1)
+        k_idx = (kind == w.FIGHTER).long()
+        mu = lay_act[4][rows, region, k_idx]
+        std = lay_act[5][k_idx]
+        t_logp = (-0.5 * ((trait_z - mu) / std).square() - std.log() - 0.5 * np.log(2 * np.pi)).sum(-1)
+        t_ent = (std.log() + 0.5 * (1 + np.log(2 * np.pi))).sum(-1)
+
+        def ppo_clip(logp, old_lp):
+            ratio = (logp - old_lp).clamp(-5, 5).exp()
+            return -torch.min(ratio * adv, ratio.clamp(1 - CLIP, 1 + CLIP) * adv)
+
+        p_loss = ppo_clip(what_lp[rows, kind], old_what).mean()
+        p_loss = p_loss + (ppo_clip(place[rows, region], old_where) * laid).mean()
+        p_loss = p_loss + (ppo_clip(banner_lp[rows, strain], old_strain) * founded).mean()
+        p_loss = p_loss + (ppo_clip(t_logp, old_trait_lp) * hatches).mean()
+        entropy = -(what_lp.exp() * what_lp).sum(1).mean() * WHAT_ENTROPY
+        entropy = entropy - ((banner_lp.exp() * banner_lp).sum(1) * founded).mean() * STRAIN_ENTROPY
+        entropy = entropy - ((place.exp() * place).sum(1) * laid).mean() * WHERE_ENTROPY
+        entropy = entropy + (t_ent * hatches).mean() * TRAIT_ENTROPY
+        return p_loss + HIVE_VALUE_WEIGHT * val_loss - entropy
+
     @torch.enable_grad()
     def _learn_one(self):
         if not self.lessons:
@@ -1538,10 +1672,11 @@ class Hive:
         stats, pos, choice, old_logp, advantage, target = (a[pick] for a in self.sample)
         # Rethink the whole rollout in order, so recall is learned through time.
         c_raw = None
+        laying = None
         has_aura = False
         with torch.autocast(self.device.type, torch.bfloat16):  # about twice as fast
             if with_overmind:
-                raw_moods, _, _ = self.brain.overmind(m.views[:, group], m.recall[group])
+                raw_moods, laying, _ = self.brain.overmind(m.views[:, group], m.recall[group])
                 thought = t // THOUGHT_EVERY * len(group) + torch.searchsorted(group, world)
                 aura = m.aura[:, group].flatten(0, 1).float()
                 has_aura = bool(self.overmind_on and self.cerebrates_on and aura.any())
@@ -1596,6 +1731,7 @@ class Hive:
         sig_entropy = -(sig_logp.exp() * sig_logp).sum(1).mean()
         loss = policy_loss + VALUE_WEIGHT * value_loss - ENTROPY_WEIGHT * (act_entropy + sig_entropy)
         if with_overmind and self.overmind_on:
+            loss = loss + HIVE_LOSS_WEIGHT * self._hive_ppo_loss(laying, group)
             loss = loss + VOICE_WEIGHT * self._voice_loss(raw_moods, group) + CALM * raw_moods.square().mean()
             if has_aura and c_raw is not None:
                 loss = loss + VOICE_WEIGHT * self._cerebrate_voice_loss(c_raw, group) + CALM * c_raw.square().mean()
@@ -1756,7 +1892,7 @@ class Hive:
         if "worlds" in data:
             n = min(len(self.worlds), len(data["worlds"]))  # fewer or extra dreams are fine
             version = data["version"]
-            legacy = version < SAVE_VERSION
+            legacy = version < 16
             pre_v15 = version < 15
             for optimizer, state in zip(self.optimizers, data["optimizers"]):
                 try:
@@ -1846,6 +1982,8 @@ class Hive:
                     s.n_moving.fill(False)
                 w.sanitize_colonies(s)
                 w.update_weather(s)
+            self.regular_mask = torch.tensor([s.drill[0] == 0 for s in self.worlds],
+                                             device=self.device, dtype=torch.bool)
             if pre_v15:
                 self.last_losses[:n] = np.stack([s.losses for s in self.worlds[:n]])
             else:
