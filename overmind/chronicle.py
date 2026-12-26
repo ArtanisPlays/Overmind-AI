@@ -12,12 +12,13 @@ from . import world as w
 @njit(cache=True)
 def landscape(terrain, elevation, food, meat, fertility, weather, light):
     """One pixel per tile, in pygame's x,y order, with topographic contours and day/night lighting."""
-    img = np.empty((w.SIZE, w.SIZE, 3), np.uint8)
-    details = np.zeros((w.SIZE, w.SIZE), np.uint8)
+    size = terrain.shape[0]
+    img = np.empty((size, size, 3), np.uint8)
+    details = np.zeros((size, size), np.uint8)
     shade_rg = 0.58 + 0.42 * light
     shade_b = 0.74 + 0.26 * light
-    for y in range(w.SIZE):
-        for x in range(w.SIZE):
+    for y in range(size):
+        for x in range(size):
             # Stable speckles give the eye landmarks while the camera moves.
             grain = ((x * 131 + y * 313 + x * y * 47) % 17) - 8
             if terrain[y, x] == w.WATER:
@@ -25,8 +26,8 @@ def landscape(terrain, elevation, food, meat, fertility, weather, light):
                     details[y, x] = 1
                 coast = ((y > 0 and terrain[y - 1, x] == w.LAND)
                          or (x > 0 and terrain[y, x - 1] == w.LAND)
-                         or (y < w.SIZE - 1 and terrain[y + 1, x] == w.LAND)
-                         or (x < w.SIZE - 1 and terrain[y, x + 1] == w.LAND))
+                         or (y < size - 1 and terrain[y + 1, x] == w.LAND)
+                         or (x < size - 1 and terrain[y, x + 1] == w.LAND))
                 if coast:
                     r, g, b = 46, 111 + grain, 126 + grain
                 else:

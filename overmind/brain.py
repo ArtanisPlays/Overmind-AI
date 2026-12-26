@@ -37,10 +37,10 @@ from . import world as w
 
 torch.set_float32_matmul_precision("high")  # plenty for this, and noticeably faster
 
-SAVE_VERSION = 12  # 1: splitting hive. 2,3: early. 4: smart drones. 5: dim nests. 6: no strains/herds.
+SAVE_VERSION = 13  # 1: splitting hive. 2,3: early. 4: smart drones. 5: dim nests. 6: no strains/herds.
 # 7: 4 identical strains. 8: fixed 4 morphs. 9: continuous egg traits + micro.
 # 10: swarm awareness + human colonies + GRU guardrail. 11: topographic elevation + day/night rhythms.
-# 12: Darwinian human camp lineages + archipelago gene pool.
+# 12: Darwinian human camp lineages + archipelago gene pool. 13: 256x256 continent + Cerebrate tactical sub-brains.
 
 DREAMS = 7  # hidden worlds lived alongside the real one
 SPARRING = 3  # how many of them are training grounds for fighters
@@ -68,9 +68,14 @@ SHRINK = 0.002  # how far each nudge moves the weights toward a newborn brain
 
 THOUGHT_EVERY = 8  # ticks between Overmind thoughts; must divide ROLLOUT
 THOUGHTS = ROLLOUT // THOUGHT_EVERY
-REGION = 8  # tiles per side of one Overmind region
+REGION = 16  # tiles per side of one Overmind macro sector (16x16 sectors on 256x256)
 REGIONS = w.SIZE // REGION
 TOKENS = 1 + REGIONS**2  # the hive as a whole, then every region
+CEREBRATE_CELL = 4  # tiles per side of one Cerebrate tactical micro-cell (4x sharper than Overmind)
+FINE_REGIONS = w.SIZE // CEREBRATE_CELL
+CEREBRATE_WIDTH = 48  # tiny ~37k-param local tactical conv net
+CEREBRATE_SCALE = 0.55  # bounded residual amplitude so Cerebrates refine, never drown out, the Overmind
+CEREBRATE_SCATTER = 0.25  # local tactical exploration noise inside Cerebrate auras
 MOODS = 3
 CALLS = 1 + 2 * w.STRAINS  # who is being called: loaded workers, then empty workers and fighters by strain
 LOADED = 0.5  # cargo that makes a worker follow the call for loaded ones
@@ -100,6 +105,7 @@ HORIZONS = (w.YEAR // 4, w.YEAR)  # ticks each forecast looks ahead
 GLOBALS = 13 + 2 * len(HORIZONS) + 2 * w.STRAINS + 2 * w.N_TRAITS  # season x2, day x2, pop, store, eggs, fighters,
 # outposts, stalkers, guardians, colonies_on, active_camps, forecasts & errors, squad shares, and mean traits
 OVERMIND_CHANNELS = KNOWN + 2 + GLOBALS  # remembered map, weather in sight, and hive globals (no self-echo)
+CEREBRATE_CHANNELS = KNOWN + 2 + 1  # strictly local 4x4 fine map + local weather + aura mask (no globals, no memory)
 CALM = 0.003  # penalty on loud moods, so they never saturate
 SCATTER = 0.3  # how much the Overmind varies what it says while learning, to find out what works
 VOICE_WEIGHT = 0.03  # say of those trials in the Overmind's lessons
@@ -378,6 +384,37 @@ def call_for(stats):
     return torch.where(fighter, 1 + w.STRAINS + strain, torch.where(stats[:, w.LOAD] >= LOADED, 0, 1 + strain))
 
 
+class Cerebrate(nn.Module):
+    """Shared-weight local tactical sub-brain (~37k params, memoryless, blind outside its aura).
+
+    Reads a 4x4-tile local view inside each grown Cerebrate's aura, FiLM-modulated by the
+    Overmind's macro sector directive, and outputs a bounded local tactical residual.
+    """
+
+    def __init__(self):
+        super().__init__()
+        self.conv1 = nn.Conv2d(CEREBRATE_CHANNELS, CEREBRATE_WIDTH, 3, padding=1)
+        self.film1 = nn.Conv2d(MESSAGES, 2 * CEREBRATE_WIDTH, 1)
+        self.conv2 = nn.Conv2d(CEREBRATE_WIDTH, CEREBRATE_WIDTH, 3, padding=1)
+        self.film2 = nn.Conv2d(MESSAGES, 2 * CEREBRATE_WIDTH, 1)
+        self.head = nn.Conv2d(CEREBRATE_WIDTH, MESSAGES, 1)
+        nn.init.zeros_(self.film1.bias)
+        nn.init.zeros_(self.film2.bias)
+        nn.init.orthogonal_(self.head.weight, 0.01)
+        nn.init.zeros_(self.head.bias)
+
+    def forward(self, fine_obs, aura, macro_raw):
+        # Hard information bottleneck: zero everything outside grown Cerebrate auras.
+        mask = (aura > 0).to(fine_obs.dtype)
+        x = torch.cat((fine_obs * mask, aura), 1)
+        cond = F.interpolate(macro_raw, size=fine_obs.shape[-2:], mode="bilinear", align_corners=False)
+        s1, b1 = self.film1(cond).chunk(2, 1)
+        h = F.silu((1 + s1.tanh()) * self.conv1(x) + b1) * mask
+        s2, b2 = self.film2(cond).chunk(2, 1)
+        h = F.silu((1 + s2.tanh()) * self.conv2(h) + b2) * mask
+        return self.head(h) * aura
+
+
 class Brain(nn.Module):
     """One set of drone reflexes, the Overmind that calls them, and a teacher for practice.
 
@@ -397,6 +434,7 @@ class Brain(nn.Module):
         self.teacher = nn.Sequential(nn.Linear(w.STRAIN, TEACHER), nn.Tanh(), nn.Linear(TEACHER, TEACHER), nn.Tanh(),
                                      nn.Linear(TEACHER, 2))
         self.overmind = Overmind(size)
+        self.cerebrate = Cerebrate()
         nn.init.orthogonal_(self.film.weight, 0.5)
         for head in (self.act, self.signal):
             nn.init.orthogonal_(head.weight, 0.01)
@@ -435,16 +473,21 @@ class Brain(nn.Module):
         return value[:, 0] + (value[:, 1] - value[:, 0]) * stats[:, w.KIND]
 
 
-def nearest_regions(pos):
-    """The top-left of the four regions around each position, and how far it is past that one."""
-    p = ((pos.float() + 0.5) / REGION - 0.5).clamp(0, REGIONS - 1)
-    lo = p.long().clamp(max=REGIONS - 2)
+def nearest_cells(pos, cell=REGION, grid=REGIONS):
+    """The top-left of the four cells around each position, and how far it is past that one."""
+    p = ((pos.float() + 0.5) / cell - 0.5).clamp(0, grid - 1)
+    lo = p.long().clamp(max=grid - 2)
     return lo, p - lo
 
 
+def nearest_regions(pos):
+    return nearest_cells(pos, REGION, REGIONS)
+
+
 def mood_at(moods, thought, pos):
-    """Blend the moods of the nearest regions, so there are no hard borders."""
-    lo, part = nearest_regions(pos)
+    """Blend the moods of the nearest cells (works for both 16x16 macro and 64x64 fine grids)."""
+    grid = moods.shape[-1]
+    lo, part = nearest_cells(pos, w.SIZE // grid, grid)
     fy, fx = part.unbind(1)
     y, x = lo.unbind(1)
     fy, fx = fy[:, None], fx[:, None]
@@ -454,19 +497,27 @@ def mood_at(moods, thought, pos):
     return top * (1 - fy) + bottom * fy
 
 
-def credit_regions(credit, group, pos, groups):
-    """The reverse of mood_at: hand each drone's fortune to the regions it was listening to.
+def voice_at(macro, cereb, thought, pos):
+    """Direct 16x16 Overmind mood plus 64x64 Cerebrate tactical refinement (exact match when cereb is silent)."""
+    out = mood_at(macro, thought, pos)
+    if cereb is not None:
+        out = out + mood_at(cereb, thought, pos)
+    return out
 
-    Returns the summed credit and how many listeners each region had, per group of drones.
+
+def credit_regions(credit, group, pos, groups, cell=REGION, grid=REGIONS):
+    """The reverse of mood_at: hand each drone's fortune to the cells it was listening to.
+
+    Returns the summed credit and how many listeners each cell had, per group of drones.
     """
-    lo, part = nearest_regions(pos)
-    out = torch.zeros(2, groups * REGIONS**2, device=pos.device)
+    lo, part = nearest_cells(pos, cell, grid)
+    out = torch.zeros(2, groups * grid**2, device=pos.device)
     for dy in (0, 1):
         for dx in (0, 1):
             share = (part[:, 0] if dy else 1 - part[:, 0]) * (part[:, 1] if dx else 1 - part[:, 1])
-            spot = (group * REGIONS + lo[:, 0] + dy) * REGIONS + lo[:, 1] + dx
+            spot = (group * grid + lo[:, 0] + dy) * grid + lo[:, 1] + dx
             out.index_add_(1, spot, torch.stack((share * credit, share)))
-    return out.view(2, groups, REGIONS, REGIONS)
+    return out.view(2, groups, grid, grid)
 
 
 class Memory:
@@ -481,6 +532,14 @@ class Memory:
         self.recall = torch.zeros((worlds, TOKENS, recall_size), device=device)  # as the rollout began
         self.scatter = torch.zeros((THOUGHTS, worlds, MESSAGES, REGIONS, REGIONS), device=device)  # variations tried
         self.said = torch.zeros_like(self.scatter)  # what was said with them, before squashing
+        # Local 4x4 Cerebrate rollout buffers (half precision to keep VRAM tiny).
+        self.fine_views = torch.zeros((THOUGHTS, worlds, KNOWN + 2, FINE_REGIONS, FINE_REGIONS),
+                                      device=device, dtype=torch.float16)
+        self.aura = torch.zeros((THOUGHTS, worlds, 1, FINE_REGIONS, FINE_REGIONS),
+                                device=device, dtype=torch.float16)
+        self.c_scatter = torch.zeros((THOUGHTS, worlds, MESSAGES, FINE_REGIONS, FINE_REGIONS),
+                                     device=device, dtype=torch.float16)
+        self.c_said = torch.zeros_like(self.c_scatter)
         self.logp = torch.zeros((ROLLOUT, slots), device=device)
         self.value = torch.zeros((ROLLOUT, slots), device=device)
         # These live on the CPU side of the world and are uploaded once per rollout.
@@ -516,6 +575,7 @@ class Hive:
         self.learning = True
         self.rounds = 0
         self.overmind_on = True
+        self.cerebrates_on = True
         self.info = {"influence": 0.0, "reward": 0.0, "act_entropy": 1.0, "signal_entropy": 1.0,
                      "kl": 0.0, "value_loss": 0.0}
 
@@ -537,9 +597,17 @@ class Hive:
         # The hive's shared memory of each map: every tile as it looked when last seen.
         self.all_known = torch.zeros(count, KNOWN, w.SIZE, w.SIZE, device=self.device)
         self.view = torch.zeros(count, OVERMIND_CHANNELS, REGIONS, REGIONS, device=self.device)
-        self.all_moods = torch.zeros(count, MESSAGES, REGIONS, REGIONS, device=self.device)  # what it means to say
-        self.heard = torch.zeros_like(self.all_moods)  # and what it says, with a little variation while learning
+        self.fine_view = torch.zeros(count, KNOWN + 2, FINE_REGIONS, FINE_REGIONS, device=self.device)
+        self.aura = torch.zeros(count, 1, FINE_REGIONS, FINE_REGIONS, device=self.device)
+        centers = torch.arange(FINE_REGIONS, device=self.device, dtype=torch.float32) * CEREBRATE_CELL + CEREBRATE_CELL * 0.5
+        self._fine_y, self._fine_x = centers[:, None], centers[None, :]
+        self.all_moods = torch.zeros(count, MESSAGES, REGIONS, REGIONS, device=self.device)  # Overmind macro field
+        self.heard = torch.zeros_like(self.all_moods)  # Overmind macro field with exploration scatter
+        self.c_moods = torch.zeros(count, MESSAGES, FINE_REGIONS, FINE_REGIONS, device=self.device)  # Cerebrate delta
+        self.c_heard = torch.zeros_like(self.c_moods)  # Cerebrate delta with local exploration scatter
         self.raw, self.scatter = torch.zeros_like(self.all_moods), torch.zeros_like(self.all_moods)
+        self.c_raw = torch.zeros_like(self.c_moods)
+        self.c_scatter = torch.zeros_like(self.c_moods)
         self.recall = torch.zeros(count, TOKENS, recall_size, device=self.device)
         self.since_thought = THOUGHT_EVERY
 
@@ -573,7 +641,7 @@ class Hive:
                     if name.startswith("overmind.recall.weight")]
         recall_ids = {id(p) for p in recall_w}
         mind = [p for name, p in self.brain.named_parameters()
-                if name.startswith(("overmind.", "film.")) and id(p) not in recall_ids]
+                if name.startswith(("overmind.", "cerebrate.", "film.")) and id(p) not in recall_ids]
         mind_ids = {id(p) for p in mind} | recall_ids
         drones = [p for p in self.brain.parameters() if id(p) not in mind_ids]
         mind_rate = XL_LEARNING_RATE if self.size == "xl" else LEARNING_RATE
@@ -594,6 +662,12 @@ class Hive:
     @property
     def moods(self):
         return self.all_moods[:1]
+
+    @property
+    def tactical_moods(self):
+        macro = F.interpolate(self.all_moods[:1], size=(FINE_REGIONS, FINE_REGIONS),
+                              mode="bilinear", align_corners=False)
+        return macro + self.c_moods[:1]
 
     @property
     def outlook(self):
@@ -661,6 +735,26 @@ class Hive:
                     row[k * w.N_TRAITS:(k + 1) * w.N_TRAITS] = s.u_traits[mine].mean(0)
         return out
 
+    def _cerebrate_aura(self):
+        """Smooth [0, 1] tactical aura around grown Cerebrates (slots 1..MAX_NODES-1, never Core)."""
+        aura = torch.zeros(len(self.worlds), 1, FINE_REGIONS, FINE_REGIONS, device=self.device)
+        inner = float(w.CEREBRATE_RADIUS - 6)
+        outer = float(w.CEREBRATE_RADIUS)
+        span = max(1.0, outer - inner)
+        for k, s in enumerate(self.worlds):
+            for n in range(1, w.MAX_NODES):
+                if s.n_alive[n]:
+                    dist = torch.hypot(self._fine_y - float(s.n_y[n]), self._fine_x - float(s.n_x[n]))
+                    w_n = ((outer - dist) / span).clamp(0.0, 1.0)
+                    aura[k, 0] = torch.maximum(aura[k, 0], w_n)
+        return aura
+
+    def _cerebrate_voice(self, c_raw, aura):
+        if not (self.overmind_on and self.cerebrates_on) or c_raw is None:
+            return torch.zeros(aura.shape[0], MESSAGES, FINE_REGIONS, FINE_REGIONS,
+                               device=aura.device, dtype=aura.dtype)
+        return CEREBRATE_SCALE * c_raw.tanh() * aura
+
     def _think(self, maps):
         seen = self._remember(maps)
         lived = (self.crowd / self.crowd_ticks if self.crowd_ticks
@@ -672,6 +766,15 @@ class Hive:
         v[:, SINGLES] = count.sign() * count.abs().log1p()
         weather = torch.from_numpy(np.stack([s.weather for s in self.worlds])).to(self.device)
         v[:, KNOWN:KNOWN + 2] = F.avg_pool2d(weather * seen, REGION)
+
+        # Strictly local 4x4 view for grown Cerebrates (zero globals, zero memory).
+        fv = self.fine_view
+        fv[:, :KNOWN] = F.avg_pool2d(self.all_known, CEREBRATE_CELL)
+        fcount = fv[:, SINGLES] * CEREBRATE_CELL**2
+        fv[:, SINGLES] = fcount.sign() * fcount.abs().log1p()
+        fv[:, KNOWN:KNOWN + 2] = F.avg_pool2d(weather * seen, CEREBRATE_CELL)
+        self.aura = self._cerebrate_aura()
+
         situation = np.array([self._situation(s) for s in self.worlds], float)
         remembered = self.all_known[:, [1, -1]].mean((2, 3)).cpu().numpy()  # food, freshness
         senses = np.concatenate([situation, 5 * remembered[:, :1], remembered[:, 1:]], 1)
@@ -682,10 +785,24 @@ class Hive:
         use_bf16 = torch.get_float32_matmul_precision() != "highest"
         with torch.autocast(self.device.type, torch.bfloat16, enabled=use_bf16):
             raw, laying, recall = self.brain.overmind(v[None], before)
-        self.raw, self.recall = raw.float(), recall.float()
+            if self.overmind_on and self.cerebrates_on and self.aura.any():
+                c_raw = self.brain.cerebrate(fv, self.aura, raw)
+            else:
+                c_raw = torch.zeros_like(self.c_raw)
+        self.raw, self.recall, self.c_raw = raw.float(), recall.float(), c_raw.float()
         laying = tuple(t.float() for t in laying)
         self.scatter = torch.randn_like(self.raw) * (SCATTER if self.learning and self.overmind_on else 0.0)
+        if self.learning and self.overmind_on and self.cerebrates_on and self.aura.any():
+            self.c_scatter = torch.randn_like(self.c_raw) * CEREBRATE_SCATTER * (self.aura > 0).float()
+        else:
+            self.c_scatter.zero_()
         self.all_moods, self.heard = self._voice(self.raw), self._voice(self.raw + self.scatter)
+        if self.overmind_on and self.cerebrates_on and self.aura.any():
+            self.c_moods = self._cerebrate_voice(self.c_raw, self.aura)
+            self.c_heard = self._cerebrate_voice(self.c_raw + self.c_scatter, self.aura)
+        else:
+            self.c_moods.zero_()
+            self.c_heard.zero_()
         if self.learning:  # half precision is plenty, and hundreds of these are kept
             self.album.append((v.half(), before.half()))
         self._foresee(self.seer.forecast(senses, lived), lived)
@@ -739,7 +856,8 @@ class Hive:
             pos = torch.from_numpy(here).to(self.device)
             index = idx // w.MAX_UNITS
             stats = torch.from_numpy(senses).to(self.device)
-            act_logp, sig_logp = self.brain(stats, mood_at(self.heard, index, pos))
+            c_field = self.c_heard if (self.overmind_on and self.cerebrates_on and self.aura.any()) else None
+            act_logp, sig_logp = self.brain(stats, voice_at(self.heard, c_field, index, pos))
             action, signal = self._sample(act_logp), self._sample(sig_logp)
             logp = act_logp.gather(1, action[:, None])[:, 0] + sig_logp.gather(1, signal[:, None])[:, 0]
             value = self.brain.judge(stats)
@@ -756,6 +874,10 @@ class Hive:
             if starting:
                 k = t // THOUGHT_EVERY
                 m.views[k], m.scatter[k], m.said[k] = self.view, self.scatter, self.raw + self.scatter
+                m.fine_views[k] = self.fine_view.half()
+                m.aura[k] = self.aura.half()
+                m.c_scatter[k] = self.c_scatter.half()
+                m.c_said[k] = (self.c_raw + self.c_scatter).half()
             if t == 0:
                 m.recall = before
             m.valid[t] = alive
@@ -1050,7 +1172,8 @@ class Hive:
         ] + [a[self.sample_t, self.sample_u] for a in (m.logp, advantage, advantage + m.value)]
         # Each lesson studies a couple of worlds, so the Overmind only has to rethink those.
         self.lessons = []
-        self.settled_moods = None  # the Overmind's messages, once it has finished this round's lessons
+        self.settled_moods = None  # settled Overmind macro voice once Overmind lessons finish
+        self.settled_c_moods = None  # settled Cerebrate local voice once Overmind lessons finish
         where = self.sample_u // w.MAX_UNITS
         crowd = self.sample[0][:, w.KIND] < 0.5
         if len(ticks) > MAX_SAMPLES:
@@ -1098,14 +1221,24 @@ class Hive:
             if mine.any():
                 credit[mine] -= credit[mine].mean()
         group = (k * len(self.worlds) + slot // w.MAX_UNITS) * CALLS + call
-        both = credit_regions(credit, group, pos, count * CALLS).unflatten(1, (count, CALLS))
-        credit, listeners = torch.cat((both.sum(2, keepdim=True), both), 2)  # moods, then the calls
+        both = credit_regions(credit, group, pos, count * CALLS, REGION, REGIONS).unflatten(1, (count, CALLS))
+        credit_m, listeners = torch.cat((both.sum(2, keepdim=True), both), 2)  # moods, then the calls
         self.listened = listeners > 0.1
         active = self.listened.sum((0, 2, 3))
-        spread = ((credit.square() * self.listened).sum((0, 2, 3)) / active.clamp(min=1)).sqrt()
+        spread = ((credit_m.square() * self.listened).sum((0, 2, 3)) / active.clamp(min=1)).sqrt()
         # Damp sparse call channels so a handful of drones can't drown out the rest of the hive.
         trust = active / (active + 16.0)
-        self.voice_credit = credit * (trust / (spread + 0.15))[:, None, None]
+        self.voice_credit = credit_m * (trust / (spread + 0.15))[:, None, None]
+
+        # Fine 4x4 tactical voice credit for grown Cerebrates (strictly inside auras).
+        fboth = credit_regions(credit, group, pos, count * CALLS, CEREBRATE_CELL, FINE_REGIONS).unflatten(1, (count, CALLS))
+        fcredit, flisteners = torch.cat((fboth.sum(2, keepdim=True), fboth), 2)
+        in_aura = m.aura.flatten(0, 1) > 0
+        self.c_listened = (flisteners > 0.1) & in_aura
+        factive = self.c_listened.sum((0, 2, 3))
+        fspread = ((fcredit.square() * self.c_listened).sum((0, 2, 3)) / factive.clamp(min=1)).sqrt()
+        ftrust = factive / (factive + 16.0)
+        self.c_voice_credit = fcredit * (ftrust / (fspread + 0.15))[:, None, None]
 
     def _voice_loss(self, raw, group):
         """Make variations likelier where the drones who heard them did well."""
@@ -1115,6 +1248,18 @@ class Hive:
         change = (scatter.square() - (said - raw).square()) / (2 * SCATTER**2)
         change = torch.cat((change[:, :MOODS].sum(1, keepdim=True), change[:, MOODS:].unflatten(1, (CALLS, 2)).sum(2)), 1)
         ratio, credit, listened = change.clamp(-5, 5).exp(), self.voice_credit[here], self.listened[here]
+        loss = -torch.min(ratio * credit, ratio.clamp(1 - CLIP, 1 + CLIP) * credit)
+        return (loss * listened).sum() / listened.sum().clamp(min=1)
+
+    def _cerebrate_voice_loss(self, c_raw, group):
+        """Fine-grid local tactical PPO credit for Cerebrates inside their own auras."""
+        m = self.studying
+        here = (torch.arange(THOUGHTS, device=self.device)[:, None] * len(self.worlds) + group).flatten()
+        said = m.c_said.flatten(0, 1)[here].float()
+        scatter = m.c_scatter.flatten(0, 1)[here].float()
+        change = (scatter.square() - (said - c_raw).square()) / (2 * CEREBRATE_SCATTER**2)
+        change = torch.cat((change[:, :MOODS].sum(1, keepdim=True), change[:, MOODS:].unflatten(1, (CALLS, 2)).sum(2)), 1)
+        ratio, credit, listened = change.clamp(-5, 5).exp(), self.c_voice_credit[here], self.c_listened[here]
         loss = -torch.min(ratio * credit, ratio.clamp(1 - CLIP, 1 + CLIP) * credit)
         return (loss * listened).sum() / listened.sum().clamp(min=1)
 
@@ -1128,18 +1273,42 @@ class Hive:
         t, world, m = self.sample_t[pick], self.sample_u[pick] // w.MAX_UNITS, self.studying
         stats, pos, choice, old_logp, advantage, target = (a[pick] for a in self.sample)
         # Rethink the whole rollout in order, so recall is learned through time.
+        c_raw = None
+        has_aura = False
         with torch.autocast(self.device.type, torch.bfloat16):  # about twice as fast
             if with_overmind:
                 raw_moods, _, _ = self.brain.overmind(m.views[:, group], m.recall[group])
                 thought = t // THOUGHT_EVERY * len(group) + torch.searchsorted(group, world)
+                aura = m.aura[:, group].flatten(0, 1).float()
+                has_aura = bool(self.overmind_on and self.cerebrates_on and aura.any())
+                raw_moods = raw_moods.float()
+                if has_aura:
+                    fv = m.fine_views[:, group].flatten(0, 1).float()
+                    c_raw = self.brain.cerebrate(fv, aura, raw_moods).float()
+                    c_scatter = m.c_scatter[:, group].flatten(0, 1).float()
+                    c_voice = self._cerebrate_voice(c_raw + c_scatter, aura)
+                else:
+                    c_voice = None
+                scatter = m.scatter[:, group].flatten(0, 1)
+                macro_voice = self._voice(raw_moods + scatter)
             else:
                 if self.settled_moods is None:
                     with torch.no_grad():
-                        self.settled_moods, _, _ = self.brain.overmind(m.views, m.recall)
-                raw_moods, thought = self.settled_moods, t // THOUGHT_EVERY * len(self.worlds) + world
-            raw_moods = raw_moods.float()
-            scatter = (m.scatter[:, group] if with_overmind else m.scatter).flatten(0, 1)
-            act_logp, sig_logp = self.brain(stats, mood_at(self._voice(raw_moods + scatter), thought, pos))
+                        settled_macro, _, _ = self.brain.overmind(m.views, m.recall)
+                        settled_macro = settled_macro.float()
+                        self.settled_moods = self._voice(settled_macro + m.scatter.flatten(0, 1))
+                        aura_all = m.aura.flatten(0, 1).float()
+                        if self.overmind_on and self.cerebrates_on and aura_all.any():
+                            fv_all = m.fine_views.flatten(0, 1).float()
+                            settled_c = self.brain.cerebrate(fv_all, aura_all, settled_macro).float()
+                            c_sc_all = m.c_scatter.flatten(0, 1).float()
+                            self.settled_c_moods = self._cerebrate_voice(settled_c + c_sc_all, aura_all)
+                        else:
+                            self.settled_c_moods = None
+                macro_voice, c_voice = self.settled_moods, self.settled_c_moods
+                thought = t // THOUGHT_EVERY * len(self.worlds) + world
+                raw_moods = None
+            act_logp, sig_logp = self.brain(stats, voice_at(macro_voice, c_voice, thought, pos))
             value = self.brain.judge(stats)
         act_logp, sig_logp, value = act_logp.float(), sig_logp.float(), value.float()
         logp = act_logp.gather(1, choice[:, :1])[:, 0] + sig_logp.gather(1, choice[:, 1:])[:, 0]
@@ -1162,8 +1331,10 @@ class Hive:
         sig_entropy = -(sig_logp.exp() * sig_logp).sum(1).mean()
         loss = policy_loss + VALUE_WEIGHT * value_loss - ENTROPY_WEIGHT * (act_entropy + sig_entropy)
         if with_overmind and self.overmind_on:
-            loss = loss + VOICE_WEIGHT * self._voice_loss(raw_moods, group)
-        self._improve(loss + CALM * raw_moods.square().mean())
+            loss = loss + VOICE_WEIGHT * self._voice_loss(raw_moods, group) + CALM * raw_moods.square().mean()
+            if has_aura and c_raw is not None:
+                loss = loss + VOICE_WEIGHT * self._cerebrate_voice_loss(c_raw, group) + CALM * c_raw.square().mean()
+        self._improve(loss)
 
         if not self.lessons or len(self.lessons) % 4 == 0:  # reading values back stalls the GPU
             kl, vl, ae, se = torch.stack(
@@ -1216,11 +1387,23 @@ class Hive:
         self.overmind_on = on
         self.all_moods.zero_()
         self.heard.zero_()
+        self.c_moods.zero_()
+        self.c_heard.zero_()
         if not on:
             self.info["influence"] = 0.0
             self.wishes.zero_()
         self.since_thought = THOUGHT_EVERY
         self.set_learning(self.learning)  # don't mix experience from both regimes
+
+    def set_cerebrates(self, on):
+        """Toggle local Cerebrate tactical sub-brains independently for 3-way hierarchy ablation."""
+        self.cerebrates_on = on
+        self.c_raw.zero_()
+        self.c_scatter.zero_()
+        self.c_moods.zero_()
+        self.c_heard.zero_()
+        self.since_thought = THOUGHT_EVERY
+        self.set_learning(self.learning)
 
     def _look(self, units):
         """What some drones of the real world feel at this moment."""
@@ -1229,7 +1412,7 @@ class Hive:
 
     @torch.no_grad()
     def compare_actions(self):
-        """Compare the active thought with silence, holding eyes and weights fixed."""
+        """Compare the active thought (Overmind + Cerebrates) with silence, holding eyes and weights fixed."""
         s = self.world
         alive = np.flatnonzero(s.u_alive)
         if not len(alive):
@@ -1237,7 +1420,8 @@ class Hive:
             return alive, empty, empty
         pos = torch.as_tensor(np.stack((s.u_y[alive], s.u_x[alive]), 1), device=self.device)
         stats = self._look(alive)
-        active = mood_at(self.moods, torch.zeros_like(pos[:, 0]), pos)
+        c_field = self.c_moods[:1] if (self.overmind_on and self.cerebrates_on and self.aura[0].any()) else None
+        active = voice_at(self.moods, c_field, torch.zeros_like(pos[:, 0]), pos)
         messages = torch.cat((active, torch.zeros_like(active)))
         logp, _ = self.brain(stats.repeat(2, 1), messages)
         live, quiet = logp.exp().cpu().numpy().reshape(2, len(alive), w.N_ACTIONS)
@@ -1248,7 +1432,8 @@ class Hive:
         """What unit i currently wants to do: (action probabilities, signal probabilities)."""
         s = self.world
         pos = torch.tensor([[s.u_y[i], s.u_x[i]]], device=self.device)
-        a, g = self.brain(self._look([i]), mood_at(self.moods, torch.zeros_like(pos[:, 0]), pos))
+        c_field = self.c_moods[:1] if (self.overmind_on and self.cerebrates_on and self.aura[0].any()) else None
+        a, g = self.brain(self._look([i]), voice_at(self.moods, c_field, torch.zeros_like(pos[:, 0]), pos))
         return a.exp()[0].tolist(), g.exp()[0].tolist()
 
     # --- saving --------------------------------------------------------------
@@ -1297,6 +1482,10 @@ class Hive:
         self._new_optimizers()
         self.all_moods.zero_()
         self.heard.zero_()
+        self.c_moods.zero_()
+        self.c_heard.zero_()
+        self.c_raw.zero_()
+        self.c_scatter.zero_()
         self.recall = torch.zeros_like(self.recall)
         if "worlds" in data:
             for optimizer, state in zip(self.optimizers, data["optimizers"]):

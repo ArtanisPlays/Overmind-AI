@@ -438,10 +438,15 @@ class Viewer:
             self.screen.blits([(art, p) for p in zip(sx[show].tolist(), sy[show].tolist())], False)
 
         for ny, nx in [s.core, *zip(*frame.bodies["outpost"])]:
+            is_core = (ny, nx) == tuple(s.core)
             reach = (2 * w.DROP_RADIUS + 1) * scale
-            pygame.draw.rect(self.screen, HIVE if (ny, nx) == tuple(s.core) else MINT,
+            pygame.draw.rect(self.screen, HIVE if is_core else MINT,
                              ((nx - w.DROP_RADIUS - left) * scale, (ny - w.DROP_RADIUS - top) * scale, reach, reach),
                              1, border_radius=int(scale))
+            if not is_core and self.hive.cerebrates_on and self.hive.overmind_on:
+                cx_px = round((nx + 0.5 - left) * scale)
+                cy_px = round((ny + 0.5 - top) * scale)
+                pygame.draw.circle(self.screen, MINT, (cx_px, cy_px), max(6, round(w.CEREBRATE_RADIUS * scale)), 1)
         put(s.core[:1], s.core[1:], "overmind")
         if scale >= 13 and (self.clip or self.overlay == 0):
             tiles = frame.details[y0:y1, x0:x1]
@@ -535,8 +540,8 @@ class Viewer:
             p = np.clip(self.hive.world.pher.transpose(2, 1, 0), 0, 1)
             g[:] = np.minimum(255, g * 0.35 + 255 * np.sqrt(p) * 0.8).astype(np.uint8)
         elif self.overlay == CALLS:
-            mood = F.interpolate(self.hive.moods[:, :3], size=(w.SIZE, w.SIZE), mode="bilinear", align_corners=False)
-            rgb = (mood[0].permute(2, 1, 0).cpu().numpy() + 1) / 2
+            mood = F.interpolate(self.hive.tactical_moods[:, :3], size=(w.SIZE, w.SIZE), mode="bilinear", align_corners=False)
+            rgb = np.clip((mood[0].permute(2, 1, 0).cpu().numpy() + 1) / 2, 0, 1)
             g[:] = (g * 0.35 + rgb * 255 * 0.6).astype(np.uint8)
         elif self.overlay == 3:
             fresh = self.hive.known[-1].cpu().numpy().T[:, :, None]
@@ -576,7 +581,32 @@ class Viewer:
                 a, b = point(y + dy * reach, x + dx * reach)
                 pygame.draw.line(self.screen, color, point(y, x), (a, b), 2)
                 pygame.draw.polygon(self.screen, color, [(a + 5*dx, b + 5*dy), (a - 3*dy, b + 3*dx), (a + 3*dy, b - 3*dx)])
-        heading = "THE OVERMIND CALLS" if self.hive.overmind_on else "OVERMIND MUTED"
+        # Inside grown Cerebrate auras, draw fine local tactical vectors (4x4 cells).
+        if self.hive.overmind_on and self.hive.cerebrates_on and self.hive.aura[0].any():
+            fcalls = self.hive.tactical_moods[0, 3:].cpu().numpy()
+            fn = fcalls.shape[-1]
+            fside = w.SIZE / fn
+            fcalls = fcalls.reshape(-1, 2, fn, fn)
+            fempty, ffighter = fcalls[1:1 + w.STRAINS], fcalls[1 + w.STRAINS:]
+            fshown = (fempty.mean(0), fcalls[0], ffighter.mean(0)) if k == 0 else (fempty[k - 1], fcalls[0], ffighter[k - 1])
+            aura0 = self.hive.aura[0, 0].cpu().numpy()
+            stride = 1 if self.zoom >= 1.8 else 2
+            for (dys, dxs), color in zip(fshown, (MINT, GOLD, FIGHTER)):
+                for fy in range(0, fn, stride):
+                    for fx in range(0, fn, stride):
+                        if aura0[fy, fx] < 0.25:
+                            continue
+                        length = float(np.hypot(dys[fy, fx], dxs[fy, fx]))
+                        if length < 0.12:
+                            continue
+                        dy, dx = float(dys[fy, fx] / length), float(dxs[fy, fx] / length)
+                        reach = fside * min(1.0, length) * 0.85
+                        y, x = (fy + 0.5) * fside - 0.5, (fx + 0.5) * fside - 0.5
+                        a, b = point(y + dy * reach, x + dx * reach)
+                        pygame.draw.line(self.screen, color, point(y, x), (a, b), 1)
+                        pygame.draw.circle(self.screen, color, (a, b), 2)
+        heading = "THE OVERMIND & CEREBRATES" if (self.hive.overmind_on and self.hive.cerebrates_on) else (
+            "THE OVERMIND CALLS" if self.hive.overmind_on else "OVERMIND MUTED")
         who = ("All squads together", "Squad 1", "Squad 2")[k]
         w_label = ("White   empty workers", "Blue   Squad 1 workers", "Green   Squad 2 workers")[k]
         f_label = ("Pink   fighters", "Pink   Squad 1 fighters", "Amber   Squad 2 fighters")[k]
@@ -687,7 +717,11 @@ class Viewer:
             return ["The Overmind", f"Food stored {s.store[0]:.1f}    Eggs {s.e_alive.sum()}"]
         for n in np.flatnonzero(s.n_alive[1:]) + 1:
             if s.n_y[n] == y and s.n_x[n] == x:
-                return ["Outpost", f"Health {s.n_hp[n] / w.OUTPOST_HP:.0%}    Age {s.n_age[n]:,}"]
+                return [
+                    "Cerebrate   /   Tactical Sub-Brain",
+                    f"Health {s.n_hp[n] / w.OUTPOST_HP:.0%}    Age {s.n_age[n]:,}t    Aura {w.CEREBRATE_RADIUS}t",
+                    f"Upkeep {w.OUTPOST_UPKEEP:.3f} food/t    Status {'Active' if self.hive.cerebrates_on else 'Muted'}",
+                ]
         if self.overlay == 0 and s.terrain[y, x] == w.LAND:
             e = float(s.elevation[y, x])
             zone = "High ground (+sight/+dmg)" if e >= w.ELEVATION_HIGH else "Lowland (lush)" if e < 0.35 else "Midland"
@@ -827,8 +861,9 @@ class Viewer:
             ("Drought", drought, lambda: w.toggle_drought(s)),
             ("Learning", hive.learning, lambda: hive.set_learning(not hive.learning)),
             ("Overmind", hive.overmind_on, lambda: hive.set_overmind(not hive.overmind_on)),
+            ("Cerebrates", hive.cerebrates_on, lambda: hive.set_cerebrates(not hive.cerebrates_on)),
         ]
-        y = self.button_row(x, y + 4, [n for n, _, _ in switches], lambda k: switches[k][1], lambda k: switches[k][2](), 3)
+        y = self.button_row(x, y + 4, [n for n, _, _ in switches], lambda k: switches[k][1], lambda k: switches[k][2](), 4)
         y += 9
         info = hive.info
         self.text("BRAIN", (x, y), self.small, MINT)
@@ -862,7 +897,7 @@ class Viewer:
         y += 20
         eggs = sum(len(n[k][0]) for k in ("egg", "fighter egg", "outpost egg"))
         cells = (("egg", eggs, "eggs"), ("hauler", len(n["hauler"][0]), "hauling"),
-                 ("fighter", len(n["fighter"][0]), "fighters"), ("outpost", len(n["outpost"][0]), "outposts"))
+                 ("fighter", len(n["fighter"][0]), "fighters"), ("outpost", len(n["outpost"][0]), "cereb"))
         for k, (art, count, name) in enumerate(cells):
             cx = x + k * width // 4
             self.screen.blit(self.sprite(art, 16), (cx, y + 1))
@@ -877,7 +912,8 @@ class Viewer:
         y += 18
         if hive.last_clutch:
             tick, kind, count, ry, rx, strain, traits = hive.last_clutch
-            away = w.SIZE // len(hive.wishes[0]) * np.hypot(ry + 0.5 - s.core[0] / 8, rx + 0.5 - s.core[1] / 8)
+            region = w.SIZE // len(hive.wishes[0])
+            away = region * np.hypot(ry + 0.5 - s.core[0] / region, rx + 0.5 - s.core[1] / region)
             g = f" (B{traits[0]:.1f} S{traits[1]:.1f} H{traits[2]:.1f} V{traits[3]:.1f})" if kind != w.OUTPOST else ""
             line = f"Last laid {count} {w.BROOD_NAMES[kind]}{'s' if count > 1 else ''}{g}, {away:.0f}t away"
             self.text(line, (x, y), self.small, DIM)

@@ -115,7 +115,7 @@ def test_drones_only_feel_what_is_near():
     s = empty_field()
     stats = np.zeros((w.MAX_UNITS, w.N_STATS), np.float32)
     y, x = map(int, s.core)
-    far = (y, (x + 50) % w.SIZE)
+    far = (y, (x + w.SIZE // 3) % w.SIZE)
     assert w.seed_drone(s, y, x + 6) and w.seed_drone(s, *far)
     s.food[far[0] - 1, far[1]] = 0.7
     s.food[far[0] - 2, far[1]] = 1.0  # out of reach
@@ -417,16 +417,17 @@ def test_save_and_load(hive, tmp_path):
 
 def test_weather_changes_food_and_energy_and_can_be_disabled():
     s = empty_field()
+    mid = w.SIZE // 2
     s.clock[w.TICK] = 2000
-    s.blooms[:, 0], s.blooms[:, 1], s.blooms[:, 4], s.blooms[:, 5] = 64, 30, 500, 2000
+    s.blooms[:, 0], s.blooms[:, 1], s.blooms[:, 4], s.blooms[:, 5] = mid, 30, 500, 2000
     w.set_challenge(s, w.TEMPEST)
-    assert s.weather[0, 64, 30] == 1 and s.weather[0, 64, 100] == 0
-    assert s.weather[1, 64, 0] == 1
+    assert s.weather[0, mid, 30] == 1 and s.weather[0, mid, 100] == 0
+    assert s.weather[1, mid, 0] == 1
     s.food[:] = 0.3
     s.fertility[:] = 1
     w._land_lives(s)
-    assert s.food[64, 30] > s.food[64, 100]
-    assert w.seed_drone(s, 64, 100)
+    assert s.food[mid, 30] > s.food[mid, 100]
+    assert w.seed_drone(s, mid, 100)
     initial = s.u_energy[0]
     act(s, 0, w.ATTACK)
     upkeep = w.trait_upkeep(*s.u_traits[0])
@@ -544,7 +545,7 @@ def test_outposts_extend_the_hive_and_wither_unpaid():
     act(s, 0, w.EAT)
     assert s.store[0] > before and s.ledger[3, 0] > 0
     s.store[0] = 0
-    for _ in range(250):
+    for _ in range(int(w.OUTPOST_HP / 0.02) + 20):
         w._outposts_live(s)
     assert s.n_alive.sum() == 1 and s.counters[w.LOST_OUTPOSTS] == 1
 
@@ -574,17 +575,18 @@ def test_laying_decisions_are_judged_and_learned(hive):
 
 def test_overmind_only_sees_where_the_hive_is(hive):
     s = hive.world
+    mid = w.SIZE // 2
     s.u_alive[:] = False
     s.occ[:] = 0
     s.clock[w.TICK] = 2000
-    s.blooms[:, 0], s.blooms[:, 1], s.blooms[:, 4], s.blooms[:, 5] = 64, 64, 500, 2000
+    s.blooms[:, 0], s.blooms[:, 1], s.blooms[:, 4], s.blooms[:, 5] = mid, mid, 500, 2000
     hive.set_challenge(w.TEMPEST)
-    s.terrain[64, 64] = w.LAND
-    assert w.seed_drone(s, 64, 64)
+    s.terrain[mid, mid] = w.LAND
+    assert w.seed_drone(s, mid, mid)
     hive.tick()
     storm = b.KNOWN + 1
-    assert hive.view[0, storm, 8, 8] > 0
-    assert hive.view[0, storm, 8, 1] == 0  # storm present, nobody there
+    assert hive.view[0, storm, mid // b.REGION, mid // b.REGION] > 0
+    assert hive.view[0, storm, mid // b.REGION, 1] == 0  # storm present, nobody there
     hive.moods[:, b.MOODS + 1::2] = -1  # everyone, go left
     ids, live, quiet = hive.compare_actions()
     assert len(ids) and (live[:, w.LEFT] > quiet[:, w.LEFT]).all()
@@ -842,21 +844,24 @@ def test_meat_stands_out_and_transient_memories_fade(hive):
     s.meat[:] = 0
     s.c_kind[:] = 0
     s.n_alive[1:] = False
-    # Place a Harvester looking at a fresh behemoth carcass
-    assert w._place_unit(s, np.zeros(w.MAX_UNITS, np.bool_), 20, 20, w.WORKER, 0, 0)
-    w._drop_meat(s, 20, 22, w.CRITTER_MEAT[w.BEHEMOTH])
+    # Place a Harvester on guaranteed mainland outside Core's vision looking at a fresh behemoth carcass
+    cy, cx = map(int, s.core)
+    my, mx = min(w.SIZE - 8, cy + 12), min(w.SIZE - 8, cx + 12)
+    s.terrain[my - 1:my + 2, mx - 1:mx + 4] = w.LAND
+    assert w._place_unit(s, np.zeros(w.MAX_UNITS, np.bool_), my, mx, w.WORKER, 0, 0)
+    w._drop_meat(s, my, mx + 2, w.CRITTER_MEAT[w.BEHEMOTH])
     hive.all_known.zero_()
     hive._think(hive._survey())
-    meat_val = float(hive.view[0, 2, 20 // b.REGION, 22 // b.REGION])
+    meat_val = float(hive.view[0, 2, my // b.REGION, (mx + 2) // b.REGION])
     assert meat_val > 1.0  # carcass lights up in SINGLES instead of vanishing
-    # Move the drone away: unseen carcass fades while nest stays remembered
-    s.occ[20, 20] = 0
-    s.u_y[0], s.u_x[0] = 90, 90
-    s.occ[90, 90] = 1
+    # Move the drone far away: unseen carcass fades while nest stays remembered
+    s.occ[my, mx] = 0
+    far_y, far_x = (my + 80) % w.SIZE, (mx + 80) % w.SIZE
+    s.u_y[0], s.u_x[0] = far_y, far_x
+    s.occ[far_y, far_x] = 1
     for _ in range(30):
         hive._think(hive._survey())
-    assert float(hive.view[0, 2, 20 // b.REGION, 22 // b.REGION]) < meat_val * 0.80
-    cy, cx = map(int, s.core)
+    assert float(hive.view[0, 2, my // b.REGION, (mx + 2) // b.REGION]) < meat_val * 0.80
     assert float(hive.view[0, w.NEST_CHANNEL, cy // b.REGION, cx // b.REGION]) > 0.5
 
 
@@ -1001,12 +1006,12 @@ def test_human_colony_lifecycle_alarm_and_sack():
     cy, cx = (25, 25) if not w._near_core(s, 25, 25, 20) else (100, 100)
     assert w.found_colony_at(s, cy, cx)
     assert s.colonies[0, 0] == 1.0
-    # Corner palisade walls exist, while all four cardinal gates remain open land.
-    assert s.terrain[cy - 3, cx - 3] == w.WALL and s.terrain[cy + 3, cx + 3] == w.WALL
-    assert s.terrain[cy - 3, cx] == w.LAND and s.terrain[cy + 3, cx] == w.LAND
-    assert s.terrain[cy, cx - 3] == w.LAND and s.terrain[cy, cx + 3] == w.LAND
+    # Compact 5x5 corner palisade walls exist, while all four cardinal gates remain open land.
+    assert s.terrain[cy - 2, cx - 2] == w.WALL and s.terrain[cy + 2, cx + 2] == w.WALL
+    assert s.terrain[cy - 2, cx] == w.LAND and s.terrain[cy + 2, cx] == w.LAND
+    assert s.terrain[cy, cx - 2] == w.LAND and s.terrain[cy, cx + 2] == w.LAND
     assert w.count_critters(s, w.CAMP) == 1
-    assert w.count_critters(s, w.SETTLER) == 3 and w.count_critters(s, w.SOLDIER) == 1
+    assert w.count_critters(s, w.SETTLER) == 2 and w.count_critters(s, w.SOLDIER) == 1
 
     # Settlers harvest food and grow the camp economy (stockpile + newly trained humans).
     start_store = float(s.colonies[0, 3])
@@ -1015,7 +1020,7 @@ def test_human_colony_lifecycle_alarm_and_sack():
     reward, done = np.zeros(w.MAX_UNITS, np.float32), np.zeros(w.MAX_UNITS, np.bool_)
     for _ in range(180):
         w.step(s, actions, signals, reward, done)
-    trained_value = ((w.count_critters(s, w.SETTLER) - 3) * w.COLONY_SETTLER_COST
+    trained_value = ((w.count_critters(s, w.SETTLER) - 2) * w.COLONY_SETTLER_COST
                      + (w.count_critters(s, w.SOLDIER) - 1) * w.COLONY_SOLDIER_COST)
     assert s.colonies[0, 3] + trained_value > start_store + 0.5
 
@@ -1041,7 +1046,7 @@ def test_human_colony_lifecycle_alarm_and_sack():
     assert r_sack >= w.REWARD_KILL[w.CAMP]
     assert s.counters[w.CAMPS_SACKED] == 1
     assert s.colonies[0, 0] == 0
-    assert s.terrain[cy - 3, cx - 3] == w.LAND and s.terrain[cy + 3, cx + 3] == w.LAND
+    assert s.terrain[cy - 2, cx - 2] == w.LAND and s.terrain[cy + 2, cx + 2] == w.LAND
     assert s.meat[cy - 1:cy + 2, cx - 1:cx + 2].sum() > 10.0
     check_bodies(s)
 
@@ -1165,7 +1170,7 @@ def test_darwinian_human_genetics_and_archipelago_pool():
     # Fortify scales camp HP & expand cost; militancy trades settlers for soldiers.
     fort_genes = np.array([0.9, 0.95, 0.2, 0.8, 0.2], np.float64)
     light_genes = np.array([0.1, 0.05, 0.8, 0.2, 0.8], np.float64)
-    assert w._camp_max_hp(fort_genes[w.H_FORTIFY]) > w._camp_max_hp(light_genes[w.H_FORTIFY]) + 6.0
+    assert w._camp_max_hp(fort_genes[w.H_FORTIFY]) > w._camp_max_hp(light_genes[w.H_FORTIFY]) + 5.0
     assert w._camp_expand_cost(fort_genes[w.H_FORTIFY]) > w._camp_expand_cost(light_genes[w.H_FORTIFY]) + 4.0
     assert w._camp_max_soldiers(fort_genes[w.H_MILITANCY]) > w._camp_max_soldiers(light_genes[w.H_MILITANCY])
     assert w._camp_max_settlers(light_genes[w.H_MILITANCY]) > w._camp_max_settlers(fort_genes[w.H_MILITANCY])
@@ -1205,4 +1210,82 @@ def test_darwinian_human_genetics_and_archipelago_pool():
     hive._migrate_human_pools()
     assert w1.human_pool[:, w.POOL_FIT].max() > 10.0
     assert w_drill.human_pool[:, w.POOL_FIT].max() < 1.0
+
+    # Niche-crowding: repeated recordings of nearly identical winners update one niche slot
+    # instead of wiping out distinct archetypes in the 16-slot pool.
+    sn = w.new_world(44)
+    for k in range(6):
+        sn.colonies[0, w.C_ALIVE] = 1.0
+        sn.colonies[0, w.C_GENE:w.C_GENE + w.H_TRAITS] = fort_genes + (k % 2) * 0.02 - 0.01
+        sn.colonies[0, w.C_AGE] = 5000.0 + 100.0 * k
+        sn.colonies[0, w.C_OFFSPRING] = 2.0
+        w._record_colony_fitness(sn, 0)
+    near_fort = np.abs(sn.human_pool[:, :w.H_TRAITS] - fort_genes).max(axis=1) < w.HUMAN_NICHE_RADIUS
+    assert int(near_fort.sum()) <= 2  # didn't clone over unrelated niches
+    assert sn.human_pool[:, :w.H_TRAITS].std(axis=0).min() > 0.15
+
+
+def test_cerebrate_hierarchy_bottleneck_and_ablation():
+    """Cerebrates are tiny, blind outside their aura, FiLM-gated by Overmind, and train end-to-end."""
+    hive = b.Hive(seed=51, device="cpu", dreams=0)
+    c_params = sum(p.numel() for p in hive.brain.cerebrate.parameters())
+    assert 15_000 < c_params < 60_000
+
+    # Core (node 0) gets no free Cerebrate aura; tactical_moods matches upsampled macro moods.
+    hive.tick()
+    assert not hive.aura.any()
+    macro_up = torch.nn.functional.interpolate(hive.moods, size=(b.FINE_REGIONS, b.FINE_REGIONS),
+                                               mode="bilinear", align_corners=False)
+    assert torch.allclose(hive.tactical_moods, macro_up, atol=1e-5)
+
+    # Hard information bottleneck + FiLM conditioning on Brain.cerebrate directly.
+    s = hive.world
+    ny, nx = min(w.SIZE - 24, int(s.core[0]) + 32), min(w.SIZE - 24, int(s.core[1]) + 32)
+    if ny == s.core[0] and nx == s.core[1]:
+        ny, nx = 40, 40
+    s.n_alive[1], s.n_y[1], s.n_x[1], s.n_hp[1] = True, ny, nx, w.OUTPOST_HP
+    aura = hive._cerebrate_aura()
+    assert aura.any() and (aura == 0).any()
+
+    # Give head non-trivial weights so FiLM & bottleneck effects are crisp.
+    with torch.no_grad():
+        hive.brain.cerebrate.head.weight.normal_(0, 0.2)
+    fine_a = torch.randn(1, b.KNOWN + 2, b.FINE_REGIONS, b.FINE_REGIONS)
+    fine_b = fine_a.clone()
+    outside = aura == 0
+    fine_b[outside.expand_as(fine_b)] += 5.0  # huge perturbation strictly outside the aura
+    macro_a = torch.randn(1, b.MESSAGES, b.REGIONS, b.REGIONS)
+    macro_b = -macro_a * 2.0
+    out_a = hive.brain.cerebrate(fine_a, aura, macro_a)
+    out_b = hive.brain.cerebrate(fine_b, aura, macro_a)
+    out_c = hive.brain.cerebrate(fine_a, aura, macro_b)
+    assert torch.allclose(out_a, out_b, atol=1e-6)  # completely blind outside aura
+    assert (out_a[outside.expand_as(out_a)] == 0).all()  # zero residual outside aura
+    assert (out_a - out_c).abs().max() > 0.05  # Overmind FiLM materially steers Cerebrate
+
+    # 3-way ablation: set_cerebrates(False) keeps Overmind active while silencing Cerebrate delta.
+    hive.since_thought = b.THOUGHT_EVERY
+    hive.tick()
+    macro_up2 = torch.nn.functional.interpolate(hive.moods, size=(b.FINE_REGIONS, b.FINE_REGIONS),
+                                                mode="bilinear", align_corners=False)
+    assert (hive.tactical_moods - macro_up2).abs().max() > 1e-4
+    hive.set_cerebrates(False)
+    hive.tick()
+    macro_up3 = torch.nn.functional.interpolate(hive.moods, size=(b.FINE_REGIONS, b.FINE_REGIONS),
+                                                mode="bilinear", align_corners=False)
+    assert torch.allclose(hive.tactical_moods, macro_up3, atol=1e-5)
+    hive.set_overmind(False)
+    assert hive.tactical_moods.abs().max() == 0
+
+    # End-to-end rollout + learning updates cerebrate weights cleanly when a Cerebrate is alive.
+    hive.set_overmind(True)
+    hive.set_cerebrates(True)
+    before = hive.brain.cerebrate.head.weight.detach().clone()
+    for _ in range(b.ROLLOUT + 20):
+        hive.tick()
+    while hive.lessons:
+        hive._learn_one()
+    assert not torch.allclose(hive.brain.cerebrate.head.weight, before)
+    assert torch.isfinite(hive.brain.cerebrate.head.weight).all()
+
 

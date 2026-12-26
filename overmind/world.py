@@ -10,9 +10,9 @@ import numpy as np
 from numba import njit
 
 # --- sizes -----------------------------------------------------------------
-SIZE = 128
+SIZE = 256
 MAX_UNITS = 1024
-MAX_CRITTERS = 256
+MAX_CRITTERS = 512
 VIEW = 5  # base vision radius for the Overmind through each drone
 MED_VIEW, FAR_VIEW = 7, 10  # wider eyes unlocked by high Sight trait (0.35+ and 0.70+)
 PHEROMONES = 3
@@ -63,12 +63,13 @@ DISTANCE_COST = 1 / 40  # an egg 40 tiles from the nearest nest costs twice as m
 CROWD_RADIUS = 2
 CROWDING = 0.15  # each egg this close slows hatching by 15%
 
-# --- outposts ------------------------------------------------------------------
-MAX_NODES = 6  # slot 0 is the Overmind itself and can't be destroyed
-OUTPOST_HP = 4.0
-OUTPOST_UPKEEP = 0.004  # stored food per tick; an unpaid outpost withers
-OUTPOST_SPACING = 16
-OUTPOST_HIVE_SIZE = 80
+# --- cerebrates (outposts) ----------------------------------------------------
+MAX_NODES = 10  # slot 0 is the Overmind itself; slots 1..9 are grown Cerebrates
+OUTPOST_HP = 5.5
+OUTPOST_UPKEEP = 0.008  # stored food per tick; an unpaid Cerebrate withers
+OUTPOST_SPACING = 24
+OUTPOST_HIVE_SIZE = 75
+CEREBRATE_RADIUS = 18  # tiles of sharp local tactical aura around each grown Cerebrate
 
 # --- the ledger: every clutch is judged by what came out of it ----------------
 LEDGER = 4096
@@ -117,9 +118,9 @@ ELEV_COMBAT_SCALE = 0.8  # up to +35% downhill / -25% uphill damage modifier
 # Rain clouds appear at random, drift, and fade. Food blooms under them, and no
 # clock predicts where. Tempest adds a storm front. The first ticks ease a
 # newborn hive in.
-N_BLOOMS = 6
-GUARDED_BLOOMS = 2  # the first two are the richest, and guardians settle there
-BLOOM_RADIUS = 17
+N_BLOOMS = 10
+GUARDED_BLOOMS = 3  # the first three are the richest, and guardians settle there
+BLOOM_RADIUS = 26
 BLOOM_LIFE = (1200, 2800)
 CLASSIC, MIGRATION, TEMPEST = range(3)
 CHALLENGES = ("Classic", "Migration", "Tempest")
@@ -139,8 +140,8 @@ CRITTER_SIZE = (0.0, 0.3, 0.6, 1.0, 0.8, 0.45, 0.65, 1.0)
 CRITTER_HP = (0.0, 0.6, 1.0, 6.0, 8.0, 1.8, 3.6, 12.0)
 CRITTER_MEAT = (0.0, 1.8, 2.5, 7.0, 18.0, 3.5, 5.5, 12.0)
 
-# Darwinian human colonies: heritable 5-gene lineages, local fission, and a mainland gene pool.
-MAX_COLONIES = 2
+# Darwinian human colonies: lean frontier tribes, heritable 5-gene lineages, local fission, and a niche-diverse mainland pool.
+MAX_COLONIES = 8
 H_MILITANCY, H_FORTIFY, H_NOCTURNAL, H_HIGHLAND, H_AGILITY = range(5)
 H_TRAITS = 5
 H_TRAIT_NAMES = ("Militancy", "Fortify", "Nocturnal", "Highland", "Agility")
@@ -160,23 +161,26 @@ HUMAN_IMMIGRANT_RATE = 0.20  # fresh random expeditions act as a diversity norma
 HUMAN_MUTATION_STD = 0.11
 HUMAN_MILESTONE_TICKS = 1500
 HUMAN_POOL_DECAY = 0.94
+HUMAN_NICHE_RADIUS = 0.14  # L-inf gene radius for niche-crowding so one strain can't clone over all 16 slots
 COLONY_HIVE_SIZE = 82
 COLONY_DELIVERIES = 400
 COLONY_PATIENCE = 800
-COLONY_DISTANCE = 24
-COLONY_SPACING = 28
-COLONY_DRILL_DISTANCE, COLONY_DRILL_REACH = 12, 24
+COLONY_DISTANCE = 32
+COLONY_SPACING = 24
+COLONY_DRILL_DISTANCE, COLONY_DRILL_REACH = 14, 28
 COLONY_START_STORE = 3.0
 COLONY_STORE_CAP = 20.0
 COLONY_PLUNDER_SCALE = 2.0  # extra meat/plunder burst per unit of human stockpile on sack
 COLONY_SETTLER_COST = 2.0
 COLONY_SOLDIER_COST = 3.5
-COLONY_EXPAND_COST = 16.0
-COLONY_MAX_SETTLERS = 5
+COLONY_EXPAND_COST = 14.0
+COLONY_MAX_SETTLERS = 4
 COLONY_MAX_SOLDIERS = 3
-COLONY_RAID_STORE = 11.0
+COLONY_RAID_STORE = 10.0
 COLONY_ALARM_TICKS = 160
-COLONY_RETURN_TICKS = 3500
+COLONY_MIN_ACTIVE = 3  # mainland expeditions keep arriving while fewer than this many camps exist
+COLONY_INFLUX_TICKS = 1400
+COLONY_RETURN_TICKS = 2400
 SETTLER_CARGO = 0.6
 SETTLER_BITE = 0.12
 SETTLER_REACH = 18
@@ -184,8 +188,8 @@ SOLDIER_DAMAGE = 0.45
 SOLDIER_HIT_CHANCE = 0.65
 SOLDIER_LEASH = 14
 SOLDIER_VISION = 7
-MAX_GRAZERS = 100
-MAX_STALKERS = 14
+MAX_GRAZERS = 160
+MAX_STALKERS = 22
 MUTATION = 0.08
 GRAZER_UPKEEP, STALKER_UPKEEP = 0.004, 0.0035
 GRAZER_BITE = 0.08
@@ -206,7 +210,7 @@ GUARDIANS_AFTER = 10  # stalkers the hive must kill before guardians appear
 
 # Behemoths: a feast on legs. They mind their own business until hurt, and then a lone
 # drone won't live to tell. Herds move on every season and only grow back if some are spared.
-HERDS = 3
+HERDS = 5
 HERD_START, HERD_MAX = 5, 8
 CALVES = 2  # of the first five. One worker can take a calf, but a herd without calves has no future
 CALF = 0.2  # size at birth, of everything: health, kick and meat
@@ -222,8 +226,8 @@ BEHEMOTH_KICK_CHANCE = 0.45
 BEHEMOTH_REGEN = 0.06
 
 # --- arrivals --------------------------------------------------------------
-START_GRAZERS = 40
-ELBOW_ROOM = 14  # the Overmind settles anywhere fertile, with this many tiles around it mostly land
+START_GRAZERS = 72
+ELBOW_ROOM = 16  # the Overmind settles anywhere fertile, with this many tiles around it mostly land
 SPORE_FLOOR = 64  # below this many drones and eggs, free emergency eggs appear
 SPORE_RADIUS = 5  # inside the sanctuary, so raiders can't farm the emergency eggs
 SPORE_TICKS = 60
@@ -1108,11 +1112,9 @@ def _bulk(s, i):
 
 @njit(cache=True)
 def _palisade(s, cy, cx, build):
-    """Build or clear a 4-gated corner palisade (radius 3) around a human camp."""
-    for dy in range(-3, 4):
-        for dx in range(-3, 4):
-            if max(abs(dy), abs(dx)) != 3 or min(abs(dy), abs(dx)) < 2:
-                continue  # leave 3-tile-wide gates on N/S/E/W
+    """Build or clear a compact 4-corner palisade (5x5, radius 2) around a human camp."""
+    for dy in (-2, 2):
+        for dx in (-2, 2):
             yy, xx = cy + dy, cx + dx
             if not _inside(yy, xx):
                 continue
@@ -1640,27 +1642,27 @@ def _herds_live(s):
 
 @njit(cache=True)
 def _camp_max_settlers(militancy):
-    return int(round(6.0 - 3.0 * militancy))
+    return int(round(4.0 - 2.0 * militancy))
 
 
 @njit(cache=True)
 def _camp_max_soldiers(militancy):
-    return int(round(1.0 + 3.0 * militancy))
+    return int(round(1.0 + 2.0 * militancy))
 
 
 @njit(cache=True)
 def _camp_raid_store(militancy):
-    return 15.0 - 7.0 * militancy
+    return 13.0 - 6.0 * militancy
 
 
 @njit(cache=True)
 def _camp_max_hp(fortify):
-    return 9.0 + 9.0 * fortify
+    return 6.5 + 6.5 * fortify
 
 
 @njit(cache=True)
 def _camp_expand_cost(fortify):
-    return 13.0 + 7.0 * fortify
+    return 11.0 + 6.0 * fortify
 
 
 @njit(cache=True)
@@ -1729,7 +1731,7 @@ def human_archetype(genes):
 
 @njit(cache=True)
 def _record_colony_fitness(s, c):
-    """Record a camp's Darwinian reproductive success into the mainland gene pool."""
+    """Record a camp's Darwinian reproductive success into the mainland gene pool with niche-crowding."""
     fit = s.colonies[c, C_AGE] / 1000.0 + 2.5 * s.colonies[c, C_OFFSPRING] + 0.15 * s.colonies[c, C_HARVESTED]
     if fit <= 0.05:
         return
@@ -1737,6 +1739,30 @@ def _record_colony_fitness(s, c):
     for p in range(HUMAN_POOL_SIZE):
         if s.human_pool[p, POOL_USED] > 0:
             s.human_pool[p, POOL_FIT] *= HUMAN_POOL_DECAY
+    # Niche-crowding: if a genetically close lineage already occupies a slot, update that niche
+    # instead of overwriting a different archetype. Prevents monoculture collapse across all 16 slots.
+    niche_slot = -1
+    niche_dist = HUMAN_NICHE_RADIUS
+    for p in range(HUMAN_POOL_SIZE):
+        if s.human_pool[p, POOL_USED] == 0:
+            continue
+        d = 0.0
+        for g in range(H_TRAITS):
+            diff = abs(s.human_pool[p, g] - s.colonies[c, C_GENE + g])
+            if diff > d:
+                d = diff
+        if d < niche_dist:
+            niche_dist = d
+            niche_slot = p
+    if niche_slot >= 0:
+        if fit >= s.human_pool[niche_slot, POOL_FIT]:
+            for g in range(H_TRAITS):
+                s.human_pool[niche_slot, g] = s.colonies[c, C_GENE + g]
+            s.human_pool[niche_slot, POOL_FIT] = fit
+            s.human_pool[niche_slot, POOL_GEN] = max(s.human_pool[niche_slot, POOL_GEN], s.colonies[c, C_GEN])
+        else:
+            s.human_pool[niche_slot, POOL_FIT] = 0.7 * s.human_pool[niche_slot, POOL_FIT] + 0.3 * fit
+        return
     target = -1
     worst_fit = 1e18
     best_idx = 0
@@ -1867,7 +1893,7 @@ def found_colony_with_genome(s, cy, cx, genes, gen):
     s.colonies[slot, C_OFFSPRING] = 0.0
     s.colonies[slot, C_GEN] = gen
     _palisade(s, cy, cx, True)
-    start_settlers = min(3, _camp_max_settlers(genes[H_MILITANCY]))
+    start_settlers = min(2, _camp_max_settlers(genes[H_MILITANCY]))
     for _ in range(start_settlers):
         _spawn_human(s, slot, SETTLER, cy, cx)
     _spawn_human(s, slot, SOLDIER, cy, cx)
@@ -1959,7 +1985,7 @@ def _settler_act(s, i):
     # Trade-off: nocturnal strains are slightly slower in bright daylight, faster at night.
     eff = (0.75 + 0.25 * noc) if night else (1.0 - 0.25 * noc)
     # Harvest here if unloaded and standing on decent food.
-    if s.c_energy[i] < cargo_cap - 0.02 and s.food[y, x] > 0.15 and max(abs(y - cy), abs(x - cx)) > 3:
+    if s.c_energy[i] < cargo_cap - 0.02 and s.food[y, x] > 0.15 and max(abs(y - cy), abs(x - cx)) > 2:
         take = min(s.food[y, x], SETTLER_BITE * eff, cargo_cap - s.c_energy[i])
         s.food[y, x] -= take
         s.c_energy[i] += take
@@ -1976,7 +2002,7 @@ def _settler_act(s, i):
     best_f, ty, tx = 0.18, -1, -1
     for yy in range(max(0, y - 5), min(SIZE, y + 6)):
         for xx in range(max(0, x - 5), min(SIZE, x + 6)):
-            if s.terrain[yy, xx] == LAND and s.food[yy, xx] > best_f and max(abs(yy - cy), abs(xx - cx)) <= reach and max(abs(yy - cy), abs(xx - cx)) > 3:
+            if s.terrain[yy, xx] == LAND and s.food[yy, xx] > best_f and max(abs(yy - cy), abs(xx - cx)) <= reach and max(abs(yy - cy), abs(xx - cx)) > 2:
                 best_f, ty, tx = s.food[yy, xx], yy, xx
     if ty >= 0:
         _approach(s, i, ty, tx)
@@ -2205,11 +2231,14 @@ def _critters_live(s, reward, done):
 
 
 @njit(cache=True)
-def _land_lives(s):
+def _land_lives(s, dt=1.0):
     day_boost = 0.55 + 0.90 * daylight(s)  # average 1.0x: lush sunlit days, slower nights
-    g = GROWTH * growth_factor(s) * day_boost
-    seed = SEEDING * growth_factor(s) * day_boost
+    g = GROWTH * growth_factor(s) * day_boost * dt
+    seed = SEEDING * growth_factor(s) * day_boost * dt
     strength = pressure(s)
+    meat_d = MEAT_DECAY ** dt
+    cas_d = CASUALTY_DECAY ** dt
+    com_d = COMBAT_DECAY ** dt
     for y in range(SIZE):
         for x in range(SIZE):
             cap = s.fertility[y, x]
@@ -2219,21 +2248,23 @@ def _land_lives(s):
                 cap = min(1.0, cap + 0.5 * rain)
                 # Food withers when the rain moves on. Waiting on an old
                 # stockpile becomes less attractive than finding the next one.
-                f *= 1 - 0.001 * max(0.0, strength - 2 * rain) - 0.018 * storm
+                f *= max(0.0, 1 - dt * (0.001 * max(0.0, strength - 2 * rain) + 0.018 * storm))
                 growth = 1 - 0.55 * strength + 3.0 * rain
                 if f < cap:
                     f = min(cap, f + growth * (g * f * (1 - f / cap) + seed) * (0.3 + cap))
                 s.food[y, x] = f
-            s.meat[y, x] *= MEAT_DECAY
-            cv = s.casualties[y, x] * CASUALTY_DECAY
+            s.meat[y, x] *= meat_d
+            cv = s.casualties[y, x] * cas_d
             s.casualties[y, x] = cv if cv > 0.004 else 0.0
-            cm = s.combat[y, x] * COMBAT_DECAY
+            cm = s.combat[y, x] * com_d
             s.combat[y, x] = cm if cm > 0.004 else 0.0
 
 
 @njit(cache=True)
-def _pheromones_drift(s):
+def _pheromones_drift(s, dt=1.0):
     last = SIZE - 1
+    spread = PHER_SPREAD * dt
+    decay = PHER_DECAY ** dt
     for c in range(PHEROMONES):
         src = s.pher[c].copy()
         for y in range(SIZE):
@@ -2241,8 +2272,8 @@ def _pheromones_drift(s):
             for x in range(SIZE):
                 here = src[y, x]
                 around = src[up, x] + src[down, x] + src[y, max(0, x - 1)] + src[y, min(last, x + 1)]
-                v = here + PHER_SPREAD * (around - 4 * here)
-                s.pher[c, y, x] = v * PHER_DECAY if v > 0.004 else 0.0
+                v = here + spread * (around - 4 * here)
+                s.pher[c, y, x] = v * decay if v > 0.004 else 0.0
 
 
 @njit(cache=True)
@@ -2306,11 +2337,13 @@ def _arrivals(s):
         if s.clock[NO_COLONIES] >= COLONY_PATIENCE:
             s.clock[COLONIES_ON] = 1
             s.clock[NO_COLONIES] = 0
-            _found_colony(s)
+            for _ in range(2):
+                _found_colony(s)
     else:
         camps = count_critters(s, CAMP)
-        s.clock[NO_COLONIES] = 0 if camps else s.clock[NO_COLONIES] + 1
-        if s.clock[NO_COLONIES] > COLONY_RETURN_TICKS:
+        s.clock[NO_COLONIES] = 0 if camps >= COLONY_MIN_ACTIVE else s.clock[NO_COLONIES] + 1
+        wait_ticks = COLONY_RETURN_TICKS if camps == 0 else COLONY_INFLUX_TICKS
+        if s.clock[NO_COLONIES] > wait_ticks:
             s.clock[NO_COLONIES] = 0
             _found_colony(s)
 
@@ -2368,8 +2401,11 @@ def step(s, actions, signals, reward, done):
     _share_rewards(s, acted, reward)
     _brood_lives(s, acted)
     _outposts_live(s)
-    _land_lives(s)
-    _pheromones_drift(s)
+    # Alternate full-grid plant/pheromone scans at 2x step rate to keep 256x256 CPU fast.
+    if (s.clock[TICK] & 1) == 0:
+        _land_lives(s, 2.0)
+    else:
+        _pheromones_drift(s, 2.0)
     _blooms_drift(s)
     _herds_live(s)
     _colonies_live(s)
