@@ -146,13 +146,131 @@ def test_every_strain_follows_its_own_calls(hive):
 
 
 def test_eggs_pass_on_their_strain():
+    """Eggs inherit their brood banner and owner from the nearest living node (Core or Cerebrate)."""
     s = empty_field()
-    s.store[0] = 40
+    s.store[0] = 60
     y, x = map(int, s.core)
-    assert w.lay(s, w.FIGHTER, y // 8, x // 8, 8, np.ones((w.SIZE, w.SIZE), np.bool_), 4, 1) == w.CLUTCH
+    assert w.lay(s, w.FIGHTER, y // 8, x // 8, 8, np.ones((w.SIZE, w.SIZE), np.bool_), 4, 0) == w.CLUTCH
     for _ in range(400):
         w._brood_lives(s, np.zeros(w.MAX_UNITS, np.bool_))
-    assert s.u_alive.sum() == w.CLUTCH and (s.u_strain[s.u_alive] == 1).all() and (s.u_kind[s.u_alive] == w.FIGHTER).all()
+    assert s.u_alive.sum() == w.CLUTCH and (s.u_strain[s.u_alive] == 0).all() and (s.u_owner[s.u_alive] == 0).all()
+    assert (s.u_kind[s.u_alive] == w.FIGHTER).all()
+    assert np.all((s.u_max_age[s.u_alive] >= w.MIN_DRONE_AGE) & (s.u_max_age[s.u_alive] <= w.MAX_DRONE_AGE))
+
+    # Eggs laid near a Brood II Cerebrate automatically join that Cerebrate's brood.
+    cy, cx = (40, 40) if not w._near_core(s, 40, 40, 40) else (200, 200)
+    s.n_alive[1], s.n_y[1], s.n_x[1], s.n_hp[1], s.n_role[1] = True, cy, cx, w.OUTPOST_HP, 2
+    assert w.lay(s, w.WORKER, cy // 8, cx // 8, 8, np.ones((w.SIZE, w.SIZE), np.bool_), 5, 0) == w.CLUTCH
+    for _ in range(400):
+        w._brood_lives(s, np.zeros(w.MAX_UNITS, np.bool_))
+    workers = s.u_alive & (s.u_kind == w.WORKER)
+    assert workers.sum() == w.CLUTCH and (s.u_owner[workers] == 1).all() and (s.u_strain[workers] == 2).all()
+
+
+def test_old_age_ends_trajectory_without_blame_and_slot_reuse_resets_age():
+    s = empty_field()
+    idle = np.zeros(w.MAX_UNITS, np.int64)
+    reward, done = np.zeros(w.MAX_UNITS, np.float32), np.zeros(w.MAX_UNITS, bool)
+    assert w.seed_drone(s, 10, 10, w.FIGHTER)
+    squad = w.STRAINS + s.u_strain[0]
+    s.u_age[0] = s.u_max_age[0] - 2
+    w.step(s, idle, idle, reward, done)
+    assert s.u_alive[0] and not done[0]
+    w.step(s, idle, idle, reward, done)
+    assert not s.u_alive[0] and done[0] and not s.occ[10, 10]
+    assert reward[0] == 0 and not s.casualties.any()
+    assert s.counters[w.AGED_OUT] == 1 and s.counters[w.STARVED] == 0
+    assert s.losses[squad].tolist() == [0, 0, 1]
+    assert s.events[1, 0] == w.OLD_AGE
+    assert w.seed_drone(s, 10, 10) and s.u_age[0] == 0
+    assert w.MIN_DRONE_AGE <= s.u_max_age[0] <= w.MAX_DRONE_AGE
+    s.u_age[0], s.u_energy[0] = s.u_max_age[0] - 1, -1
+    w.step(s, idle, idle, reward, done)
+    assert s.counters[w.AGED_OUT] == s.counters[w.STARVED] == 1
+    assert reward[0] == w.REWARD_DEATH
+
+
+@torch.no_grad()
+def test_replacement_planning_reaches_both_scales_and_seer(hive):
+    s = hive.world
+    s.u_alive[:] = False
+    s.occ[:] = s.c_kind[:] = 0
+    s.terrain[:] = w.LAND
+    s.store[0] = 0
+    s.n_alive[1], s.n_y[1], s.n_x[1], s.n_hp[1], s.n_role[1] = True, 40, 40, w.OUTPOST_HP / 2, 1
+    s.n_inflow[1] = 10
+    assert w._place_unit(s, np.zeros(w.MAX_UNITS, bool), 43, 43, w.FIGHTER, 4, 1, owner=1)
+    s.u_max_age[0], s.u_age[0] = 4000, 4000 - w.REPLACEMENT_WINDOW
+    assert w._add_egg(s, w.WORKER, 42, 42, 50., 0, 1, owner=1)
+    assert w._add_egg(s, w.OUTPOST, 44, 44, 150., 5, 2, owner=0)
+    hive._think(hive._survey())
+    due = w.DUE_CHANNEL + w.STRAINS + 1
+    for view, cell in ((hive.view, b.REGION), (hive.fine_view, b.CEREBRATE_CELL)):
+        i = 43 // cell
+        assert view[0, due, i, i].item() == pytest.approx(np.log(2))
+        assert view[0, w.MAX_AGE_CHANNEL, i, i].item() > 0.5
+        assert view[0, w.AGE_CHANNEL, i, i] > view[0, w.LIFE_CHANNEL, i, i] > 0
+        assert view[0, w.INFLOW_CHANNEL, i, i] > 0 and view[0, w.NODE_HP_CHANNEL, i, i] > 0
+        assert view[0, w.NODE_ROLE_CHANNEL, i, i] > 0
+    assert hive.aura[0, 0, 10, 10] == 1
+    demo = hive.view[0, -b.DEMOGRAPHICS:, 0, 0].cpu()
+    expected = [0.0] * (4 * w.STRAINS)
+    expected[w.STRAINS + 1] = 0.1  # retiring: fighter Brood I
+    expected[2 * w.STRAINS + 1] = 0.1  # incoming: worker Brood I
+    assert demo[:4 * w.STRAINS].tolist() == pytest.approx(expected)
+    assert torch.equal(demo, hive.seer.senses[0, 0, -b.DEMOGRAPHICS:])
+    s.n_alive[1] = False
+    w._kill_unit(s, 0, hive.reward[0], hive.done[0], w.HUNTED)
+    hive._think(hive._survey())
+    assert not hive.view[0, due].any() and not hive.view[0, w.INFLOW_CHANNEL].any()
+    lost = -b.DEMOGRAPHICS + 4 * w.STRAINS + (w.STRAINS + 1) * 3 + 1  # fighter Brood I, hunted
+    assert hive.view[0, lost, 0, 0].item() == pytest.approx(np.log(2))
+    hive._think(hive._survey())
+    assert hive.view[0, lost, 0, 0] == 0
+
+
+def test_wait_banks_food_but_critical_hunger_can_draw_on_it(hive):
+    s = hive.world
+    s.store[0] = 3
+    with torch.no_grad():
+        hive.brain.overmind.what.bias[b.WAIT] = 50
+        hive._think(hive._survey())
+    assert s.reserve[0] == w.SAVING_RESERVE
+    y, x = map(int, s.core)
+    s.occ[y, x] = 0
+    s.food[y, x] = s.meat[y, x] = 0
+    assert w.seed_drone(s, y, x)
+    u = s.occ[y, x] - 1
+    s.u_energy[u] = .6
+    assert not w._within_reach(s, u)[0] and act(s, u, w.EAT) == 0
+    s.u_energy[u] = .05
+    assert w._within_reach(s, u)[0] and act(s, u, w.EAT) > 0
+    assert w.RESERVE <= s.store[0] < 3
+
+
+def test_outpost_earns_local_discount_and_is_judged_after_active_service(hive):
+    s = hive.world
+    hive.tick()
+    s.clock[w.TICK] = b.JUDGE_AFTER
+    s.n_alive[1], s.n_brood[1], s.n_age[1] = True, 7, 500
+    s.n_y[1], s.n_x[1], s.n_hp[1] = 10, 10, w.OUTPOST_HP
+    s.terrain[10, 10] = w.LAND
+    seen = np.zeros_like(s.food, bool)
+    seen[10, 10] = True
+    s.store[0] = 10
+    s.ledger[7] = 0, 9
+    assert w.lay(s, w.WORKER, 0, 0, 16, seen, 8) == 1
+    assert 0 < s.ledger[7, 0] <= s.ledger[8, 1]
+    decision = verdict(hive, w.OUTPOST, 0, brood=7)
+    decision["savers"] = []
+    hive.pending[0].append(decision)
+    hive._judge()
+    assert "outcome" not in decision
+    s.n_age[1] = w.OUTPOST_JUDGE_TICKS - 1
+    w._outposts_live(s)
+    assert s.ledger[7, 1] == pytest.approx(9 + w.OUTPOST_UPKEEP)
+    hive._judge()
+    assert "outcome" in decision
 
 
 def hunt(workers, fighters, luck=0, ticks=120):
@@ -254,7 +372,7 @@ def test_meat_builds_the_hive_and_plants_barely_do():
 
 
 def test_the_overmind_learns_which_strain_pays(hive):
-    """Clutches of one strain do well, all others badly: it should lay more of that one."""
+    """Cerebrates founded under one Brood Banner do well, others badly: it should favour that banner."""
     for _ in range(b.LEADUP + 2):
         for _ in range(b.THOUGHT_EVERY):
             hive.tick()
@@ -264,16 +382,18 @@ def test_the_overmind_learns_which_strain_pays(hive):
     def opinion():
         with torch.no_grad():
             _, laying, _ = hive.brain.overmind(torch.stack(views)[:, :1].float(), recall[:1].float(), last=True)
-        return laying[3][0, 0].softmax(0)
+        return laying[3][0].softmax(0)
 
     before = opinion()
     for _ in range(12):
         now = opinion()
         tz = torch.full((w.N_TRAITS,), -0.62, device=hive.device)
-        hive.judged = [{"kind": w.WORKER, "region": 5, "strain": k % w.STRAINS, "strain_logp": now[k % w.STRAINS].log(),
+        hive.judged = [{"kind": w.OUTPOST, "region": 5, "strain": k % w.CEREBRATE_BROODS,
+                        "strain_logp": now[k % w.CEREBRATE_BROODS].log(),
                         "what_logp": torch.tensor(-1.4, device=hive.device), "where_logp": torch.tensor(-5.5, device=hive.device),
                         "trait_z": tz, "trait_logp": torch.tensor(-3.0, device=hive.device),
-                        "worth": torch.tensor(0.0, device=hive.device), "outcome": 2.0 if k % w.STRAINS == 1 else 0.0,
+                        "worth": torch.tensor(0.0, device=hive.device),
+                        "outcome": 2.0 if k % w.CEREBRATE_BROODS == 1 else 0.0,
                         "foresight": 0.0, "world": 0, "views": views, "recall": recall, "legal": legal,
                         "may_wait": torch.tensor(True, device=hive.device)} for k in range(48)]
         hive._learn_laying()
@@ -413,6 +533,56 @@ def test_save_and_load(hive, tmp_path):
     for _ in range(70):
         other.tick()
     check_bodies(other.world)
+
+
+def test_v13_transfer_preserves_old_columns_and_staggers_overage_survivors(tmp_path):
+    hive = Hive(11, dreams=0, device="cpu")
+    path = tmp_path / "legacy.pt"
+    hive.world.u_age[:8] = 9000
+    hive.world.counters[w.STARVED] = 12
+    hive.all_known[:, -1] = .75
+    hive.save(path)
+    data = torch.load(path, map_location="cpu", weights_only=True)
+    data["version"] = 13
+    del data["last_losses"]
+    old = data["worlds"][0]
+    for key in ("u_max_age", "reserve", "n_inflow", "losses", "delivered", "u_owner", "e_owner", "n_role"):
+        del old[key]
+    old["counters"] = old["counters"][:-1]
+    keep_maps = [*range(w.STRAIN_CHANNEL + 2), *range(w.SIGHT_CHANNEL, w.AGE_CHANNEL)]
+    for weights, key in ((data, "known"), (data["brain"], "overmind.embed.weight"),
+                         (data["brain"], "cerebrate.conv1.weight")):
+        a = weights[key]
+        weights[key] = torch.cat((a[:, keep_maps], a[:, w.N_CHANNELS:]), 1)
+    g = data["brain"]["overmind.embed_hive.weight"]
+    keep_g = [*range(17), 17, 18, 17 + w.STRAINS, 17 + w.STRAINS + 1, *range(17 + 2 * w.STRAINS, 17 + 2 * w.STRAINS + 2 * w.N_TRAITS)]
+    data["brain"]["overmind.embed_hive.weight"] = g[:, keep_g]
+    data["brain"]["overmind.split.weight"] = data["brain"]["overmind.split.weight"][:4]
+    data["brain"]["overmind.micro_split.weight"] = data["brain"]["overmind.micro_split.weight"][:8]
+    data["brain"]["overmind.strain.weight"] = data["brain"]["overmind.strain.weight"].new_zeros(4, b.WIDTH)
+    data["brain"]["overmind.strain.bias"] = data["brain"]["overmind.strain.bias"].new_zeros(4)
+    keep_m = [*range(b.MOODS + 6), *range(b.MOODS + 2 + 2 * w.STRAINS, b.MOODS + 6 + 2 * w.STRAINS)]
+    data["moods"] = data["moods"][:, keep_m]
+    for key in ("cerebrate.film1.weight", "cerebrate.film2.weight"):
+        data["brain"][key] = data["brain"][key][:, keep_m]
+    data["brain"]["cerebrate.head.weight"] = data["brain"]["cerebrate.head.weight"][keep_m]
+    data["brain"]["cerebrate.head.bias"] = data["brain"]["cerebrate.head.bias"][keep_m]
+    data["seer"]["net.0.weight"] = data["seer"]["net.0.weight"][:, :15]
+    data["seer"]["senses"] = data["seer"]["senses"][:, :, :15]
+    torch.save(data, path)
+    assert b.save_size(path) == "standard"
+    hive.load(path)
+    s = hive.world
+    assert s.counters[w.STARVED] == 12 and not s.counters[w.AGED_OUT]
+    grace = s.u_max_age[:8] - s.u_age[:8]
+    assert min(grace) >= w.REPLACEMENT_WINDOW and max(grace) <= w.YEAR // 4 and np.ptp(grace) > 0
+    assert (hive.all_known[:, -1] == .75).all()
+    for key in ("overmind.embed.weight", "cerebrate.conv1.weight"):
+        weight = hive.brain.state_dict()[key]
+        assert not weight[:, w.STRAIN_CHANNEL + 2:w.SIGHT_CHANNEL].any()
+        assert not weight[:, w.AGE_CHANNEL:w.N_CHANNELS].any()
+        assert torch.equal(weight[:, w.N_CHANNELS:], data["brain"][key][:, 25:])
+    hive.pool.shutdown()
 
 
 def test_weather_changes_food_and_energy_and_can_be_disabled():
@@ -904,9 +1074,9 @@ def test_morph_split_is_zero_mean(hive):
     with torch.no_grad():
         raw, _, _ = om(views, recall)
     calls = raw[:, b.MOODS:].view(2, b.CALLS, 2, b.REGIONS, b.REGIONS)
-    # With base appeal and micro_base = 0, squad splits sum to zero within workers and within fighters
-    assert calls[:, 1:1 + w.STRAINS].mean(1).abs().max().item() < 1e-5
-    assert calls[:, 1 + w.STRAINS:].mean(1).abs().max().item() < 1e-5
+    # With base appeal and micro_base = 0, brood splits sum to zero within workers and within fighters (TF32 tol)
+    assert calls[:, 1:1 + w.STRAINS].mean(1).abs().max().item() < 2e-4
+    assert calls[:, 1 + w.STRAINS:].mean(1).abs().max().item() < 2e-4
 
 
 def test_superlinear_trait_costs_and_micro_residuals(hive):
@@ -1277,7 +1447,11 @@ def test_cerebrate_hierarchy_bottleneck_and_ablation():
     hive.set_overmind(False)
     assert hive.tactical_moods.abs().max() == 0
 
-    # End-to-end rollout + learning updates cerebrate weights cleanly when a Cerebrate is alive.
+    # End-to-end rollout + learning updates cerebrate weights cleanly when a Cerebrate has living brood in its aura.
+    s.n_role[1] = 1
+    for dy, dx in ((1, 0), (-1, 0), (0, 1), (0, -1), (2, 0), (-2, 0)):
+        if w._free(s, ny + dy, nx + dx):
+            w._place_unit(s, np.zeros(w.MAX_UNITS, bool), ny + dy, nx + dx, w.WORKER, 0, 1, owner=1)
     hive.set_overmind(True)
     hive.set_cerebrates(True)
     before = hive.brain.cerebrate.head.weight.detach().clone()
@@ -1369,6 +1543,60 @@ def test_winter_torpor_and_human_camp_upkeep():
     for _ in range(2500):
         w._colonies_live(sc)
     assert sc.colonies[0, w.C_ALIVE] == 0.0 and w.count_critters(sc, w.CAMP) == 0
+
+
+def test_true_brood_cerebrates_feral_fallback_and_combat_credit(hive):
+    """Core drones hear macro only; Cerebrates command their own brood; losing a Cerebrate turns its brood feral."""
+    s = hive.world
+    s.u_alive[:] = False
+    s.occ[:] = s.c_kind[:] = 0
+    s.terrain[:] = w.LAND
+    s.store[0] = 40.0
+    cy, cx = (50, 50) if not w._near_core(s, 50, 50, 50) else (190, 190)
+    s.n_alive[1], s.n_y[1], s.n_x[1], s.n_hp[1], s.n_role[1] = True, cy, cx, w.OUTPOST_HP, 2
+    s.n_brood[1], s.n_age[1] = 11, 10
+    s.ledger[11] = 0, 10
+
+    # Place one Core drone right next to Cerebrate #1, one Brood-II fighter next to it, and one far away.
+    assert w._place_unit(s, np.zeros(w.MAX_UNITS, bool), cy + 1, cx, w.WORKER, 0, 0, owner=0)  # unit 0: Core
+    assert w._place_unit(s, np.zeros(w.MAX_UNITS, bool), cy - 1, cx, w.FIGHTER, 12, 2, owner=1)  # unit 1: Brood II in aura
+    far_y = min(w.SIZE - 5, cy + w.CEREBRATE_RADIUS + 12)
+    assert w._place_unit(s, np.zeros(w.MAX_UNITS, bool), far_y, cx, w.WORKER, 12, 2, owner=1)  # unit 2: Brood II outside aura
+    assert w._add_egg(s, w.WORKER, cy, cx + 1, 100.0, 12, 2, owner=1)  # incubating egg owned by Cerebrate #1
+
+    stats = np.zeros((w.MAX_UNITS, w.N_STATS), np.float32)
+    w.feel(s, stats)
+    assert stats[0, w.LINK] == 1.0 and stats[0, w.CEREB_AURA] == 0.0  # Core drone never receives Cerebrate micro
+    assert stats[1, w.LINK] == 1.0 and stats[1, w.CEREB_AURA] == 1.0  # Cerebrate's own brood inside aura
+    assert stats[2, w.LINK] == 1.0 and stats[2, w.CEREB_AURA] == 0.0  # outside own aura -> macro only
+
+    # War-brood combat credit: Brood II fighter biting a grazer credits Cerebrate #1's ledger.
+    assert w.place_critter(s, w.GRAZER, cy - 2, cx, 1.0, 4.0, 0.5, 1.0)
+    r, d = np.zeros(w.MAX_UNITS, np.float32), np.zeros(w.MAX_UNITS, bool)
+    w._unit_act(s, 1, w.ATTACK, 0, r)
+    assert s.ledger[11, 0] > 0.0
+
+    # Kill Cerebrate #1: its drones and incubating egg immediately turn FERAL; Core drone stays linked.
+    w._lose_outpost(s, 1)
+    assert s.u_owner[0] == 0
+    assert s.u_owner[1] == w.FERAL and s.u_owner[2] == w.FERAL and s.e_owner[0] == w.FERAL
+    w.feel(s, stats)
+    assert stats[0, w.LINK] == 1.0 and stats[1, w.LINK] == 0.0 and stats[1, w.CEREB_AURA] == 0.0
+    # Feral voice is completely severed (zero vector), and feral drones grant no Overmind sight.
+    macro = torch.ones(1, b.MESSAGES, b.REGIONS, b.REGIONS, device=hive.device)
+    cereb = torch.ones(1, b.MESSAGES, b.FINE_REGIONS, b.FINE_REGIONS, device=hive.device)
+    pos = torch.tensor([[cy + 1, cx], [cy - 1, cx]], device=hive.device)
+    link = torch.tensor([stats[0, w.LINK], stats[1, w.LINK]], device=hive.device)
+    ca = torch.tensor([stats[0, w.CEREB_AURA], stats[1, w.CEREB_AURA]], device=hive.device)
+    heard = b.voice_at(macro, cereb, torch.zeros(2, dtype=torch.long, device=hive.device), pos, link, ca)
+    assert heard[0].abs().min() > 0.5 and heard[1].abs().max() == 0.0
+    maps = np.zeros((w.N_CHANNELS, w.PADDED, w.PADDED), np.uint8)
+    w.survey(s, maps)
+    assert maps[3, cy - 1 + w.VIEW, cx + w.VIEW] == 0 and maps[w.FERAL_CHANNEL, cy - 1 + w.VIEW, cx + w.VIEW] == 255
+    # Reusing Cerebrate slot 1 later never re-attaches old feral drones.
+    s.n_alive[1], s.n_role[1] = True, 3
+    assert s.u_owner[1] == w.FERAL
+
 
 
 

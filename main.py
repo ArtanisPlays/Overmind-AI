@@ -8,6 +8,7 @@
 """
 
 import argparse
+import shutil
 import time
 from pathlib import Path
 
@@ -26,7 +27,7 @@ def main():
     args = parser.parse_args()
 
     print("Waking the hive (the first start after a rules change compiles for up to a minute)...", flush=True)
-    from overmind.brain import SAVE_VERSION, Hive, save_size, save_version
+    from overmind.brain import LOADABLE_VERSIONS, SAVE_VERSION, Hive, save_size, save_version
 
     size = args.size or "standard"
     if args.brain:
@@ -42,9 +43,9 @@ def main():
     hive = Hive(seed, size=size)
     params = sum(p.numel() for p in hive.brain.overmind.parameters())
     print(f"Overmind {size} ({params:,} parameters) · saves in {save_dir}")
-    outdated = latest.exists() and save_version(latest) != SAVE_VERSION
+    version = save_version(latest) if latest.exists() else None
+    outdated = version is not None and version not in LOADABLE_VERSIONS
     if latest.exists() and (args.new or outdated):
-        version = save_version(latest)
         name = {1: "splitting_hive", SAVE_VERSION: "world"}.get(version, f"hive_v{version}")
         backup = save_dir / f"{name}_{time.strftime('%Y%m%d_%H%M%S')}.pt"
         if args.brain and args.brain.resolve() == latest.resolve():
@@ -58,6 +59,11 @@ def main():
             print(f"To revisit it: git checkout {tag}, then rename the file back to latest.pt")
     elif latest.exists():
         hive.load(latest)
+        if version < SAVE_VERSION:
+            backup = save_dir / f"before_v{SAVE_VERSION}.pt"
+            if not backup.exists():
+                shutil.copy2(latest, backup)
+            print(f"Upgraded v{version} -> v{SAVE_VERSION} in memory. Original save kept as {backup.name}")
         print("Continuing the saved world")
     if args.watch:
         hive.set_learning(False)

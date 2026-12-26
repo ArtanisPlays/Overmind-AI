@@ -29,8 +29,10 @@ CALLS, IMPACT, BROOD = 2, 4, 5
 MINT, GOLD = (96, 228, 192), (255, 202, 117)
 FIGHTER, GUARDIAN, BEHEMOTH = (255, 138, 196), (255, 120, 48), (214, 226, 240)
 SETTLER, SOLDIER, HUMAN_CAMP = (102, 206, 255), (255, 146, 92), (242, 182, 72)
-STRAINS = [(130, 200, 255), (150, 240, 140)]  # Harvester/Hunter, Scout/Brute
-MORPH_COLORS = [(130, 200, 255), (150, 240, 140), (255, 138, 196), (255, 178, 92)]  # Harvester, Scout, Hunter, Brute
+STRAINS = [(195, 175, 255), (120, 205, 255), (125, 240, 165), (255, 205, 110)]  # Core, Brood I, II, III
+FIGHTER_BROODS = [(255, 138, 196), (255, 118, 136), (230, 155, 255), (255, 168, 86)]
+MORPH_COLORS = STRAINS + FIGHTER_BROODS
+FERAL_COLOR = (132, 128, 142)
 DRONE = ["..##..", ".####.", "##..##", "######", ".####.", ".#..#."]
 EGG = ["......", "..##..", ".####.", ".####.", "..##..", "......"]
 # In drawing order: things on the ground first.
@@ -57,7 +59,7 @@ FORETOLD = (104, 88, 140)  # what the Overmind expects, behind what happens
 BROOD_COLORS = np.array([HIVE, FIGHTER, MINT], float)
 
 TRAILS = [(255, 112, 119), (94, 234, 150), (116, 173, 255)]
-EVENT_COLORS = [GOLD, STALKER, STALKER, MINT, HIVE, STALKER, (209, 212, 227), INK, DIM, MINT, GOLD]
+EVENT_COLORS = [GOLD, STALKER, STALKER, MINT, HIVE, STALKER, (209, 212, 227), INK, DIM, MINT, GOLD, DIM]
 BRUSHES = {1: 3, 2: 0, 3: 1, 4: 2, 7: 4, 9: 1, 10: 1, 11: 1}
 CLIP_FPS = 7
 DETAILS = {
@@ -569,9 +571,11 @@ class Viewer:
         empty, fighter = calls[1:1 + w.STRAINS], calls[1 + w.STRAINS:]
         shown = (empty.mean(0), calls[0], fighter.mean(0)) if k == 0 else (empty[k - 1], calls[0], fighter[k - 1])
         for i in np.flatnonzero(s.u_alive & ((k == 0) | (s.u_strain == k - 1))):
-            m = s.u_kind[i] * w.STRAINS + s.u_strain[i]
-            pygame.draw.circle(self.screen, MORPH_COLORS[m], point(s.u_y[i], s.u_x[i]), max(3, round(self.scale * 0.6)), 1)
-        for (dys, dxs), color in zip(shown, (INK if k == 0 else STRAINS[k - 1], GOLD, FIGHTER if k < 2 else MORPH_COLORS[3])):
+            color = FERAL_COLOR if s.u_owner[i] < 0 else MORPH_COLORS[s.u_kind[i] * w.STRAINS + s.u_strain[i]]
+            pygame.draw.circle(self.screen, color, point(s.u_y[i], s.u_x[i]), max(3, round(self.scale * 0.6)), 1)
+        w_col = INK if k == 0 else STRAINS[k - 1]
+        f_col = FIGHTER if k == 0 else FIGHTER_BROODS[k - 1]
+        for (dys, dxs), color in zip(shown, (w_col, GOLD, f_col)):
             for (ry, rx), length in np.ndenumerate(np.hypot(dys, dxs)):
                 if length < 0.08:
                     continue
@@ -607,10 +611,10 @@ class Viewer:
                         pygame.draw.circle(self.screen, color, (a, b), 2)
         heading = "THE OVERMIND & CEREBRATES" if (self.hive.overmind_on and self.hive.cerebrates_on) else (
             "THE OVERMIND CALLS" if self.hive.overmind_on else "OVERMIND MUTED")
-        who = ("All squads together", "Squad 1", "Squad 2")[k]
-        w_label = ("White   empty workers", "Blue   Squad 1 workers", "Green   Squad 2 workers")[k]
-        f_label = ("Pink   fighters", "Pink   Squad 1 fighters", "Amber   Squad 2 fighters")[k]
-        self.card([heading, f"{who}    /    K for next squad", w_label, f"Gold   loaded workers      {f_label}"],
+        who = ("All broods together", *w.BROOD_LABELS)[k]
+        w_label = ("White   empty workers", *(f"{label} workers" for label in w.BROOD_LABELS))[k]
+        f_label = ("Pink   fighters", *(f"{label} fighters" for label in w.BROOD_LABELS))[k]
+        self.card([heading, f"{who}    /    K for next brood", w_label, f"Gold   loaded workers      {f_label}"],
                   12, self.map_size - 118, MINT)
 
     def draw_impact(self, point):
@@ -649,8 +653,17 @@ class Viewer:
             cap = w.trait_cargo(s.u_kind[i], tr[w.T_HAUL])
             act, signal = self.hive.explain(i)
             wants = sorted(zip(act, w.ACTION_NAMES), reverse=True)[:3]
+            remaining = s.u_max_age[i] - s.u_age[i]
+            owner = int(s.u_owner[i])
+            if owner < 0:
+                brood_tag = "FERAL (Cerebrate lost)"
+            elif owner == 0:
+                brood_tag = "Core Brood"
+            else:
+                brood_tag = f"{w.BROOD_LABELS[s.u_strain[i]]} (Cerebrate #{owner})"
             lines = [
-                f"{w.BROOD_NAMES[s.u_kind[i]].title()} {o}   /   Squad {s.u_strain[i] + 1}   /   age {s.u_age[i]:,}",
+                f"{w.BROOD_NAMES[s.u_kind[i]].title()} {o}   /   {brood_tag}",
+                f"Age {s.u_age[i]:,} / {s.u_max_age[i]:,}    {remaining:,} tick{'s' if remaining != 1 else ''} left",
                 f"Energy {s.u_energy[i]:.2f}    Health {s.u_hp[i] / max_hp:.0%}"
                 + (f"    Carrying {s.u_cargo[i]:.2f}/{cap:.1f}" if s.u_kind[i] == w.WORKER else ""),
                 f"Genome   Bite {tr[0]:.2f}   Shell {tr[1]:.2f}   Haul {tr[2]:.2f}   Sight {tr[3]:.2f}",
@@ -714,13 +727,19 @@ class Viewer:
             e = s.egg[y, x] - 1
             return [w.BROOD_NAMES[s.e_kind[e]].title() + " egg", f"Hatches in about {max(0, s.e_left[e]):.0f} ticks"]
         if (y, x) == tuple(s.core):
-            return ["The Overmind", f"Food stored {s.store[0]:.1f}    Eggs {s.e_alive.sum()}"]
+            return ["The Overmind", f"Food stored {s.store[0]:.1f}    Eggs {s.e_alive.sum()}",
+                    f"Brood reserve target {s.reserve[0]:.1f}    Recent deposits {s.n_inflow[0]:.1f}"]
         for n in np.flatnonzero(s.n_alive[1:]) + 1:
             if s.n_y[n] == y and s.n_x[n] == x:
+                role = int(s.n_role[n])
+                banner = w.BROOD_LABELS[role] if 0 <= role < w.STRAINS else "Brood"
+                brood_pop = int(np.count_nonzero(s.u_alive & (s.u_owner == n)))
                 return [
-                    "Cerebrate   /   Tactical Sub-Brain",
-                    f"Health {s.n_hp[n] / w.OUTPOST_HP:.0%}    Age {s.n_age[n]:,}t    Aura {w.CEREBRATE_RADIUS}t",
-                    f"Upkeep {w.OUTPOST_UPKEEP:.3f} food/t    Status {'Active' if self.hive.cerebrates_on else 'Muted'}",
+                    f"Cerebrate #{n}   /   {banner}",
+                    f"Brood {brood_pop} drones    Health {s.n_hp[n] / w.OUTPOST_HP:.0%}    Age {s.n_age[n]:,}t",
+                    f"Aura {w.CEREBRATE_RADIUS}t    Upkeep {w.OUTPOST_UPKEEP:.3f}/t    "
+                    f"{'Active' if self.hive.cerebrates_on else 'Muted'}",
+                    f"Recent deposits {s.n_inflow[n]:.1f}",
                 ]
         if self.overlay == 0 and s.terrain[y, x] == w.LAND:
             e = float(s.elevation[y, x])
@@ -903,6 +922,12 @@ class Viewer:
             self.screen.blit(self.sprite(art, 16), (cx, y + 1))
             self.text(f"{count} {name}", (cx + 19, y), self.small)
         y += 20
+        due = s.u_alive & (s.u_owner >= 0) & (s.u_max_age - s.u_age <= w.REPLACEMENT_WINDOW)
+        feral = int(np.count_nonzero(s.u_alive & (s.u_owner < 0)))
+        feral_tag = f"    Feral {feral}" if feral else ""
+        self.text(f"Old age {s.counters[w.AGED_OUT]:,}    Due {np.count_nonzero(due & (s.u_kind == w.WORKER))}W/"
+                  f"{np.count_nonzero(due & (s.u_kind == w.FIGHTER))}F{feral_tag}", (x, y), self.small, DIM)
+        y += 18
         if hive.overmind_on:
             paid = "    ".join(f"{name} {p:.1f}x" for name, p in zip(w.BROOD_NAMES, hive.payback) if p is not None)
             line = "Payback   " + (paid or "waiting for the first clutch to grow up")
@@ -914,7 +939,8 @@ class Viewer:
             tick, kind, count, ry, rx, strain, traits = hive.last_clutch
             region = w.SIZE // len(hive.wishes[0])
             away = region * np.hypot(ry + 0.5 - s.core[0] / region, rx + 0.5 - s.core[1] / region)
-            g = f" (B{traits[0]:.1f} S{traits[1]:.1f} H{traits[2]:.1f} V{traits[3]:.1f})" if kind != w.OUTPOST else ""
+            g = (f" ({w.BROOD_LABELS[strain]})" if kind == w.OUTPOST and 0 <= strain < w.STRAINS
+                 else f" (B{traits[0]:.1f} S{traits[1]:.1f} H{traits[2]:.1f} V{traits[3]:.1f})" if kind != w.OUTPOST else "")
             line = f"Last laid {count} {w.BROOD_NAMES[kind]}{'s' if count > 1 else ''}{g}, {away:.0f}t away"
             self.text(line, (x, y), self.small, DIM)
         y += 18
@@ -923,8 +949,8 @@ class Viewer:
         f_alive = s.u_alive & (s.u_kind == w.FIGHTER)
         wt = s.u_traits[w_alive].mean(0) if w_alive.any() else np.full(w.N_TRAITS, w.DEFAULT_TRAIT)
         ft = s.u_traits[f_alive].mean(0) if f_alive.any() else np.full(w.N_TRAITS, w.DEFAULT_TRAIT)
-        self.text(f"W B{wt[0]:.1f} S{wt[1]:.1f} H{wt[2]:.1f} V{wt[3]:.1f}", (x, y), self.small, MORPH_COLORS[0])
-        self.text(f"F B{ft[0]:.1f} S{ft[1]:.1f} H{ft[2]:.1f} V{ft[3]:.1f}", (x + 150, y), self.small, MORPH_COLORS[2])
+        self.text(f"W B{wt[0]:.1f} S{wt[1]:.1f} H{wt[2]:.1f} V{wt[3]:.1f}", (x, y), self.small, STRAINS[1])
+        self.text(f"F B{ft[0]:.1f} S{ft[1]:.1f} H{ft[2]:.1f} V{ft[3]:.1f}", (x + 150, y), self.small, FIGHTER)
         self.text(f"Meat {meat:.0%}", (x + 298, y), self.small, DIM)
         y += 22
         season, year = hive.outlook

@@ -8,7 +8,7 @@ import numpy as np
 import torch
 
 from overmind import world as w
-from overmind.brain import Hive, save_size
+from overmind.brain import Hive, read_checkpoint, save_size
 
 
 ISLANDS = (*range(1500, 1505), *range(2500, 2505))
@@ -25,7 +25,7 @@ class Trial(Hive):
     def __init__(self, path, islands, seed, device=None):
         self.islands = tuple(islands)
         super().__init__(seed, device=device, size=save_size(path), islands=self.islands)
-        data = torch.load(path, map_location="cpu", weights_only=True)
+        data = read_checkpoint(path, "cpu")
         self.brain.load_state_dict(data["brain"])
         # Transfer learned forecasts even when the number of worlds changes.
         # The old maps, recurrent states and Seer history belong to training.
@@ -36,6 +36,9 @@ class Trial(Hive):
             })
         self.set_learning(False)
         self.genomes = [[], []]
+        self.squad_ticks = np.zeros((len(self.worlds), 2 * w.STRAINS), np.int64)
+        self.designed_ticks = np.zeros_like(self.squad_ticks)
+        self.feral_ticks = np.zeros(len(self.worlds), np.int64)
         self.egg_spend = np.zeros(len(self.islands))
         self.below_cost = np.zeros(len(self.islands))
         self.thought_count = 0
@@ -54,6 +57,13 @@ class Trial(Hive):
         return (self.recall[:, 1:].abs() > 0.95).float().mean().item()
 
     def _step(self):
+        # Count exposure before deaths and hatches so a large squad doesn't look inherently risky.
+        for k, s in enumerate(self.worlds):
+            squad = s.u_kind[s.u_alive] * w.STRAINS + s.u_strain[s.u_alive]
+            self.squad_ticks[k] += np.bincount(squad, minlength=2 * w.STRAINS)
+            designed = s.u_brood[s.u_alive] != 0
+            self.designed_ticks[k] += np.bincount(squad[designed], minlength=2 * w.STRAINS)
+            self.feral_ticks[k] += int(np.count_nonzero(s.u_alive & (s.u_owner < 0)))
         list(self.pool.map(_step_island, self.islands, self.worlds, self.all_actions,
                            self.all_signals, self.reward, self.done))
 
@@ -92,10 +102,18 @@ def evaluate(path, ticks=w.YEAR, islands=ISLANDS, seed=7, device=None, *, reveal
         trial.pool.shutdown()
     results = []
     for k, (island, s) in enumerate(zip(trial.islands, trial.worlds)):
+        squads = {}
+        for i, losses in enumerate(s.losses):
+            label = f"{w.BROOD_NAMES[i // w.STRAINS]} {w.BROOD_LABELS[i % w.STRAINS]}"
+            squads[label] = dict(drone_ticks=int(trial.squad_ticks[k, i]),
+                                 designed_ticks=int(trial.designed_ticks[k, i]),
+                                 starved=int(losses[0]), hunted=int(losses[1]), aged_out=int(losses[2]))
         results.append(dict(island=island, population=float(population[k] / ticks),
                             below_worker_cost=float(trial.below_cost[k] / trial.thought_count),
                             egg_spend=float(trial.egg_spend[k]), gathered=float(s.gathered.sum()),
-                            meat=float(s.gathered[1]), **dict(zip(w.COUNTER_NAMES, s.counters.tolist()))))
+                            meat=float(s.gathered[1]), delivered=float(s.delivered[0]),
+                            feral_ticks=int(trial.feral_ticks[k]), squads=squads,
+                            **dict(zip(w.COUNTER_NAMES, s.counters.tolist()))))
     # The last third of PyTorch's GRU recurrent weights drives the candidate state.
     candidate = trial.brain.overmind.recall.weight_hh_l0.detach().chunk(3)[2]
     return {
@@ -107,6 +125,8 @@ def evaluate(path, ticks=w.YEAR, islands=ISLANDS, seed=7, device=None, *, reveal
         "mean_population": float(population.mean() / ticks),
         "egg_traits": {name: np.mean(eggs, axis=0).tolist() if eggs else None
                        for name, eggs in zip(w.BROOD_NAMES, trial.genomes)},
+        "egg_trait_std": {name: np.std(eggs, axis=0).tolist() if eggs else None
+                          for name, eggs in zip(w.BROOD_NAMES, trial.genomes)},
         "islands": results,
     }
 

@@ -19,9 +19,12 @@ uv run main.py --size xl           start or continue the biggest Overmind
 uv run main.py --headless 20000    live 20,000 ticks without a window, then save
 ```
 
-The first start after changing `world.py` recompiles the rules, which takes up to a minute.
+The first start after changing `world.py` recompiles the rules, which can take several minutes.
 The world saves every 5 minutes and when you close the window. A brain snapshot is kept
 every 50,000 ticks. Everything lands in `saves/`.
+Version 14 loads v13 worlds and brain snapshots. The launcher keeps the first v13
+live save as `before_v14.pt`. New inputs start with zero weights on transfer, so
+continue with learning on to let the hive learn to use them.
 A save from the older hive, whose drones split in two instead of hatching, can't be
 continued. The launcher keeps it as `splitting_hive_*.pt` and starts a new world. To
 revisit it, run `git checkout v1-splitting-hive` and rename that file to `latest.pt`.
@@ -61,7 +64,11 @@ action sampling. Island numbers control the maps and world simulation.
 
 Compare population alongside emergency eggs (`spores`), purchased eggs, deaths
 and kills. The `gathered` and `meat` amounts count cargo picked up, including loads
-lost on the way home. `deliveries` counts drop-offs. Mean traits are weighted by
+lost on the way home. `deliveries` counts drop-offs and `delivered` measures the
+food accepted by the pantry. Each entry in `squads` records drone-ticks alive,
+how many came from purchased eggs, and deaths by cause. Compare hunted or starved
+per 1,000 drone-ticks to account for squad size. `egg_trait_std` measures variation
+among purchased eggs independently of emergency births. Mean traits are weighted by
 eggs actually laid and follow Bite, Shell, Haul, Sight order. `egg_spend` counts
 food withdrawn when laying, excluding later upkeep. `below_worker_cost` is the
 fraction of thoughts when stores were too low to offer even a worker egg at
@@ -144,24 +151,33 @@ It cannot tell you whether the drones use pheromones to communicate.
 
 ## How it works
 
-**World** (`overmind/world.py`, CPU, numba). A 128x128 map with regrowing food, seasons,
+**World** (`overmind/world.py`, CPU, numba). A 256x256 map with regrowing food, seasons,
 wandering rain and three pheromone channels. The Overmind settles anywhere fertile with room
 around it, so no two hives can use the same directions home.
 
 **The nest.** Workers eat plants to stay alive and gather food as cargo. It drops off by
-itself within 2 tiles of the Overmind or an outpost. Stored food pays for eggs. Drones
-can also eat at a nest, but never the last 10 units, which are reserved for eggs. Plants keep
-a drone alive, but a load of them is worth little in the store. **Meat is what builds a hive.**
+itself within 2 tiles of the Overmind or an outpost. Ordinary snacks leave 1.5 food
+for eggs. Choosing WAIT protects up to 4 until the next thought. Drones below 20%
+energy can eat down to 0.5 to survive. These limits apply to snacks only.
 
 | Egg | Cost | Hatches in | What it does |
 |---|---|---|---|
-| Worker | 1.0 | 150 ticks | Eats plants, hauls food and meat, weak bite |
-| Fighter | 1.8 | 200 ticks | Can't graze: it hunts for meat or eats from the store. Twice the health, three times the bite |
+| Worker | 0.70 plus traits | 150 ticks | Eats plants, hauls food and meat, weak bite |
+| Fighter | 0.95 plus traits | 200 ticks | Hunts for meat or eats from the store |
 | Outpost | 2.0, then 6.0 as it grows | 300 ticks | A second drop-off that also sees. Costs food to maintain, and withers unpaid |
 
-An egg 40 tiles from the nearest nest costs double. Eggs crowded together hatch slower.
-Outposts unlock when the hive reaches 80 drones. If the hive
+An egg 55 tiles from the nearest nest costs double. Eggs crowded together hatch slower.
+Outposts unlock when the hive reaches 75 drones. If the hive
 falls below 64 drones and eggs, the spore bank adds free emergency eggs near the Overmind.
+
+**Lifespans.** Each worker or fighter gets a natural lifespan of 3,200–4,800 ticks
+at birth, centered on one year. Migration gives each v13 survivor a grace period
+of 300–1,000 ticks if its new limit would be sooner. Inspect a drone for age, limit and remaining ticks. The brood
+panel counts drones in their final 300 ticks. The Overmind and Seer see upcoming
+losses, deaths by cause since the last thought, and incubating replacements by caste and squad.
+Cerebrates see local age,
+remaining life and squad warnings inside their aura. The maps also carry visible
+egg progress, nest health and recent deposits. No rule forces replacements.
 
 **Critters** follow hand-written rules, but the speed, sight and boldness of grazers and
 stalkers mutate at birth.
@@ -209,12 +225,13 @@ have in common moves there too, so it can't drown out what makes each region dif
 It does two things with the result:
 
 - **It speaks.** Each region gets a three-number mood that bends the drones' reflexes (FiLM)
-  and nine calls: one for loaded workers, and one for the empty workers and one for the
+  and five calls, one for loaded workers, one for the empty workers and one for the
   fighters of each strain. A call is a pull toward regions the Overmind finds attractive for
   those drones. The calls start silent. The **Calls** overlay draws them as arrows. Press K to
   see one strain at a time.
-- **It lays.** It picks wait, worker, fighter or outpost, then one of four strains and a region
-  it can see and afford. Strains have the same bodies and reflexes, but each hears its own calls,
+- **It lays.** It picks wait, worker, fighter or outpost and a region it can see and afford.
+  Drone clutches also get one of two squads per caste and four continuous traits.
+  Squads share reflexes and hear separate calls while empty or fighting,
   so drones standing side by side can be sent different ways. What a strain is for is up to the
   Overmind. With a well-filled store it can go a season without laying, no longer. Press O to mute the Overmind: eggs are then laid by instinct, workers at home.
 
@@ -236,18 +253,20 @@ over the next 64 ticks. Drones learn from what they feel:
 - A young hive gets extra praise for both of those. It fades between ticks 10,000 and 30,000
 - Damage to anything wild
 - A small nudge for a fighter when a hungry stalker is turned away only because of it
-- Death costs 1. A manual smite ends a drone's story without that penalty
+- Starvation and combat deaths cost 1. Old age and manual smites end a life without that penalty
 - 40% of each reward is the average of nearby drones
 
 The Overmind learns with an optimizer of its own. To find its voice, it varies every message a
 little at random. If the drones who heard a variation did better than they expected, it says
 more of that.
 
-Eggs are judged separately. After 800 ticks, or as soon as nothing of it is left alive,
+Drone eggs are judged separately. After 800 ticks, or as soon as nothing of it is left alive,
 every clutch is compared with what it cost: food its drones delivered, damage they did to
 predators, stalkers they turned away, and how long they lived. Eaten eggs and starved
-drones cost a little extra, so laying into a famine is a bad deal. An outpost earns a
-quarter of what is dropped off there. That payback teaches the Overmind what to lay and where.
+drones cost a little extra, so laying into a famine is a bad deal. An outpost gets
+up to 1,200 active ticks to earn a quarter of accepted deposits plus the distance
+discount on nearby drone eggs, capped at the price paid per egg. Its costs include
+incubation and upkeep. Death or 2,000 ticks from laying closes the evaluation early.
 
 A wait is worth what its savings later earned: the payback of the next clutch, minus 20% for
 every season of delay. So saving up is right exactly when laying later beats laying now.

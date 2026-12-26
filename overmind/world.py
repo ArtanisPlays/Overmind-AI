@@ -27,7 +27,10 @@ N_SIGNALS = PHEROMONES + 1  # 0 is silence
 WORKER, FIGHTER, OUTPOST = range(3)
 BROOD_NAMES = ("worker", "fighter", "outpost")
 N_BROODS = 3
-STRAINS = 2  # voice squads per caste: lets the Overmind split drones standing together
+CEREBRATE_BROODS = 3  # distinct Cerebrate brood banners (Brood I, II, III)
+STRAINS = 1 + CEREBRATE_BROODS  # 0 = Core Brood, 1..3 = Cerebrate Broods
+BROOD_LABELS = ("Core", "Brood I", "Brood II", "Brood III")
+FERAL = -1  # severed from the hive mind after its Cerebrate is killed
 T_BITE, T_SHELL, T_HAUL, T_SIGHT = range(4)
 TRAIT_NAMES = ("Bite", "Shell", "Haul", "Sight")
 N_TRAITS = 4
@@ -51,12 +54,14 @@ PLANT_VALUE = 0.18  # ...and per unit of plants. Grazing keeps you alive; huntin
 DROP_RADIUS = 2  # cargo drops off by itself this close to the Overmind or an outpost
 START_STORE = 6.0
 STORE_CAP = 80.0
-RESERVE = 0.5  # hungry drones at a nest can snack whenever the pantry isn't empty
+RESERVE = 0.5  # emergency floor, even a starving drone leaves this much
+BROOD_RESERVE = RESERVE + 1.0
+SAVING_RESERVE = RESERVE + 3.5
 
 # --- eggs --------------------------------------------------------------------
 MAX_EGGS = 160
 BASE_EGG_COST = (0.70, 0.95, 2.0)  # worker base, fighter base, outpost
-OUTPOST_FEED = 0.02  # an outpost egg also eats this much per tick while it grows, or waits
+OUTPOST_FEED = 0.008  # an outpost egg also eats this much per tick while it grows, or waits
 EGG_TICKS = (150.0, 200.0, 300.0)
 CLUTCH = 3  # eggs per laying decision; outposts come one at a time
 DISTANCE_COST = 1 / 55  # an egg 55 tiles from the nearest nest costs twice as much
@@ -65,18 +70,20 @@ CROWDING = 0.15  # each egg this close slows hatching by 15%
 
 # --- cerebrates (outposts) ----------------------------------------------------
 MAX_NODES = 10  # slot 0 is the Overmind itself; slots 1..9 are grown Cerebrates
-OUTPOST_HP = 5.5
-OUTPOST_UPKEEP = 0.008  # stored food per tick; an unpaid Cerebrate withers
+OUTPOST_HP = 7.5
+OUTPOST_UPKEEP = 0.004  # stored food per tick; an unpaid Cerebrate withers
 OUTPOST_SPACING = 32
-OUTPOST_HIVE_SIZE = 75
-CEREBRATE_RADIUS = 18  # tiles of sharp local tactical aura around each grown Cerebrate
+OUTPOST_HIVE_SIZE = 48
+CEREBRATE_RADIUS = 32  # tiles of sharp local tactical aura around each grown Cerebrate
 
 # --- the ledger: every clutch is judged by what came out of it ----------------
 LEDGER = 4096
 JUDGE_TICKS = 500  # how much of a drone's life counts
 LIFE_VALUE = 1.0  # living through all of it repays a worker's egg
 KILL_VALUE = (0.0, 0.5, 3.5, 8.0, 6.5, 1.6, 2.4, 5.0)  # none, grazer, stalker, guardian, behemoth, settler, soldier, camp
-OUTPOST_SHARE = 0.25  # an outpost's part of the food dropped off there
+OUTPOST_SHARE = 0.55  # a Cerebrate's share of food dropped off there
+OUTPOST_COMBAT_SHARE = 0.35  # a Cerebrate's share of combat/guard value earned by its own brood
+OUTPOST_JUDGE_TICKS = 1200  # productive life after gestation, including a seasonal change
 # Fighters protect everyone, which their own clutch would never show. So each tick a hungry
 # stalker is turned away only because of a fighter, that fighter earns this. It is about
 # what one stalker costs an unguarded hive per tick, in drones and eggs.
@@ -105,6 +112,8 @@ GROWTH = 0.0032
 SEEDING = 0.00018
 MEAT_DECAY = 0.9995  # a behemoth carcass lasts long enough for freight trains of Harvesters
 YEAR = 4000
+MIN_DRONE_AGE, MAX_DRONE_AGE = 4 * YEAR // 5, 6 * YEAR // 5
+REPLACEMENT_WINDOW = 300  # enough warning to incubate either caste
 DAY_LENGTH = 500  # diurnal rhythm: bright foraging days vs nocturnal stalker nights
 SEASON_STRENGTH = 0.65
 DROUGHT_GROWTH = 0.12
@@ -246,16 +255,16 @@ TICK, DROUGHT_UNTIL, STABLE, STALKERS_ON, NO_GRAZERS, NO_STALKERS, GUARDIANS_ON,
 # --- counters ---------------------------------------------------------------
 (HATCHED, STARVED, HUNTED, SPORES, KILLED_GRAZERS, KILLED_STALKERS, SMITTEN, KILLED_GUARDIANS,
  LAID_WORKERS, LAID_FIGHTERS, LAID_OUTPOSTS, EGGS_EATEN, FOUNDED_OUTPOSTS, LOST_OUTPOSTS, DELIVERIES,
- KILLED_BEHEMOTHS, KILLED_SETTLERS, KILLED_SOLDIERS, CAMPS_SACKED) = range(19)
+ KILLED_BEHEMOTHS, KILLED_SETTLERS, KILLED_SOLDIERS, CAMPS_SACKED, AGED_OUT) = range(20)
 COUNTER_NAMES = ["hatched", "starved", "hunted", "spores", "grazers killed", "stalkers killed", "smitten",
                  "guardians killed", "workers laid", "fighters laid", "outposts laid", "eggs eaten",
                  "outposts founded", "outposts lost", "deliveries", "behemoths killed",
-                 "settlers killed", "soldiers killed", "camps sacked"]
+                 "settlers killed", "soldiers killed", "camps sacked", "old age"]
 
 # Observed outcomes for the viewer. Positive actor IDs are drones, negative IDs
 # are critters, just like occ. No policy inputs or rewards depend on this log.
 (HIT, BITE_DRONE, BITE_GRAZER, LAID, HATCH, EGG_EATEN, FAMINE, LIGHTNING, WILD_DEATH,
- FOUNDED, OUTPOST_LOST) = range(11)
+ FOUNDED, OUTPOST_LOST, OLD_AGE) = range(12)
 
 EGG_CHANNEL, NEST_CHANNEL, FIGHTER_CHANNEL = 9 + PHEROMONES, 10 + PHEROMONES, 11 + PHEROMONES
 FLESH_CHANNEL = 12 + PHEROMONES  # how much meat is on a living critter
@@ -267,7 +276,16 @@ CASUALTY_CHANNEL = SIGHT_CHANNEL + 3  # fading death-scent where drones recently
 COMBAT_CHANNEL = SIGHT_CHANNEL + 4  # fading flash where drones landed hits or kills
 COLONY_CHANNEL = SIGHT_CHANNEL + 5  # human camps / stockpiles
 ELEVATION_CHANNEL = SIGHT_CHANNEL + 6  # persistent topographic height (valleys -> ridges)
-N_CHANNELS = ELEVATION_CHANNEL + 1
+AGE_CHANNEL = ELEVATION_CHANNEL + 1  # fraction of natural life spent
+MAX_AGE_CHANNEL = AGE_CHANNEL + 1
+LIFE_CHANNEL = MAX_AGE_CHANNEL + 1  # remaining ticks relative to the longest normal lifespan
+DUE_CHANNEL = LIFE_CHANNEL + 1  # one channel per caste and strain nearing natural death
+EGG_PROGRESS_CHANNEL = DUE_CHANNEL + 2 * STRAINS
+NODE_HP_CHANNEL = EGG_PROGRESS_CHANNEL + 1
+INFLOW_CHANNEL = NODE_HP_CHANNEL + 1
+FERAL_CHANNEL = INFLOW_CHANNEL + 1  # severed drones whose Cerebrate was destroyed
+NODE_ROLE_CHANNEL = FERAL_CHANNEL + 1  # one live channel per Cerebrate brood banner (1..CEREBRATE_BROODS)
+N_CHANNELS = NODE_ROLE_CHANNEL + CEREBRATE_BROODS
 
 # What a drone feels: its body, the ground under it and on four sides, trails, home if near, packmates, traits, and elevation.
 NEST_SMELL = 12  # tiles from which a nest can be smelled
@@ -281,8 +299,10 @@ ELEVATION_HERE = TRAIT_SENSE + N_TRAITS  # own topographic height [0, 1]
 CAN_EAT, CAN_ATTACK, CAN_GATHER = ELEVATION_HERE + 1, ELEVATION_HERE + 2, ELEVATION_HERE + 3
 N_SENSES = CAN_GATHER + 1
 # What only the drones' teacher knows: season (2), hive size, stores, and the true way home (3).
-N_STATS = N_SENSES + 7 + 1
-STRAIN = N_SENSES + 7  # not a sense either: it only decides which calls reach the drone
+STRAIN = N_SENSES + 7  # routing only (never seen by drone or teacher): brood channel 0..STRAINS-1
+LINK = STRAIN + 1  # 1.0 if linked to Core or a living Cerebrate, 0.0 if Feral
+CEREB_AURA = LINK + 1  # 0.0 for Core/Feral; smooth [0, 1] inside own Cerebrate's tactical aura
+N_STATS = CEREB_AURA + 1
 PADDED = SIZE + 2 * VIEW
 
 
@@ -304,10 +324,12 @@ class State(NamedTuple):
     u_energy: np.ndarray
     u_hp: np.ndarray
     u_age: np.ndarray
+    u_max_age: np.ndarray  # sampled once at birth, including spore and drill drones
     u_kind: np.ndarray
     u_cargo: np.ndarray
     u_brood: np.ndarray  # which laying decision this drone came from
-    u_strain: np.ndarray
+    u_strain: np.ndarray  # brood banner: 0 = Core, 1..CEREBRATE_BROODS = Cerebrate Brood
+    u_owner: np.ndarray  # owning node slot: 0 = Core, 1..MAX_NODES-1 = Cerebrate, -1 = Feral
     u_traits: np.ndarray  # (MAX_UNITS, N_TRAITS): Bite, Shell, Haul, Sight in [0, 1]
     c_kind: np.ndarray
     c_y: np.ndarray
@@ -328,6 +350,7 @@ class State(NamedTuple):
     e_left: np.ndarray
     e_brood: np.ndarray
     e_strain: np.ndarray
+    e_owner: np.ndarray  # owning node slot: 0 = Core, 1..MAX_NODES-1 = Cerebrate, -1 = Feral
     e_traits: np.ndarray  # (MAX_EGGS, N_TRAITS)
     egg: np.ndarray  # 0 empty, i+1 egg i; eggs lie on the ground and block nothing
     n_alive: np.ndarray
@@ -336,7 +359,12 @@ class State(NamedTuple):
     n_hp: np.ndarray
     n_brood: np.ndarray
     n_age: np.ndarray
+    n_role: np.ndarray  # 0 for Core, 1..CEREBRATE_BROODS for grown Cerebrates
+    n_inflow: np.ndarray  # recent food actually deposited, fading over a few hundred ticks
     store: np.ndarray
+    reserve: np.ndarray
+    delivered: np.ndarray  # stored food, after clipping at pantry capacity
+    losses: np.ndarray  # by caste and strain: starvation, combat, old age
     ledger: np.ndarray  # per laying decision: value gained, food spent
     blooms: np.ndarray  # y, x, dy, dx, age, lifetime
     herds: np.ndarray  # y, x, where it is heading (y, x), ticks since it was last a herd
@@ -474,10 +502,12 @@ def new_world(seed=0):
         u_energy=units(np.float32),
         u_hp=units(np.float32),
         u_age=units(np.int64),
+        u_max_age=units(np.int64),
         u_kind=units(np.int64),
         u_cargo=units(np.float32),
         u_brood=units(np.int64),
         u_strain=units(np.int64),
+        u_owner=units(np.int64),
         u_traits=np.full((MAX_UNITS, N_TRAITS), DEFAULT_TRAIT, np.float32),
         c_kind=critters(np.uint8),
         c_y=critters(np.int64),
@@ -498,6 +528,7 @@ def new_world(seed=0):
         e_left=eggs(np.float32),
         e_brood=eggs(np.int64),
         e_strain=eggs(np.int64),
+        e_owner=eggs(np.int64),
         e_traits=np.full((MAX_EGGS, N_TRAITS), DEFAULT_TRAIT, np.float32),
         egg=np.zeros((SIZE, SIZE), np.int32),
         n_alive=nodes(np.bool_),
@@ -506,7 +537,12 @@ def new_world(seed=0):
         n_hp=nodes(np.float32),
         n_brood=nodes(np.int64),
         n_age=nodes(np.int64),
+        n_role=nodes(np.int64),
+        n_inflow=nodes(np.float64),
         store=np.array([START_STORE], np.float64),
+        reserve=np.array([BROOD_RESERVE], np.float64),
+        delivered=np.zeros(1, np.float64),
+        losses=np.zeros((2 * STRAINS, 3), np.int64),
         ledger=np.zeros((LEDGER, 2), np.float64),
         blooms=np.zeros((N_BLOOMS, 6), np.float64),
         herds=np.zeros((HERDS, 5), np.float64),
@@ -867,7 +903,7 @@ def immigrate(s, kind, count):
 
 @njit(cache=True)
 def _place_unit(s, acted, y, x, kind, brood, strain, bite=DEFAULT_TRAIT, shell=DEFAULT_TRAIT,
-                haul=DEFAULT_TRAIT, sight=DEFAULT_TRAIT):
+                haul=DEFAULT_TRAIT, sight=DEFAULT_TRAIT, owner=0):
     # Slots that acted this tick stay reserved so their last reward isn't mixed up.
     for i in range(MAX_UNITS):
         if not s.u_alive[i] and not acted[i]:
@@ -881,8 +917,9 @@ def _place_unit(s, acted, y, x, kind, brood, strain, bite=DEFAULT_TRAIT, shell=D
             s.u_energy[i] = trait_hatch_energy(kind, haul)
             s.u_hp[i] = trait_hp(kind, shell)
             s.u_age[i] = 0
+            s.u_max_age[i] = np.random.randint(MIN_DRONE_AGE, MAX_DRONE_AGE + 1)
             s.u_cargo[i] = 0
-            s.u_brood[i], s.u_strain[i] = brood, strain
+            s.u_brood[i], s.u_strain[i], s.u_owner[i] = brood, strain, owner
             s.occ[y, x] = i + 1
             return True
     return False
@@ -890,10 +927,12 @@ def _place_unit(s, acted, y, x, kind, brood, strain, bite=DEFAULT_TRAIT, shell=D
 
 @njit(cache=True)
 def seed_drone(s, y, x, kind=WORKER):
-    """Manually place a grown drone, without counting it as hatched."""
+    """Manually place a grown drone, attached to the nearest living node's brood."""
     if not _free(s, y, x):
         return False
-    if not _place_unit(s, np.zeros(MAX_UNITS, np.bool_), y, x, kind, 0, np.random.randint(STRAINS)):
+    owner, _ = nearest_node(s, y, x)
+    strain = s.n_role[owner] if owner > 0 else 0
+    if not _place_unit(s, np.zeros(MAX_UNITS, np.bool_), y, x, kind, 0, strain, owner=owner):
         return False
     s.counters[SPORES] += 1
     return True
@@ -912,7 +951,7 @@ def _scatter_drones(s, count):
                 sh = 0.20 + 0.30 * np.random.random()
                 h = 0.20 + 0.30 * np.random.random()
                 si = 0.20 + 0.30 * np.random.random()
-                if _place_unit(s, acted, y, x, WORKER, 0, np.random.randint(STRAINS), b, sh, h, si):
+                if _place_unit(s, acted, y, x, WORKER, 0, 0, b, sh, h, si, owner=0):
                     s.counters[SPORES] += 1
                 break
 
@@ -935,12 +974,13 @@ def _open_for_egg(s, y, x):
 
 @njit(cache=True)
 def _add_egg(s, kind, y, x, left, brood, strain=0, bite=DEFAULT_TRAIT, shell=DEFAULT_TRAIT,
-             haul=DEFAULT_TRAIT, sight=DEFAULT_TRAIT):
+             haul=DEFAULT_TRAIT, sight=DEFAULT_TRAIT, owner=0):
     for i in range(MAX_EGGS):
         if not s.e_alive[i]:
             s.e_alive[i] = True
             s.e_y[i], s.e_x[i] = y, x
             s.e_kind[i], s.e_left[i], s.e_brood[i], s.e_strain[i] = kind, left, brood, strain
+            s.e_owner[i] = owner
             s.e_traits[i, T_BITE] = bite
             s.e_traits[i, T_SHELL] = shell
             s.e_traits[i, T_HAUL] = haul
@@ -1017,10 +1057,26 @@ def lay(s, kind, ry, rx, region, seen, brood, strain=0, bite=DEFAULT_TRAIT, shel
         if s.store[0] < cost and (laid > 0 or s.store[0] < 0.55 * cost):
             break
         paid = min(cost, s.store[0])
-        if not _add_egg(s, kind, ty, tx, EGG_TICKS[kind], brood, strain, bite, shell, haul, sight):
+        if kind == OUTPOST:
+            owner = 0
+            egg_strain = max(1, min(CEREBRATE_BROODS, strain if strain > 0 else 1))
+        else:
+            node, distance = nearest_node(s, ty, tx)
+            owner = node
+            egg_strain = s.n_role[node] if node > 0 else 0
+        if not _add_egg(s, kind, ty, tx, EGG_TICKS[kind], brood, egg_strain, bite, shell, haul, sight, owner):
             break
         s.store[0] -= paid
         s.ledger[brood, 1] += cost
+        if kind != OUTPOST:
+            # Credit the marginal discount this hatchery provided over the next closest nest.
+            if node and s.n_age[node] <= OUTPOST_JUDGE_TICKS:
+                alternative = 2.0 * SIZE
+                for other in range(MAX_NODES):
+                    if other != node and s.n_alive[other]:
+                        alternative = min(alternative, np.hypot(s.n_y[other] - ty, s.n_x[other] - tx))
+                base = trait_egg_cost(kind, bite, shell, haul, sight)
+                _credit(s, s.n_brood[node], min(paid, base * DISTANCE_COST * (alternative - distance)))
         s.counters[LAID_WORKERS + kind] += 1
         laid += 1
     return laid
@@ -1051,6 +1107,8 @@ def _brood_lives(s, acted):
                     s.n_alive[n] = True
                     s.n_y[n], s.n_x[n], s.n_hp[n] = y, x, OUTPOST_HP
                     s.n_brood[n], s.n_age[n] = s.e_brood[i], 0
+                    s.n_role[n] = max(1, min(CEREBRATE_BROODS, s.e_strain[i] if s.e_strain[i] > 0 else 1))
+                    s.n_inflow[n] = 0
                     s.counters[FOUNDED_OUTPOSTS] += 1
                     _event(s, FOUNDED, 0, 0, y, x, y, x)
                     break
@@ -1062,7 +1120,7 @@ def _brood_lives(s, acted):
             if _free(s, y + dy, x + dx):
                 if _place_unit(s, acted, y + dy, x + dx, kind, s.e_brood[i], s.e_strain[i],
                                s.e_traits[i, T_BITE], s.e_traits[i, T_SHELL],
-                               s.e_traits[i, T_HAUL], s.e_traits[i, T_SIGHT]):
+                               s.e_traits[i, T_HAUL], s.e_traits[i, T_SIGHT], s.e_owner[i]):
                     s.counters[HATCHED] += 1
                     _event(s, HATCH, 0, s.occ[y + dy, x + dx], y, x, y + dy, x + dx)
                     _remove_egg(s, i)
@@ -1088,18 +1146,30 @@ def living_broods(s):
 @njit(cache=True)
 def _lose_outpost(s, n):
     s.n_alive[n] = False
+    s.n_role[n] = 0
+    # True Zerg brood failure: losing a Cerebrate severs its entire brood into Feral drones.
+    for i in range(MAX_UNITS):
+        if s.u_alive[i] and s.u_owner[i] == n:
+            s.u_owner[i] = FERAL
+    for i in range(MAX_EGGS):
+        if s.e_alive[i] and s.e_owner[i] == n:
+            s.e_owner[i] = FERAL
     s.counters[LOST_OUTPOSTS] += 1
     _event(s, OUTPOST_LOST, 0, 0, s.n_y[n], s.n_x[n], s.n_y[n], s.n_x[n], 1)
 
 
 @njit(cache=True)
 def _outposts_live(s):
+    s.n_inflow[0] *= 0.995
     for n in range(1, MAX_NODES):
         if not s.n_alive[n]:
             continue
         s.n_age[n] += 1
+        s.n_inflow[n] *= 0.995
         if s.store[0] >= OUTPOST_UPKEEP:
             s.store[0] -= OUTPOST_UPKEEP
+            if s.n_age[n] <= OUTPOST_JUDGE_TICKS:
+                s.ledger[s.n_brood[n], 1] += OUTPOST_UPKEEP
             s.n_hp[n] = min(OUTPOST_HP, s.n_hp[n] + 0.01)
         else:
             s.n_hp[n] -= 0.02
@@ -1159,14 +1229,21 @@ def kill_critter(s, i):
 def _kill_unit(s, i, reward, done, counter):
     y, x = s.u_y[i], s.u_x[i]
     if counter != HUNTED:
-        _event(s, FAMINE if counter == STARVED else LIGHTNING, 0, i + 1, y, x, y, x, 1)
-    s.casualties[y, x] = min(1.0, s.casualties[y, x] + (1.0 if counter == HUNTED else 0.45))
+        event = OLD_AGE if counter == AGED_OUT else FAMINE if counter == STARVED else LIGHTNING
+        _event(s, event, 0, i + 1, y, x, y, x, 1)
+    if counter != SMITTEN:
+        squad = s.u_kind[i] * STRAINS + s.u_strain[i]
+        cause = 2 if counter == AGED_OUT else 1 if counter == HUNTED else 0
+        s.losses[squad, cause] += 1
+    # A natural death ends the trajectory without teaching that this location was dangerous.
+    if counter != AGED_OUT:
+        s.casualties[y, x] = min(1.0, s.casualties[y, x] + (1.0 if counter == HUNTED else 0.45))
+        reward[i] += REWARD_DEATH
     s.u_alive[i] = False
     s.occ[y, x] = 0
     # Whatever it carried spills where it fell.
     s.food[y, x] = min(1.0, s.food[y, x] + s.u_cargo[i])
     s.u_cargo[i] = 0
-    reward[i] += REWARD_DEATH
     done[i] = True
     s.counters[counter] += 1
 
@@ -1181,6 +1258,13 @@ def nudge(s):
     """How much of the training wheels is left: 1 for a young hive, 0 for a grown one."""
     start, end = NUDGE_FADES
     return min(1.0, max(0.0, (end - s.clock[TICK]) / (end - start)))
+
+
+@njit(cache=True)
+def snack_floor(s, i):
+    # A critically hungry drone can break rationing. Always use this same rule in the action mask.
+    maximum = trait_max_energy(s.u_kind[i], s.u_traits[i, T_HAUL])
+    return RESERVE if s.u_energy[i] < 0.2 * maximum else s.reserve[0]
 
 
 @njit(cache=True)
@@ -1206,7 +1290,7 @@ def _unit_act(s, i, action, signal, reward):
             take += t_food
             gain += t_food * FOOD_ENERGY
         if take < BITE and _at_nest(s, y, x) and room - gain > 1e-6:  # nothing here to eat: turn to the store
-            more = max(0.0, min(s.store[0] - RESERVE, BITE - take, (room - gain) / STORE_ENERGY))
+            more = max(0.0, min(s.store[0] - snack_floor(s, i), BITE - take, (room - gain) / STORE_ENERGY))
             s.store[0] -= more
             gain += more * STORE_ENERGY
         s.u_energy[i] += gain
@@ -1245,6 +1329,9 @@ def _unit_act(s, i, action, signal, reward):
             s.combat[ty, tx] = min(1.0, s.combat[ty, tx] + (1.0 if killed else 0.5))
             if s.u_age[i] <= JUDGE_TICKS:
                 _credit(s, s.u_brood[i], KILL_VALUE[prey] * damage / CRITTER_HP[prey])
+            owner = s.u_owner[i]
+            if owner > 0 and s.n_alive[owner] and s.n_age[owner] <= OUTPOST_JUDGE_TICKS:
+                _credit(s, s.n_brood[owner], OUTPOST_COMBAT_SHARE * KILL_VALUE[prey] * damage / CRITTER_HP[prey])
             if prey == SETTLER or prey == SOLDIER or prey == CAMP:
                 c = s.c_home[target]
                 if 0 <= c < MAX_COLONIES and s.colonies[c, 0] > 0:
@@ -1280,14 +1367,16 @@ def _unit_act(s, i, action, signal, reward):
     if s.u_cargo[i] > 0:
         if _at_nest(s, y, x):
             n, _ = nearest_node(s, y, x)
-            load = s.u_cargo[i]
+            load = min(s.u_cargo[i], max(0.0, STORE_CAP - s.store[0]))
+            s.n_inflow[n] += load
+            s.delivered[0] += load
             s.counters[DELIVERIES] += 1
             s.u_cargo[i] = 0
             s.store[0] = min(STORE_CAP, s.store[0] + load)
             reward[i] += REWARD_DELIVER * load
             if s.u_age[i] <= JUDGE_TICKS:
                 _credit(s, s.u_brood[i], load)
-            if s.n_age[n] <= JUDGE_TICKS:
+            if n > 0 and s.n_age[n] <= OUTPOST_JUDGE_TICKS:
                 _credit(s, s.n_brood[n], OUTPOST_SHARE * load)
 
     if signal > 0:
@@ -1433,6 +1522,9 @@ def _thank_guards(s, y, x, respected, reward):
                     reward[j] += REWARD_GUARD
                     if s.u_age[j] <= JUDGE_TICKS:
                         _credit(s, s.u_brood[j], GUARD_VALUE)
+                    owner = s.u_owner[j]
+                    if owner > 0 and s.n_alive[owner] and s.n_age[owner] <= OUTPOST_JUDGE_TICKS:
+                        _credit(s, s.n_brood[owner], OUTPOST_COMBAT_SHARE * GUARD_VALUE)
 
 
 @njit(cache=True)
@@ -2357,7 +2449,7 @@ def _arrivals(s):
                 sh = 0.20 + 0.30 * np.random.random()
                 h = 0.20 + 0.30 * np.random.random()
                 si = 0.20 + 0.30 * np.random.random()
-                if _add_egg(s, WORKER, y, x, SPORE_TICKS, 0, np.random.randint(STRAINS), b, sh, h, si):
+                if _add_egg(s, WORKER, y, x, SPORE_TICKS, 0, 0, b, sh, h, si, owner=0):
                     s.counters[SPORES] += 1
                 break
 
@@ -2375,7 +2467,7 @@ def _arrivals(s):
                 sh = 0.20 + 0.50 * np.random.random()
                 h = 0.20 + 0.30 * np.random.random()
                 si = 0.15 + 0.35 * np.random.random()
-                _add_egg(s, FIGHTER, y, x, SPORE_TICKS, 0, np.random.randint(STRAINS), b, sh, h, si)
+                _add_egg(s, FIGHTER, y, x, SPORE_TICKS, 0, 0, b, sh, h, si, owner=0)
 
     if pop >= OUTPOST_HIVE_SIZE:
         s.clock[OUTPOSTS_ON] = 1
@@ -2465,6 +2557,8 @@ def step(s, actions, signals, reward, done):
             if s.u_age[i] <= JUDGE_TICKS:
                 _credit(s, s.u_brood[i], -STARVE_LOSS)
             _kill_unit(s, i, reward, done, STARVED)
+        elif s.u_age[i] >= s.u_max_age[i]:
+            _kill_unit(s, i, reward, done, AGED_OUT)
 
     _share_rewards(s, acted, reward)
     _brood_lives(s, acted)
@@ -2494,7 +2588,7 @@ def _within_reach(s, i):
     haul = s.u_traits[i, T_HAUL]
     ground = s.meat[y, x] if kind == FIGHTER else max(s.food[y, x], s.meat[y, x])
     eat = s.u_energy[i] < trait_max_energy(kind, haul) - 0.02 and (
-        ground > 0.01 or (s.store[0] > RESERVE + 0.01 and _at_nest(s, y, x)))
+        ground > 0.01 or (s.store[0] > snack_floor(s, i) + 0.01 and _at_nest(s, y, x)))
     gather = kind == WORKER and s.u_cargo[i] < trait_cargo(kind, haul) - 0.01 and max(s.food[y, x], s.meat[y, x]) > 0.01
     attack = False
     for yy in range(max(0, y - 1), min(SIZE, y + 2)):
@@ -2525,6 +2619,9 @@ def survey(s, maps):
                 maps[9 + c, py, px] = int(min(1.0, s.pher[c, y, x]) * 255)
             if s.egg[y, x] > 0:
                 maps[EGG_CHANNEL, py, px] = 255
+                egg = s.egg[y, x] - 1
+                progress = 1 - s.e_left[egg] / EGG_TICKS[s.e_kind[egg]]
+                maps[EGG_PROGRESS_CHANNEL, py, px] = int(255 * min(1.0, max(0.0, progress)))
             if s.casualties[y, x] > 0.004:
                 maps[CASUALTY_CHANNEL, py, px] = int(min(1.0, s.casualties[y, x]) * 255)
             if s.combat[y, x] > 0.004:
@@ -2532,7 +2629,7 @@ def survey(s, maps):
             o = s.occ[y, x]
             if o > 0:
                 u = o - 1
-                maps[3, py, px] = 255
+                linked = s.u_owner[u] >= 0
                 if s.u_kind[u] == FIGHTER:
                     maps[FIGHTER_CHANNEL, py, px] = 255
                 haul = s.u_traits[u, T_HAUL]
@@ -2541,10 +2638,20 @@ def survey(s, maps):
                 e_frac = min(1.0, max(0.0, s.u_energy[u] / max_e))
                 hp_frac = min(1.0, max(0.0, s.u_hp[u] / max_hp))
                 maps[4, py, px] = int(e_frac * 255)
-                maps[STRAIN_CHANNEL + s.u_strain[u], py, px] = 255
-                # High ground grants a +3-tile vision boost through the Overmind's sight rings.
-                eff_sight = s.u_traits[u, T_SIGHT] + (0.38 if s.elevation[y, x] >= ELEVATION_HIGH else 0.0)
-                maps[SIGHT_CHANNEL, py, px] = int(min(1.0, max(0.0, eff_sight)) * 255)
+                if linked:
+                    maps[3, py, px] = 255
+                    maps[STRAIN_CHANNEL + s.u_strain[u], py, px] = 255
+                    remaining = max(0, s.u_max_age[u] - s.u_age[u])
+                    maps[AGE_CHANNEL, py, px] = int(255 * s.u_age[u] / max(1, s.u_max_age[u]))
+                    maps[MAX_AGE_CHANNEL, py, px] = int(255 * min(1.0, s.u_max_age[u] / MAX_DRONE_AGE))
+                    maps[LIFE_CHANNEL, py, px] = int(255 * min(1.0, remaining / MAX_DRONE_AGE))
+                    if remaining <= REPLACEMENT_WINDOW:
+                        maps[DUE_CHANNEL + s.u_kind[u] * STRAINS + s.u_strain[u], py, px] = 255
+                    # High ground grants a +3-tile vision boost through the Overmind's sight rings.
+                    eff_sight = s.u_traits[u, T_SIGHT] + (0.38 if s.elevation[y, x] >= ELEVATION_HIGH else 0.0)
+                    maps[SIGHT_CHANNEL, py, px] = int(min(1.0, max(0.0, eff_sight)) * 255)
+                else:
+                    maps[FERAL_CHANNEL, py, px] = 255
                 if s.u_kind[u] == WORKER and s.u_cargo[u] > 0:
                     cap = trait_cargo(WORKER, haul)
                     maps[CARGO_CHANNEL, py, px] = int(min(1.0, s.u_cargo[u] / max(1e-6, cap)) * 255)
@@ -2568,7 +2675,12 @@ def survey(s, maps):
 
     for n in range(MAX_NODES):
         if s.n_alive[n]:
-            maps[NEST_CHANNEL, s.n_y[n] + VIEW, s.n_x[n] + VIEW] = 255
+            py, px = s.n_y[n] + VIEW, s.n_x[n] + VIEW
+            maps[NEST_CHANNEL, py, px] = 255
+            maps[NODE_HP_CHANNEL, py, px] = 255 if n == 0 else int(255 * s.n_hp[n] / OUTPOST_HP)
+            maps[INFLOW_CHANNEL, py, px] = int(min(1.0, s.n_inflow[n] / 20.0) * 255)
+            if n > 0 and 1 <= s.n_role[n] <= CEREBRATE_BROODS:
+                maps[NODE_ROLE_CHANNEL + s.n_role[n] - 1, py, px] = 255
 
 
 @njit(cache=True, nogil=True)
@@ -2634,6 +2746,15 @@ def feel(s, stats):
         stats[i, N_SENSES + 5] = dx
         stats[i, N_SENSES + 6] = dist / SIZE
         stats[i, STRAIN] = s.u_strain[i]
+        owner = s.u_owner[i]
+        stats[i, LINK] = 1.0 if owner >= 0 else 0.0
+        if owner > 0 and s.n_alive[owner]:
+            cdist = np.hypot(s.n_y[owner] - y, s.n_x[owner] - x)
+            inner = float(CEREBRATE_RADIUS - 8)
+            outer = float(CEREBRATE_RADIUS)
+            stats[i, CEREB_AURA] = min(1.0, max(0.0, (outer - cdist) / max(1.0, outer - inner)))
+        else:
+            stats[i, CEREB_AURA] = 0.0
 
 
 # ---------------------------------------------------------------------------

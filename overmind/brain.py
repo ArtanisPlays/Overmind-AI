@@ -37,10 +37,12 @@ from . import world as w
 
 torch.set_float32_matmul_precision("high")  # plenty for this, and noticeably faster
 
-SAVE_VERSION = 13  # 1: splitting hive. 2,3: early. 4: smart drones. 5: dim nests. 6: no strains/herds.
+SAVE_VERSION = 15  # 1: splitting hive. 2,3: early. 4: smart drones. 5: dim nests. 6: no strains/herds.
+LOADABLE_VERSIONS = (13, 14, SAVE_VERSION)  # 15: True Brood-Cerebrates, feral fallback & brood economics
 # 7: 4 identical strains. 8: fixed 4 morphs. 9: continuous egg traits + micro.
 # 10: swarm awareness + human colonies + GRU guardrail. 11: topographic elevation + day/night rhythms.
 # 12: Darwinian human camp lineages + archipelago gene pool. 13: 256x256 continent + Cerebrate tactical sub-brains.
+# 14: finite lives, replacement planning and nest economics. 15: True Brood-Cerebrates + feral broods.
 
 DREAMS = 7  # hidden worlds lived alongside the real one
 SPARRING = 3  # how many of them are training grounds for fighters
@@ -95,15 +97,18 @@ KNOWN = w.N_CHANNELS + 1  # the remembered map plus how fresh each memory is
 # Things that fill one tile (or a small carcass). Averaged over a region they would fade to nothing, so they are counted.
 SINGLES = [2, 3, 4, 5, 6, 7, 8, w.EGG_CHANNEL, w.NEST_CHANNEL, w.FIGHTER_CHANNEL, w.FLESH_CHANNEL,
            *range(w.STRAIN_CHANNEL, w.STRAIN_CHANNEL + w.STRAINS), w.SIGHT_CHANNEL,
-           w.CARGO_CHANNEL, w.HURT_CHANNEL, w.CASUALTY_CHANNEL, w.COMBAT_CHANNEL, w.COLONY_CHANNEL]
-# Moving entities, rotting meat, and battlefield flashes fade out when unseen, so old sightings don't haunt the map as ghosts.
+           w.CARGO_CHANNEL, w.HURT_CHANNEL, w.CASUALTY_CHANNEL, w.COMBAT_CHANNEL, w.COLONY_CHANNEL,
+           *range(w.AGE_CHANNEL, w.N_CHANNELS)]
+# Moving entities, rotting meat, feral drones, and battlefield flashes fade out when unseen.
 TRANSIENT = [2, 3, 4, 5, 6, 7, 8, w.FIGHTER_CHANNEL, w.FLESH_CHANNEL,
              *range(w.STRAIN_CHANNEL, w.STRAIN_CHANNEL + w.STRAINS), w.SIGHT_CHANNEL,
-             w.CARGO_CHANNEL, w.HURT_CHANNEL, w.CASUALTY_CHANNEL, w.COMBAT_CHANNEL]
+             w.CARGO_CHANNEL, w.HURT_CHANNEL, w.CASUALTY_CHANNEL, w.COMBAT_CHANNEL, w.FERAL_CHANNEL]
 TRANSIENT_DECAY = 0.98  # per thought (~275-tick half-life)
 HORIZONS = (w.YEAR // 4, w.YEAR)  # ticks each forecast looks ahead
-GLOBALS = 13 + 2 * len(HORIZONS) + 2 * w.STRAINS + 2 * w.N_TRAITS  # season x2, day x2, pop, store, eggs, fighters,
-# outposts, stalkers, guardians, colonies_on, active_camps, forecasts & errors, squad shares, and mean traits
+# Per brood: approaching old age, incubating, and three causes of death since the last thought.
+# Plus free-drone share, reserve, recent deposits, feral share, and active Cerebrates per banner.
+DEMOGRAPHICS = 2 * w.STRAINS * 5 + 4 + w.CEREBRATE_BROODS
+GLOBALS = 13 + 2 * len(HORIZONS) + 2 * w.STRAINS + 2 * w.N_TRAITS + DEMOGRAPHICS
 OVERMIND_CHANNELS = KNOWN + 2 + GLOBALS  # remembered map, weather in sight, and hive globals (no self-echo)
 CEREBRATE_CHANNELS = KNOWN + 2 + 1  # strictly local 4x4 fine map + local weather + aura mask (no globals, no memory)
 CALM = 0.003  # penalty on loud moods, so they never saturate
@@ -115,6 +120,7 @@ WAIT = w.N_BROODS  # the fourth laying choice: save up, until the next thought
 STORE_FULL = 0.75 * w.STORE_CAP  # with this much saved...
 LONGEST_FAST = w.YEAR // 4  # ...and no egg laid for this long, waiting isn't an option anymore
 JUDGE_AFTER = 800  # ticks until a clutch is judged: time to hatch, plus JUDGE_TICKS
+OUTPOST_DEADLINE = JUDGE_AFTER + w.OUTPOST_JUDGE_TICKS  # cap the wait for stalled eggs
 BROOD_BATCH = 48  # judged decisions per laying lesson
 BROOD_EPOCHS = 3
 BROOD_PIECE = 16  # ...taken this many at a time
@@ -246,7 +252,7 @@ class Overmind(nn.Module):
         self.register_buffer("bearing", kernel.transpose(1, 2).reshape(-1, REGIONS**2), persistent=False)
 
         self.what = nn.Linear(width, w.N_BROODS + 1)
-        self.strain = nn.Linear(width, 2 * w.STRAINS)  # for workers, then for fighters
+        self.strain = nn.Linear(width, w.CEREBRATE_BROODS)  # which Brood Banner (I..III) a new Cerebrate leads
         self.where = nn.Linear(width, w.N_BROODS)
         self.worth = nn.Linear(width, 1)
         # Location-aware bio-engineering head: outputs logit-space mean for (Bite, Shell, Haul, Sight).
@@ -309,7 +315,7 @@ class Overmind(nn.Module):
         trait_mu = self.traits_mu(whole[:, None] + thought).unflatten(-1, (2, w.N_TRAITS))
         trait_std = self.traits_logstd.clamp(-2.0, 0.25).exp()
         laying = (self.what(whole), self.where(thought).transpose(1, 2), self.worth(whole)[:, 0],
-                  self.strain(whole).unflatten(1, (2, w.STRAINS)), trait_mu, trait_std)
+                  self.strain(whole), trait_mu, trait_std)
         return raw, laying, recall.view(batch, TOKENS, self.recall.hidden_size)
 
 
@@ -321,7 +327,7 @@ class Seer(nn.Module):
     over years of history again and again.
     """
 
-    SENSES = 15  # the hive's situation (13), and the food and freshness of the remembered map
+    SENSES = 15 + DEMOGRAPHICS  # situation, remembered food/freshness and expected turnover
 
     def __init__(self, worlds):
         super().__init__()
@@ -497,11 +503,16 @@ def mood_at(moods, thought, pos):
     return top * (1 - fy) + bottom * fy
 
 
-def voice_at(macro, cereb, thought, pos):
-    """Direct 16x16 Overmind mood plus 64x64 Cerebrate tactical refinement (exact match when cereb is silent)."""
+def voice_at(macro, cereb, thought, pos, link=None, cereb_aura=None):
+    """Direct 16x16 Overmind mood (linked drones only) plus 64x64 Cerebrate micro (own brood inside aura)."""
     out = mood_at(macro, thought, pos)
+    if link is not None:
+        out = out * link[:, None]
     if cereb is not None:
-        out = out + mood_at(cereb, thought, pos)
+        delta = mood_at(cereb, thought, pos)
+        if cereb_aura is not None:
+            delta = delta * cereb_aura[:, None]
+        out = out + delta
     return out
 
 
@@ -618,8 +629,9 @@ class Hive:
         self.forecast = np.full((count, len(HORIZONS)), w.SPORE_FLOOR / CROWD)
         self.surprise = np.zeros((count, len(HORIZONS)))
         self.crowd, self.crowd_ticks = np.zeros(count), 0
+        self.last_losses = np.stack([s.losses for s in self.worlds])
         self.thoughts = 0
-        self.diary = deque(maxlen=JUDGE_AFTER // THOUGHT_EVERY + 8)  # [forecast, how life then went]
+        self.diary = deque(maxlen=OUTPOST_DEADLINE // THOUGHT_EVERY + 8)  # [forecast, how life then went]
 
         # Laying decisions wait here until their clutch has had time to prove itself.
         self.broods = [0] * count
@@ -723,6 +735,11 @@ class Hive:
         self.all_known[:n, :-1] = torch.where(seen > 0, now, self.all_known[:n, :-1])
         # Live nervous-system link: the Overmind always knows which Core/Cerebrate nodes are alive (no dead ghosts).
         self.all_known[:n, w.NEST_CHANNEL] = now[:, w.NEST_CHANNEL]
+        # Live telemetry belongs to the current linked bodies & nests. Feral drones stay seen-only.
+        self.all_known[:n, w.AGE_CHANNEL:w.EGG_PROGRESS_CHANNEL] = now[:, w.AGE_CHANNEL:w.EGG_PROGRESS_CHANNEL]
+        self.all_known[:n, w.NODE_HP_CHANNEL:w.FERAL_CHANNEL] = now[:, w.NODE_HP_CHANNEL:w.FERAL_CHANNEL]
+        self.all_known[:n, w.NODE_ROLE_CHANNEL:-1] = now[:, w.NODE_ROLE_CHANNEL:]
+        self.all_known[:n, w.EGG_PROGRESS_CHANNEL] *= seen[:, 0]
         self.all_known[:n, -1:] = torch.maximum(self.all_known[:n, -1:] * FORGETTING, seen)
         return seen
 
@@ -738,13 +755,37 @@ class Hive:
                 s.clock[w.STALKERS_ON], s.clock[w.GUARDIANS_ON], s.clock[w.COLONIES_ON], camps)
 
     def _strains(self, worlds=None):
-        """Each squad's share of the hive, as workers and as fighters, in every world."""
+        """What share of the hive belongs to each caste and brood banner."""
         worlds = self.worlds if worlds is None else worlds
         out = np.zeros((len(worlds), 2 * w.STRAINS))
         for row, s in zip(out, worlds):
-            who = s.u_kind[s.u_alive] * w.STRAINS + s.u_strain[s.u_alive]
-            row[:] = np.bincount(who, minlength=2 * w.STRAINS) / max(1, len(who))
+            linked = s.u_alive & (s.u_owner >= 0)
+            who = s.u_kind[linked] * w.STRAINS + s.u_strain[linked]
+            row[:] = np.bincount(who, minlength=2 * w.STRAINS) / max(1, int(s.u_alive.sum()))
         return out
+
+    @staticmethod
+    def _demographics(s, previous_losses):
+        """Current replacement needs, incubating brood pipeline, feral share, and active Cerebrate banners."""
+        linked = s.u_alive & (s.u_owner >= 0)
+        due = linked & (s.u_max_age - s.u_age <= w.REPLACEMENT_WINDOW)
+        eggs = s.e_alive & (s.e_kind != w.OUTPOST) & (s.e_owner >= 0)
+        retiring = s.u_kind[due] * w.STRAINS + s.u_strain[due]
+        incoming = s.e_kind[eggs] * w.STRAINS + s.e_strain[eggs]
+        pop = max(1, int(s.u_alive.sum()))
+        free_share = np.count_nonzero(s.u_alive & (s.u_brood == 0)) / pop
+        feral_share = np.count_nonzero(s.u_alive & (s.u_owner < 0)) / pop
+        roles = s.n_role[1:][s.n_alive[1:]]
+        roles = roles[(roles >= 1) & (roles <= w.CEREBRATE_BROODS)]
+        banners = np.bincount(roles - 1, minlength=w.CEREBRATE_BROODS) / 3.0
+        losses = np.maximum(0, s.losses - previous_losses)
+        previous_losses[:] = s.losses
+        return np.concatenate((np.bincount(retiring, minlength=2 * w.STRAINS) / 10,
+                               np.bincount(incoming, minlength=2 * w.STRAINS) / 10,
+                               np.log1p(losses).ravel(),
+                               [free_share, s.reserve[0] / w.SAVING_RESERVE,
+                                np.log1p(s.n_inflow[s.n_alive].sum()) / 4, feral_share],
+                               banners))
 
     def _mean_traits(self, worlds=None):
         """Average traits of living workers and living fighters in every world."""
@@ -761,7 +802,7 @@ class Hive:
         """Smooth [0, 1] tactical aura around grown Cerebrates (slots 1..MAX_NODES-1, never Core)."""
         n = len(self.worlds) if n is None else n
         aura = torch.zeros(n, 1, FINE_REGIONS, FINE_REGIONS, device=self.device)
-        inner = float(w.CEREBRATE_RADIUS - 6)
+        inner = float(w.CEREBRATE_RADIUS - 8)
         outer = float(w.CEREBRATE_RADIUS)
         span = max(1.0, outer - inner)
         for k, s in enumerate(self.worlds[:n]):
@@ -803,9 +844,10 @@ class Hive:
 
         situation = np.array([self._situation(s) for s in worlds], float)
         remembered = self.all_known[:n, [1, -1]].mean((2, 3)).cpu().numpy()  # food, freshness
-        senses = np.concatenate([situation, 5 * remembered[:, :1], remembered[:, 1:]], 1)
+        demographics = np.stack([self._demographics(s, self.last_losses[k]) for k, s in enumerate(worlds)])
+        senses = np.concatenate([situation, 5 * remembered[:, :1], remembered[:, 1:], demographics], 1)
         situation = np.concatenate([situation, self.forecast[:n], self.surprise[:n],
-                                    self._strains(worlds), self._mean_traits(worlds)], 1).astype(np.float32)
+                                    self._strains(worlds), self._mean_traits(worlds), demographics], 1).astype(np.float32)
         v[:, KNOWN + 2:KNOWN + 2 + GLOBALS] = torch.from_numpy(situation).to(self.device)[:, :, None, None]
 
         before = self.recall[:n].clone()
@@ -874,13 +916,11 @@ class Hive:
     def tick(self):
         n = self._active_worlds()
         worlds = self.worlds[:n]
-        self._feel()
         alive = np.stack([s.u_alive for s in worlds]).ravel()
         slots = np.flatnonzero(alive)
         world, unit = np.divmod(slots, w.MAX_UNITS)
         ys, xs = np.stack([s.u_y for s in worlds]), np.stack([s.u_x for s in worlds])
         here = np.stack([ys[world, unit], xs[world, unit]], 1)
-        senses = self.stats[world, unit]
 
         starting = self.learning and self.t % THOUGHT_EVERY == 0
         before = self.recall.clone() if self.learning and (self.t == 0 or self.t == ROLLOUT) else self.recall
@@ -888,6 +928,9 @@ class Hive:
             self._think(self._survey())
             self.since_thought = 0
         self.since_thought += 1
+        # Spending and rationing can change whether a nest offers food on this very tick.
+        self._feel()
+        senses = self.stats[world, unit]
 
         idx = torch.from_numpy(slots).to(self.device)
         if len(slots):
@@ -895,7 +938,8 @@ class Hive:
             index = idx // w.MAX_UNITS
             stats = torch.from_numpy(senses).to(self.device)
             c_field = self.c_heard[:n] if (self.overmind_on and self.cerebrates_on and self.aura[:n].any()) else None
-            act_logp, sig_logp = self.brain(stats, voice_at(self.heard[:n], c_field, index, pos))
+            act_logp, sig_logp = self.brain(
+                stats, voice_at(self.heard[:n], c_field, index, pos, stats[:, w.LINK], stats[:, w.CEREB_AURA]))
             action, signal = self._sample(act_logp), self._sample(sig_logp)
             logp = act_logp.gather(1, action[:, None])[:, 0] + sig_logp.gather(1, signal[:, None])[:, 0]
             value = self.brain.judge(stats)
@@ -987,6 +1031,8 @@ class Hive:
     def _lay(self, laying, seen):
         n = len(seen)
         worlds = self.worlds[:n]
+        for s in worlds:
+            s.reserve[0] = w.BROOD_RESERVE if self.overmind_on else w.RESERVE
         if n == 1:
             options = w.lay_options(worlds[0], seen[0], REGION)[None]
         else:
@@ -1019,8 +1065,8 @@ class Hive:
         place_logp = where_logp[rows, kinds.clamp(max=w.N_BROODS - 1)]
         regions = self._sample(place_logp)
         k_idx = (kinds == w.FIGHTER).long()
-        strain_logp = F.log_softmax(laying[3], 2)[rows, k_idx]
-        strains = self._sample(strain_logp)
+        strain_logp = F.log_softmax(laying[3], 1)
+        strains = self._sample(strain_logp)  # 0..CEREBRATE_BROODS-1; passed as banner 1..CEREBRATE_BROODS on OUTPOST
         mu, std = laying[4][rows, regions, k_idx], laying[5][k_idx]
         trait_z = mu + std * torch.randn_like(mu) if self.learning else mu
         traits = trait_z.sigmoid()
@@ -1033,8 +1079,12 @@ class Hive:
         trait_list = traits.tolist()
         for k in choosers:
             kind, region, strain = (pick[k] for pick in picks)
-            if kind != WAIT:
-                self._place(k, kind, region // REGIONS, region % REGIONS, seen[k], strain, trait_list[k])
+            if kind == WAIT:
+                # Only an intentional WAIT banks a larger reserve until the next decision.
+                worlds[k].reserve[0] = w.SAVING_RESERVE
+            else:
+                banner = 1 + strain if kind == w.OUTPOST else 0
+                self._place(k, kind, region // REGIONS, region % REGIONS, seen[k], banner, trait_list[k])
                 self.last_laid[k] = now[k]
             if self.learning and len(self.album) == LEADUP:
                 decision = {
@@ -1068,7 +1118,11 @@ class Hive:
         for k, s in enumerate(self.worlds):
             now, living = s.clock[w.TICK], w.living_broods(s)
             for d in list(self.pending[k]):
-                old_enough = now - d["tick"] >= JUDGE_AFTER
+                elapsed = now - d["tick"]
+                old_enough = elapsed >= JUDGE_AFTER
+                if d["kind"] == w.OUTPOST:
+                    mature = s.n_alive & (s.n_brood == d["brood"]) & (s.n_age >= w.OUTPOST_JUDGE_TICKS)
+                    old_enough = mature.any() or elapsed >= OUTPOST_DEADLINE
                 if d["kind"] == WAIT:
                     if old_enough and "foresight" not in d:
                         d["foresight"] = self._hindsight(k, d["thought"])
@@ -1148,16 +1202,16 @@ class Hive:
 
         loss = policy(what[rows, kind], old_what, what_advantage).mean()
         loss = loss + (policy(place[rows, region], old_where, where_advantage) * laid).mean()
-        k_idx, hatches = (kind == w.FIGHTER).long(), kind < w.OUTPOST
-        kin = F.log_softmax(laying[3].float(), 2)[rows, k_idx]
-        loss = loss + (policy(kin[rows, strain], old_strain, where_advantage) * hatches).mean()
+        k_idx, hatches, founded = (kind == w.FIGHTER).long(), kind < w.OUTPOST, kind == w.OUTPOST
+        banner_lp = F.log_softmax(laying[3].float(), 1)
+        loss = loss + (policy(banner_lp[rows, strain], old_strain, where_advantage) * founded).mean()
         mu = laying[4].float()[rows, region, k_idx]
         std = laying[5].float()[k_idx]
         t_logp = (-0.5 * ((trait_z - mu) / std).square() - std.log() - 0.5 * np.log(2 * np.pi)).sum(-1)
         loss = loss + (policy(t_logp, old_trait_logp, where_advantage) * hatches).mean()
         t_ent = (std.log() + 0.5 * (1 + np.log(2 * np.pi))).sum(-1)
         entropy = -(what.exp() * what).sum(1).mean() * WHAT_ENTROPY
-        entropy = entropy - ((kin.exp() * kin).sum(1) * hatches).mean() * STRAIN_ENTROPY
+        entropy = entropy - ((banner_lp.exp() * banner_lp).sum(1) * founded).mean() * STRAIN_ENTROPY
         entropy = entropy - ((place.exp() * place).sum(1) * laid).mean() * WHERE_ENTROPY
         entropy = entropy + (t_ent * hatches).mean() * TRAIT_ENTROPY
         self._improve(loss + VALUE_WEIGHT * F.smooth_l1_loss(laying[2].float(), outcome) - entropy)
@@ -1258,13 +1312,16 @@ class Hive:
         count = THOUGHTS * len(self.worlds)
         credit = advantage[::THOUGHT_EVERY][k, slot]
         pos = torch.from_numpy(m.pos[::THOUGHT_EVERY]).to(self.device)[k, slot]
-        call = call_for(torch.from_numpy(m.stats[::THOUGHT_EVERY]).to(self.device)[k, slot])
+        stats = torch.from_numpy(m.stats[::THOUGHT_EVERY]).to(self.device)[k, slot]
+        call = call_for(stats)
+        linked = stats[:, w.LINK] > 0.5
         for c in range(CALLS):
-            mine = call == c
+            mine = linked & (call == c)
             if mine.any():
                 credit[mine] -= credit[mine].mean()
         group = (k * len(self.worlds) + slot // w.MAX_UNITS) * CALLS + call
-        both = credit_regions(credit, group, pos, count * CALLS, REGION, REGIONS).unflatten(1, (count, CALLS))
+        both = credit_regions(credit[linked], group[linked], pos[linked], count * CALLS, REGION, REGIONS).unflatten(
+            1, (count, CALLS))
         credit_m, listeners = torch.cat((both.sum(2, keepdim=True), both), 2)  # moods, then the calls
         self.listened = listeners > 0.1
         active = self.listened.sum((0, 2, 3))
@@ -1273,8 +1330,10 @@ class Hive:
         trust = active / (active + 16.0)
         self.voice_credit = credit_m * (trust / (spread + 0.15))[:, None, None]
 
-        # Fine 4x4 tactical voice credit for grown Cerebrates (strictly inside auras).
-        fboth = credit_regions(credit, group, pos, count * CALLS, CEREBRATE_CELL, FINE_REGIONS).unflatten(1, (count, CALLS))
+        # Fine 4x4 tactical voice credit: strictly a Cerebrate's own brood inside its own aura.
+        brood_in = stats[:, w.CEREB_AURA] > 0.0
+        fboth = credit_regions(credit[brood_in], group[brood_in], pos[brood_in], count * CALLS,
+                               CEREBRATE_CELL, FINE_REGIONS).unflatten(1, (count, CALLS))
         fcredit, flisteners = torch.cat((fboth.sum(2, keepdim=True), fboth), 2)
         in_aura = m.aura.flatten(0, 1) > 0
         self.c_listened = (flisteners > 0.1) & in_aura
@@ -1351,7 +1410,8 @@ class Hive:
                 macro_voice, c_voice = self.settled_moods, self.settled_c_moods
                 thought = t // THOUGHT_EVERY * len(self.worlds) + world
                 raw_moods = None
-            act_logp, sig_logp = self.brain(stats, voice_at(macro_voice, c_voice, thought, pos))
+            act_logp, sig_logp = self.brain(
+                stats, voice_at(macro_voice, c_voice, thought, pos, stats[:, w.LINK], stats[:, w.CEREB_AURA]))
             value = self.brain.judge(stats)
         act_logp, sig_logp, value = act_logp.float(), sig_logp.float(), value.float()
         logp = act_logp.gather(1, choice[:, :1])[:, 0] + sig_logp.gather(1, choice[:, 1:])[:, 0]
@@ -1464,7 +1524,7 @@ class Hive:
         pos = torch.as_tensor(np.stack((s.u_y[alive], s.u_x[alive]), 1), device=self.device)
         stats = self._look(alive)
         c_field = self.c_moods[:1] if (self.overmind_on and self.cerebrates_on and self.aura[0].any()) else None
-        active = voice_at(self.moods, c_field, torch.zeros_like(pos[:, 0]), pos)
+        active = voice_at(self.moods, c_field, torch.zeros_like(pos[:, 0]), pos, stats[:, w.LINK], stats[:, w.CEREB_AURA])
         messages = torch.cat((active, torch.zeros_like(active)))
         logp, _ = self.brain(stats.repeat(2, 1), messages)
         live, quiet = logp.exp().cpu().numpy().reshape(2, len(alive), w.N_ACTIONS)
@@ -1476,7 +1536,9 @@ class Hive:
         s = self.world
         pos = torch.tensor([[s.u_y[i], s.u_x[i]]], device=self.device)
         c_field = self.c_moods[:1] if (self.overmind_on and self.cerebrates_on and self.aura[0].any()) else None
-        a, g = self.brain(self._look([i]), voice_at(self.moods, c_field, torch.zeros_like(pos[:, 0]), pos))
+        stats = self._look([i])
+        a, g = self.brain(
+            stats, voice_at(self.moods, c_field, torch.zeros_like(pos[:, 0]), pos, stats[:, w.LINK], stats[:, w.CEREB_AURA]))
         return a.exp()[0].tolist(), g.exp()[0].tolist()
 
     # --- saving --------------------------------------------------------------
@@ -1501,6 +1563,7 @@ class Hive:
                 "rounds": self.rounds,
                 "broods": self.broods,
                 "last_laid": torch.from_numpy(self.last_laid),
+                "last_losses": torch.from_numpy(self.last_losses),
                 "brood_rounds": self.brood_rounds,
                 "payback": self.payback,
             },
@@ -1514,9 +1577,7 @@ class Hive:
 
     def load(self, path):
         """Load a full save, or just a brain snapshot dropped into the current world."""
-        data = torch.load(path, map_location=self.device, weights_only=True)
-        if data.get("version") != SAVE_VERSION:
-            raise ValueError(f"{path} comes from an older kind of hive that this version can't run")
+        data = read_checkpoint(path, self.device)
         size = _brain_size(data["brain"])
         if size != self.size:
             raise ValueError(f"{path} requires a {size} hive, got {self.size}")
@@ -1534,24 +1595,215 @@ class Hive:
             for optimizer, state in zip(self.optimizers, data["optimizers"]):
                 optimizer.load_state_dict(state)
             n = min(len(self.worlds), len(data["worlds"]))  # fewer or extra dreams are fine
-            self.all_known[:n] = data["known"][:n]
+            version = data["version"]
+            legacy = version < SAVE_VERSION
+            if legacy:
+                self.all_known[:n] = _migrate_known(data["known"][:n], version)
+                self.all_moods[:n] = _migrate_messages(data["moods"][:n], dim=1)
+            else:
+                self.all_known[:n] = data["known"][:n]
+                self.all_moods[:n] = data["moods"][:n]
             self.recall[:n] = data["recall"][:n]
-            self.all_moods[:n] = data["moods"][:n]
             if len(self.worlds) == len(data["worlds"]):
                 self.seer.load_state_dict(data["seer"])
-                self.seer.optimizer.load_state_dict(data["seer_optimizer"])
+            else:
+                self.seer.net.load_state_dict({key.removeprefix("net."): value for key, value in data["seer"].items()
+                                               if key.startswith("net.")})
+            self.seer.optimizer.load_state_dict(data["seer_optimizer"])
+            if legacy:
+                # Keep Adam momentum for the unchanged Transformer/GRU/drone backbone; reset resized heads cleanly.
+                for optimizer in [*self.optimizers, self.seer.optimizer]:
+                    stale = [param for param, st in optimizer.state.items()
+                             if any(k in st and st[k].shape != param.shape for k in ("exp_avg", "exp_avg_sq"))]
+                    for param in stale:
+                        optimizer.state.pop(param, None)
             self.forecast[:n] = data["forecast"][:n].cpu().numpy()
             self.surprise[:n] = data["surprise"][:n].cpu().numpy()
             self.broods[:n] = data["broods"][:n]
             self.last_laid[:n] = data["last_laid"][:n].cpu().numpy()
             self.brood_rounds = data["brood_rounds"]
             self.payback = list(data["payback"])
-            for s, saved in zip(self.worlds, data["worlds"]):
+            if legacy:
+                self.payback[w.OUTPOST] = None  # judge Cerebrates fresh under v15 brood economics
+            for index, (s, saved) in enumerate(zip(self.worlds, data["worlds"])):
                 for k, v in saved.items():
-                    getattr(s, k)[...] = v.cpu().numpy()
+                    if version == 13 and k == "counters":
+                        s.counters[:w.AGED_OUT] = v.cpu().numpy()
+                        s.counters[w.AGED_OUT] = 0
+                    elif legacy and k == "losses":
+                        s.losses.fill(0)
+                        old_l = v.cpu().numpy()
+                        s.losses[[0, 1, w.STRAINS, w.STRAINS + 1]] = old_l
+                    elif hasattr(s, k):
+                        getattr(s, k)[...] = v.cpu().numpy()
+                if version == 13:
+                    # Reproducible grace for existing elders, even those older than a normal lifetime.
+                    rng = np.random.default_rng([int(s.clock[w.TICK]), index, *map(int, s.core)])
+                    limits = rng.integers(w.MIN_DRONE_AGE, w.MAX_DRONE_AGE + 1, w.MAX_UNITS)
+                    grace = rng.integers(w.REPLACEMENT_WINDOW, w.YEAR // 4 + 1, w.MAX_UNITS)
+                    s.u_max_age[:] = np.where(s.u_alive, np.maximum(limits, s.u_age + grace), 0)
+                    s.n_inflow.fill(0)
+                    s.losses.fill(0)
+                    s.delivered.fill(0)
+                    s.reserve[0] = w.BROOD_RESERVE
+                if legacy:
+                    # Partition legacy worlds cleanly into Core + Cerebrate broods by nearest living node.
+                    s.n_role.fill(0)
+                    for node in range(1, w.MAX_NODES):
+                        if s.n_alive[node]:
+                            s.n_role[node] = 1 + (node - 1) % w.CEREBRATE_BROODS
+                    s.u_owner.fill(0)
+                    for i in np.flatnonzero(s.u_alive):
+                        owner, _ = w.nearest_node(s, int(s.u_y[i]), int(s.u_x[i]))
+                        s.u_owner[i] = owner
+                        s.u_strain[i] = s.n_role[owner] if owner > 0 else 0
+                    s.e_owner.fill(0)
+                    for i in np.flatnonzero(s.e_alive):
+                        if s.e_kind[i] == w.OUTPOST:
+                            s.e_owner[i] = 0
+                            s.e_strain[i] = 1 + int(i) % w.CEREBRATE_BROODS
+                        else:
+                            owner, _ = w.nearest_node(s, int(s.e_y[i]), int(s.e_x[i]))
+                            s.e_owner[i] = owner
+                            s.e_strain[i] = s.n_role[owner] if owner > 0 else 0
                 w.update_weather(s)
+            if legacy:
+                self.last_losses[:n] = np.stack([s.losses for s in self.worlds[:n]])
+            else:
+                self.last_losses[:n] = data["last_losses"][:n].cpu().numpy()
         self.since_thought = THOUGHT_EVERY
         self.set_learning(self.learning)
+
+
+def _migrate_known(old, version):
+    """Map v13/v14 remembered maps (N, C_old, H, W) into v15's channel layout."""
+    out = old.new_zeros(old.shape[0], KNOWN, *old.shape[2:])
+    out[:, :w.STRAIN_CHANNEL] = old[:, :w.STRAIN_CHANNEL]
+    out[:, w.STRAIN_CHANNEL:w.STRAIN_CHANNEL + 2] = old[:, w.STRAIN_CHANNEL:w.STRAIN_CHANNEL + 2]
+    out[:, w.SIGHT_CHANNEL:w.AGE_CHANNEL] = old[:, w.STRAIN_CHANNEL + 2:w.STRAIN_CHANNEL + 9]
+    if version == 14:
+        base = w.STRAIN_CHANNEL + 9
+        out[:, w.AGE_CHANNEL:w.DUE_CHANNEL] = old[:, base:base + 3]
+        out[:, w.DUE_CHANNEL:w.DUE_CHANNEL + 2] = old[:, base + 3:base + 5]
+        out[:, w.DUE_CHANNEL + w.STRAINS:w.DUE_CHANNEL + w.STRAINS + 2] = old[:, base + 5:base + 7]
+        out[:, w.EGG_PROGRESS_CHANNEL:w.FERAL_CHANNEL] = old[:, base + 7:base + 10]
+    out[:, -1] = old[:, -1]  # freshness
+    return out
+
+
+def _migrate_spatial_weight(weight, version, has_aura=False):
+    """Expand v13/v14 spatial input weights (overmind.embed or cerebrate.conv1) to v15."""
+    tail = 4 if has_aura else 3  # freshness, rain, storm [, aura]
+    out_c = (CEREBRATE_CHANNELS if has_aura else KNOWN + 2)
+    out = weight.new_zeros(weight.shape[0], out_c, *weight.shape[2:])
+    out[:, :w.STRAIN_CHANNEL] = weight[:, :w.STRAIN_CHANNEL]
+    out[:, w.STRAIN_CHANNEL:w.STRAIN_CHANNEL + 2] = weight[:, w.STRAIN_CHANNEL:w.STRAIN_CHANNEL + 2]
+    out[:, w.SIGHT_CHANNEL:w.AGE_CHANNEL] = weight[:, w.STRAIN_CHANNEL + 2:w.STRAIN_CHANNEL + 9]
+    if version == 14:
+        base = w.STRAIN_CHANNEL + 9
+        out[:, w.AGE_CHANNEL:w.DUE_CHANNEL] = weight[:, base:base + 3]
+        out[:, w.DUE_CHANNEL:w.DUE_CHANNEL + 2] = weight[:, base + 3:base + 5]
+        out[:, w.DUE_CHANNEL + w.STRAINS:w.DUE_CHANNEL + w.STRAINS + 2] = weight[:, base + 5:base + 7]
+        out[:, w.EGG_PROGRESS_CHANNEL:w.FERAL_CHANNEL] = weight[:, base + 7:base + 10]
+    out[:, -tail:] = weight[:, -tail:]
+    return out
+
+
+def _copy_demographics_v14(dst, src, dst_off, src_off):
+    """Map v14's 2-strain demographics (23 cols) into v15's 4-brood demographics (47 cols)."""
+    old_s, new_s = 2, w.STRAINS
+    # retiring (2*S), incoming (2*S)
+    for block in range(2):
+        for k in range(2):
+            dst[..., dst_off + block * 2 * new_s + k * new_s:dst_off + block * 2 * new_s + k * new_s + old_s] = (
+                src[..., src_off + block * 2 * old_s + k * old_s:src_off + block * 2 * old_s + (k + 1) * old_s])
+    # losses (2*S * 3)
+    l_dst, l_src = dst_off + 4 * new_s, src_off + 4 * old_s
+    for k in range(2):
+        dst[..., l_dst + k * new_s * 3:l_dst + (k * new_s + old_s) * 3] = (
+            src[..., l_src + k * old_s * 3:l_src + (k + 1) * old_s * 3])
+    # free_share, reserve, inflow (3)
+    dst[..., l_dst + 6 * new_s:l_dst + 6 * new_s + 3] = src[..., l_src + 6 * old_s:l_src + 6 * old_s + 3]
+
+
+def _migrate_globals_weight(weight, version):
+    """Expand v13/v14 overmind.embed_hive.weight to v15 GLOBALS."""
+    out = weight.new_zeros(weight.shape[0], GLOBALS)
+    head = 13 + 2 * len(HORIZONS)  # 17
+    out[:, :head] = weight[:, :head]
+    # _strains: 2*2 -> 2*4
+    out[:, head:head + 2] = weight[:, head:head + 2]
+    out[:, head + w.STRAINS:head + w.STRAINS + 2] = weight[:, head + 2:head + 4]
+    # _mean_traits: 8
+    out[:, head + 2 * w.STRAINS:head + 2 * w.STRAINS + 2 * w.N_TRAITS] = weight[:, head + 4:head + 4 + 2 * w.N_TRAITS]
+    if version == 14:
+        _copy_demographics_v14(out, weight, head + 2 * w.STRAINS + 2 * w.N_TRAITS, head + 4 + 2 * w.N_TRAITS)
+    return out
+
+
+def _migrate_seer_tensor(tensor, version):
+    """Expand v13/v14 Seer input weights or sense history along the last dimension to v15."""
+    out = tensor.new_zeros(*tensor.shape[:-1], Seer.SENSES)
+    out[..., :15] = tensor[..., :15]
+    if version == 14:
+        _copy_demographics_v14(out, tensor, 15, 15)
+    return out
+
+
+def _migrate_messages(tensor, dim):
+    """Map v13/v14 13-channel messages (MOODS + Loaded + 2W + 2F) to v15 21-channel messages."""
+    shape = list(tensor.shape)
+    shape[dim] = MESSAGES
+    out = tensor.new_zeros(*shape)
+    idx_out = [slice(None)] * tensor.ndim
+    idx_in = [slice(None)] * tensor.ndim
+    for dst_s, src_s in (
+        (slice(0, MOODS + 2), slice(0, MOODS + 2)),  # moods + loaded
+        (slice(MOODS + 2, MOODS + 6), slice(MOODS + 2, MOODS + 6)),  # W Core & Brood I
+        (slice(MOODS + 2 + 2 * w.STRAINS, MOODS + 6 + 2 * w.STRAINS), slice(MOODS + 6, MOODS + 10)),  # F Core & Brood I
+    ):
+        idx_out[dim], idx_in[dim] = dst_s, src_s
+        out[tuple(idx_out)] = tensor[tuple(idx_in)]
+    return out
+
+
+def _migrate_split(weight, per_strain):
+    """Map v13/v14 (2*2*per_strain, W) split weights to v15 (2*4*per_strain, W)."""
+    w_in = weight.shape[1]
+    old = weight.view(2, 2, per_strain, w_in)
+    out = weight.new_zeros(2, w.STRAINS, per_strain, w_in)
+    out[:, :2] = old
+    return out.view(2 * w.STRAINS * per_strain, w_in)
+
+
+def read_checkpoint(path, device):
+    """Read both snapshots and full saves. Migrates v13/v14 weights cleanly into v15 Brood-Cerebrates."""
+    data = torch.load(path, map_location=device, weights_only=True)
+    version = data.get("version")
+    if version not in LOADABLE_VERSIONS:
+        raise ValueError(f"{path} comes from an older kind of hive that this version can't run")
+    if version in (13, 14):
+        b = data["brain"]
+        b["overmind.embed.weight"] = _migrate_spatial_weight(b["overmind.embed.weight"], version, has_aura=False)
+        b["cerebrate.conv1.weight"] = _migrate_spatial_weight(b["cerebrate.conv1.weight"], version, has_aura=True)
+        b["overmind.embed_hive.weight"] = _migrate_globals_weight(b["overmind.embed_hive.weight"], version)
+        b["overmind.split.weight"] = _migrate_split(b["overmind.split.weight"], 1)
+        b["overmind.micro_split.weight"] = _migrate_split(b["overmind.micro_split.weight"], 2)
+        b["overmind.strain.weight"] = b["overmind.strain.weight"].new_zeros(
+            w.CEREBRATE_BROODS, b["overmind.strain.weight"].shape[1])
+        b["overmind.strain.bias"] = b["overmind.strain.bias"].new_zeros(w.CEREBRATE_BROODS)
+        # Clear v13/v14's learned reluctance against under-credited outposts so v15 Brood-Cerebrates get a fair trial.
+        b["overmind.what.weight"][w.OUTPOST].zero_()
+        b["overmind.what.bias"][w.OUTPOST].zero_()
+        b["cerebrate.film1.weight"] = _migrate_messages(b["cerebrate.film1.weight"], dim=1)
+        b["cerebrate.film2.weight"] = _migrate_messages(b["cerebrate.film2.weight"], dim=1)
+        b["cerebrate.head.weight"] = _migrate_messages(b["cerebrate.head.weight"], dim=0)
+        b["cerebrate.head.bias"] = _migrate_messages(b["cerebrate.head.bias"], dim=0)
+        if "seer" in data:
+            seer = data["seer"]
+            seer["net.0.weight"] = _migrate_seer_tensor(seer["net.0.weight"], version)
+            seer["senses"] = _migrate_seer_tensor(seer["senses"], version)
+    return data
 
 
 def _brain_size(weights):
@@ -1565,7 +1817,7 @@ def _brain_size(weights):
 
 def save_size(path):
     data = torch.load(path, map_location="meta", weights_only=True)
-    if data.get("version") != SAVE_VERSION:
+    if data.get("version") not in LOADABLE_VERSIONS:
         raise ValueError(f"{path} comes from an older kind of hive that this version can't run")
     return _brain_size(data["brain"])
 

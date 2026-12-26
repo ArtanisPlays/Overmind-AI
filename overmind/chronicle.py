@@ -159,6 +159,8 @@ def describe(event):
         return "An outpost fell"
     if kind == w.FAMINE:
         return f"Drone {target} starved"
+    if kind == w.OLD_AGE:
+        return f"Drone {target} died of old age"
     if kind == w.WILD_DEATH:
         return w.CRITTER_NAMES[killed] + " starved"
     return "Lightning struck"

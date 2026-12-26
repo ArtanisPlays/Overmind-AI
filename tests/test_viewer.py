@@ -145,6 +145,16 @@ def test_every_body_and_the_brood_panel_draw(viewer):
     assert "Guardians" in v.message or "outposts" in v.message or "Stalkers" in v.message
 
 
+def test_old_age_inspection_and_replay(viewer):
+    s = viewer.hive.world
+    s.u_age[0] = s.u_max_age[0] - 1
+    card = viewer.inspect(int(s.u_y[0]), int(s.u_x[0]))
+    assert f"{s.u_max_age[0]:,}" in card[1] and "1 tick" in card[1]
+    viewer.advance()
+    viewer.draw()
+    assert viewer.log.clips[0].title == "Drone 1 died of old age"
+
+
 def test_calls_can_be_shown_one_strain_at_a_time(viewer):
     v = viewer
     v.advance()
