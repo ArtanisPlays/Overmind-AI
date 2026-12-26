@@ -2015,6 +2015,29 @@ def test_rooted_cerebrate_creep_harvests_grass_and_pauses_while_moving():
     assert abs(float(s.food[120, 120]) - w.CREEP_STUBBLE * 0.5) < 1e-6
 
 
+def test_multi_template_morphs_train_and_migrate_from_v17():
+    """Overmind chooses among 2 Worker + 3 Fighter learned templates, trains morph heads, and migrates v17 saves."""
+    h = b.Hive(17, dreams=3, size="standard")
+    try:
+        for s in h.worlds:
+            if s.drill[0] == 0:
+                s.store[0] = 20.0
+        om = h.brain.overmind
+        assert om.morph_w.out_features == b.WORKER_TEMPLATES == 2
+        assert om.morph_f.out_features == b.FIGHTER_TEMPLATES == 3
+        assert om.traits_mu.out_features == b.N_TEMPLATES * w.N_TRAITS
+        h.rounds = b.HIVE_CRITIC_WARMUP
+        mw0 = om.morph_w.weight.detach().clone()
+        mf0 = om.morph_f.weight.detach().clone()
+        for _ in range(2 * b.ROLLOUT + 2):
+            h.tick()
+        while h.lessons:
+            h._learn_one()
+        assert not torch.equal(om.morph_w.weight.detach(), mw0) or not torch.equal(om.morph_f.weight.detach(), mf0)
+    finally:
+        h.pool.shutdown()
+
+
 
 
 

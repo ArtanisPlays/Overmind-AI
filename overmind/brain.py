@@ -38,8 +38,8 @@ from . import world as w
 
 torch.set_float32_matmul_precision("high")  # plenty for this, and noticeably faster
 
-SAVE_VERSION = 17  # 1: splitting hive. 2,3: early. 4: smart drones. 5: dim nests. 6: no strains/herds.
-LOADABLE_VERSIONS = (13, 14, 15, 16, SAVE_VERSION)  # 17: Unified single-objective Biomass Overmind PPO
+SAVE_VERSION = 18  # 1: splitting hive. 2,3: early. 4: smart drones. 5: dim nests. 6: no strains/herds.
+LOADABLE_VERSIONS = (13, 14, 15, 16, 17, SAVE_VERSION)  # 17: Unified Biomass PPO. 18: Multi-caste morph templates.
 # 7: 4 identical strains. 8: fixed 4 morphs. 9: continuous egg traits + micro.
 # 10: swarm awareness + human colonies + GRU guardrail. 11: topographic elevation + day/night rhythms.
 # 12: Darwinian human camp lineages + archipelago gene pool. 13: 256x256 continent + Cerebrate tactical sub-brains.
@@ -141,6 +141,17 @@ LEADUP = 32  # thoughts before a decision that its lesson relives, so memory lea
 HASTE = 0.8  # what a season's delay leaves of a payback
 MAX_SAVERS = 150  # waits one clutch can answer for
 WHAT_ENTROPY, STRAIN_ENTROPY, WHERE_ENTROPY, TRAIT_ENTROPY = 0.04, 0.02, 0.004, 0.004
+MORPH_ENTROPY = 0.02  # keeps worker/fighter morph templates explored until one proves superior
+WORKER_TEMPLATES = 2  # W-0 (light drone), W-1 (heavy hauler) — fully plastic
+FIGHTER_TEMPLATES = 3  # F-0 (zergling), F-1 (bruiser), F-2 (ultralisk) — all 3 fully plastic
+N_TEMPLATES = WORKER_TEMPLATES + FIGHTER_TEMPLATES
+TEMPLATE_INIT_BIAS = (
+    (-1.2, -1.8, -1.2, -1.2),  # W-0: light cheap Drone (~0.23/0.14/0.23/0.23)
+    (-1.5, -0.4,  0.5,  0.2),  # W-1: heavy armored Hauler (~0.18/0.40/0.62/0.55)
+    (-1.8, -1.2, -1.8,  1.5),  # F-0: fast eagle-eyed Zergling (~0.14/0.23/0.14/0.82)
+    ( 0.0,  0.0, -1.0,  0.2),  # F-1: balanced medium Bruiser (~0.50/0.50/0.27/0.55)
+    ( 1.4,  1.4, -1.8,  0.2),  # F-2: heavy armor-piercing Ultralisk (~0.80/0.80/0.14/0.55)
+)
 CROWD = 100  # forecasts are in hundreds of drones
 SEER_YEARS = 3  # how much of every world's past the Seer keeps studying
 SEER_STEPS = 16  # its lessons per round
@@ -279,9 +290,12 @@ class Overmind(nn.Module):
         self.strain = nn.Linear(width, w.CEREBRATE_BROODS)  # which Brood Banner (I..III) a new Cerebrate leads
         self.where = nn.Linear(width, w.N_BROODS)
         self.worth = nn.Linear(width, 1)
-        # Location-aware bio-engineering head: outputs logit-space mean for (Bite, Shell, Haul, Sight).
-        self.traits_mu = nn.Linear(width, 2 * w.N_TRAITS)
-        self.traits_logstd = nn.Parameter(torch.full((2, w.N_TRAITS), -0.45))
+        # Multi-caste morph selector + per-template bio-engineering heads:
+        # 2 Worker templates (W-0, W-1) + 3 Fighter templates (F-0, F-1, F-2), each with 4 continuous traits.
+        self.morph_w = nn.Linear(width, WORKER_TEMPLATES)
+        self.morph_f = nn.Linear(width, FIGHTER_TEMPLATES)
+        self.traits_mu = nn.Linear(width, N_TEMPLATES * w.N_TRAITS)
+        self.traits_logstd = nn.Parameter(torch.full((N_TEMPLATES, w.N_TRAITS), -0.45))
         # A newborn Overmind has no preferences: it must earn its influence.
         nn.init.zeros_(self.appeal.weight)
         nn.init.zeros_(self.split.weight)
@@ -292,11 +306,12 @@ class Overmind(nn.Module):
         nn.init.zeros_(self.node_micro.weight)
         nn.init.orthogonal_(self.speak.weight, 0.1)
         nn.init.zeros_(self.speak.bias)
-        for head in (self.what, self.strain, self.where, self.worth):
+        for head in (self.what, self.strain, self.where, self.worth, self.morph_w, self.morph_f):
             nn.init.orthogonal_(head.weight, 0.01)
             nn.init.zeros_(head.bias)
         nn.init.orthogonal_(self.traits_mu.weight, 0.01)
-        nn.init.constant_(self.traits_mu.bias, -0.62)  # sigmoid(-0.62) ~= 0.35 balanced start
+        with torch.no_grad():
+            self.traits_mu.bias.copy_(torch.tensor(TEMPLATE_INIT_BIAS, dtype=self.traits_mu.bias.dtype).flatten())
 
     def forward(self, views, recall, last=False):
         """views: (time, batch, channels, regions, regions). recall: (batch, TOKENS, memory width).
@@ -391,10 +406,10 @@ class Overmind(nn.Module):
         raw = torch.cat((mood - mood.mean(1, keepdim=True), calls.transpose(1, 2).flatten(2)), -1)
         raw = raw.transpose(1, 2).unflatten(2, (REGIONS, REGIONS))
 
-        trait_mu = self.traits_mu(whole[:, None] + thought).unflatten(-1, (2, w.N_TRAITS))
+        trait_mu = self.traits_mu(whole[:, None] + thought).unflatten(-1, (N_TEMPLATES, w.N_TRAITS))
         trait_std = self.traits_logstd.clamp(-2.0, 0.25).exp()
         laying = (self.what(whole), self.where(thought).transpose(1, 2), self.worth(whole)[:, 0],
-                  self.strain(whole), trait_mu, trait_std)
+                  self.strain(whole), trait_mu, trait_std, self.morph_w(whole), self.morph_f(whole))
         return raw, laying, recall.view(batch, TOKENS, self.recall.hidden_size)
 
 
@@ -663,9 +678,11 @@ class Memory:
         self.lay_kind = torch.zeros((THOUGHTS, worlds), device=device, dtype=torch.long)
         self.lay_region = torch.zeros((THOUGHTS, worlds), device=device, dtype=torch.long)
         self.lay_strain = torch.zeros((THOUGHTS, worlds), device=device, dtype=torch.long)
+        self.lay_morph = torch.zeros((THOUGHTS, worlds), device=device, dtype=torch.long)
         self.lay_what_lp = torch.zeros((THOUGHTS, worlds), device=device)
         self.lay_where_lp = torch.zeros((THOUGHTS, worlds), device=device)
         self.lay_strain_lp = torch.zeros((THOUGHTS, worlds), device=device)
+        self.lay_morph_lp = torch.zeros((THOUGHTS, worlds), device=device)
         self.lay_trait_z = torch.zeros((THOUGHTS, worlds, w.N_TRAITS), device=device)
         self.lay_trait_lp = torch.zeros((THOUGHTS, worlds), device=device)
         self.lay_legal = torch.zeros((THOUGHTS, worlds, w.N_BROODS, REGIONS * REGIONS), device=device, dtype=torch.bool)
@@ -1110,14 +1127,16 @@ class Hive:
                 m.hive_value[k] = self.last_hive_value
                 m.lay_active[k].zero_()
                 if self.last_lay is not None:
-                    (act_m, l_kind, l_reg, l_str, l_wlp, l_plp, l_slp, l_tz, l_tlp, l_leg, l_mw) = self.last_lay
+                    (act_m, l_kind, l_reg, l_str, l_morph, l_wlp, l_plp, l_slp, l_mlp, l_tz, l_tlp, l_leg, l_mw) = self.last_lay
                     m.lay_active[k] = act_m
                     m.lay_kind[k] = l_kind
                     m.lay_region[k] = l_reg
                     m.lay_strain[k] = l_str
+                    m.lay_morph[k] = l_morph
                     m.lay_what_lp[k] = l_wlp
                     m.lay_where_lp[k] = l_plp
                     m.lay_strain_lp[k] = l_slp
+                    m.lay_morph_lp[k] = l_mlp
                     m.lay_trait_z[k] = l_tz
                     m.lay_trait_lp[k] = l_tlp
                     m.lay_legal[k] = l_leg
@@ -1200,13 +1219,19 @@ class Hive:
     @staticmethod
     def _designed_costs(trait_mu):
         """Per-region base egg costs (n, N_BROODS, REGIONS, REGIONS) for the Overmind's designed genomes."""
-        t = trait_mu.sigmoid().view(-1, REGIONS, REGIONS, 2, w.N_TRAITS)
+        n_t = trait_mu.shape[-2]
+        t = trait_mu.sigmoid().view(-1, REGIONS, REGIONS, n_t, w.N_TRAITS)
         weights = torch.tensor([0.55, 0.50, 0.45, 0.10], device=t.device, dtype=t.dtype)
         load = (t.pow(1.6) * weights).sum(-1)
         synergy = 0.12 * t[..., :3].sum(-1).square()
+        extra = load + synergy
         out = torch.empty((t.shape[0], w.N_BROODS, REGIONS, REGIONS), device=t.device, dtype=torch.float32)
-        out[:, w.WORKER] = w.BASE_EGG_COST[w.WORKER] + load[..., 0] + synergy[..., 0]
-        out[:, w.FIGHTER] = w.BASE_EGG_COST[w.FIGHTER] + load[..., 1] + synergy[..., 1]
+        if n_t == 2:
+            out[:, w.WORKER] = w.BASE_EGG_COST[w.WORKER] + extra[..., 0]
+            out[:, w.FIGHTER] = w.BASE_EGG_COST[w.FIGHTER] + extra[..., 1]
+        else:
+            out[:, w.WORKER] = w.BASE_EGG_COST[w.WORKER] + extra[..., :WORKER_TEMPLATES].amin(-1)
+            out[:, w.FIGHTER] = w.BASE_EGG_COST[w.FIGHTER] + extra[..., WORKER_TEMPLATES:].amin(-1)
         out[:, w.OUTPOST] = w.BASE_EGG_COST[w.OUTPOST]
         return out.detach().cpu().numpy()
 
@@ -1216,8 +1241,20 @@ class Hive:
         worlds = self.worlds[:n]
         for s in worlds:
             s.reserve[0] = w.BROOD_RESERVE if self.overmind_on else w.RESERVE
+        rows_n = torch.arange(n, device=self.device)
         if self.overmind_on:
-            costs = self._designed_costs(laying[4])
+            # Sample candidate Worker (0..1) and Fighter (0..2) templates first so region costs match exact morph.
+            mw_logp = F.log_softmax(laying[6], 1)
+            mf_logp = F.log_softmax(laying[7], 1)
+            w_morph = self._sample(mw_logp) if self.learning else mw_logp.argmax(1)
+            f_morph = self._sample(mf_logp) if self.learning else mf_logp.argmax(1)
+            w_slot = w_morph
+            f_slot = WORKER_TEMPLATES + f_morph
+            sel_mu = torch.stack((
+                laying[4][rows_n, :, w_slot],
+                laying[4][rows_n, :, f_slot],
+            ), dim=2)  # (n, REGIONS*REGIONS, 2, N_TRAITS)
+            costs = self._designed_costs(sel_mu)
             if n == 1:
                 options = w.lay_options_for(worlds[0], seen[0], REGION, costs[0])[None]
             else:
@@ -1254,10 +1291,13 @@ class Hive:
         rows = torch.arange(len(kinds), device=self.device)
         place_logp = where_logp[rows, kinds.clamp(max=w.N_BROODS - 1)]
         regions = self._sample(place_logp)
-        k_idx = (kinds == w.FIGHTER).long()
+        is_f = kinds == w.FIGHTER
+        morphs = torch.where(is_f, f_morph, w_morph)
+        morph_logp = torch.where(is_f, mf_logp[rows, f_morph], mw_logp[rows, w_morph])
+        t_slot = torch.where(is_f, f_slot, w_slot)
         strain_logp = F.log_softmax(laying[3], 1)
         strains = self._sample(strain_logp)  # 0..CEREBRATE_BROODS-1; passed as banner 1..CEREBRATE_BROODS on OUTPOST
-        mu, std = laying[4][rows, regions, k_idx], laying[5][k_idx]
+        mu, std = laying[4][rows, regions, t_slot], laying[5][t_slot]
         trait_z = mu + std * torch.randn_like(mu) if self.learning else mu
         traits = trait_z.sigmoid()
         trait_logp = (-0.5 * ((trait_z - mu) / std).square() - std.log() - 0.5 * np.log(2 * np.pi)).sum(-1)
@@ -1279,8 +1319,8 @@ class Hive:
         if self.learning and n == len(self.worlds):
             active_mask = torch.zeros(n, device=self.device, dtype=torch.bool)
             active_mask[torch.as_tensor(choosers, device=self.device, dtype=torch.long)] = True
-            self.last_lay = (active_mask, kinds, regions, strains, what_logp, place_logp, strain_logp,
-                             trait_z, trait_logp, legal, may_wait)
+            self.last_lay = (active_mask, kinds, regions, strains, morphs, what_logp, place_logp, strain_logp,
+                             morph_logp, trait_z, trait_logp, legal, may_wait)
 
     def _place(self, k, kind, ry, rx, seen, strain=0, traits=None):
         if traits is None:
@@ -1383,7 +1423,8 @@ class Hive:
 
         loss = policy(what[rows, kind], old_what, what_advantage).mean()
         loss = loss + (policy(place[rows, region], old_where, where_advantage) * laid).mean()
-        k_idx, hatches, founded = (kind == w.FIGHTER).long(), kind < w.OUTPOST, kind == w.OUTPOST
+        k_idx = torch.where(kind == w.FIGHTER, WORKER_TEMPLATES, 0)
+        hatches, founded = kind < w.OUTPOST, kind == w.OUTPOST
         banner_lp = F.log_softmax(laying[3].float(), 1)
         loss = loss + (policy(banner_lp[rows, strain], old_strain, where_advantage) * founded).mean()
         mu = laying[4].float()[rows, region, k_idx]
@@ -1623,16 +1664,19 @@ class Hive:
         active = m.lay_active[:, group].flatten() & reg_g
         if self.rounds < HIVE_CRITIC_WARMUP or not active.any():
             return HIVE_VALUE_WEIGHT * val_loss
-        lay_act = (*[t.float()[active] for t in laying[:5]], laying[5].float())
+        lay_act = (*[t.float()[active] for t in laying[:5]], laying[5].float(),
+                   laying[6].float()[active], laying[7].float()[active])
         legal = m.lay_legal[:, group].flatten(0, 1)[active]
         may_wait = m.lay_may_wait[:, group].flatten()[active]
         what_lp, where_lp = laying_logp(lay_act, legal, may_wait)
         kind = m.lay_kind[:, group].flatten()[active]
         region = m.lay_region[:, group].flatten()[active]
         strain = m.lay_strain[:, group].flatten()[active]
+        morph = m.lay_morph[:, group].flatten()[active]
         old_what = m.lay_what_lp[:, group].flatten()[active]
         old_where = m.lay_where_lp[:, group].flatten()[active]
         old_strain = m.lay_strain_lp[:, group].flatten()[active]
+        old_morph = m.lay_morph_lp[:, group].flatten()[active]
         trait_z = m.lay_trait_z[:, group].flatten(0, 1)[active]
         old_trait_lp = m.lay_trait_lp[:, group].flatten()[active]
         adv = self.hive_advantage[:, group].flatten()[active]
@@ -1641,13 +1685,20 @@ class Hive:
         laid = (kind != WAIT).float()
         hatches = (kind < w.OUTPOST).float()
         founded = (kind == w.OUTPOST).float()
+        is_f = kind == w.FIGHTER
         place = where_lp[rows, kind.clamp(max=w.N_BROODS - 1)]
         banner_lp = F.log_softmax(lay_act[3], 1)
-        k_idx = (kind == w.FIGHTER).long()
-        mu = lay_act[4][rows, region, k_idx]
-        std = lay_act[5][k_idx]
+        mw_lp = F.log_softmax(lay_act[6], 1)
+        mf_lp = F.log_softmax(lay_act[7], 1)
+        w_m = morph.clamp(max=WORKER_TEMPLATES - 1)
+        f_m = morph.clamp(max=FIGHTER_TEMPLATES - 1)
+        m_lp = torch.where(is_f, mf_lp[rows, f_m], mw_lp[rows, w_m])
+        t_slot = torch.where(is_f, WORKER_TEMPLATES + f_m, w_m)
+        mu = lay_act[4][rows, region, t_slot]
+        std = lay_act[5][t_slot]
         t_logp = (-0.5 * ((trait_z - mu) / std).square() - std.log() - 0.5 * np.log(2 * np.pi)).sum(-1)
         t_ent = (std.log() + 0.5 * (1 + np.log(2 * np.pi))).sum(-1)
+        m_ent = torch.where(is_f, -(mf_lp.exp() * mf_lp).sum(1), -(mw_lp.exp() * mw_lp).sum(1))
 
         def ppo_clip(logp, old_lp):
             ratio = (logp - old_lp).clamp(-5, 5).exp()
@@ -1656,10 +1707,12 @@ class Hive:
         p_loss = ppo_clip(what_lp[rows, kind], old_what).mean()
         p_loss = p_loss + (ppo_clip(place[rows, region], old_where) * laid).mean()
         p_loss = p_loss + (ppo_clip(banner_lp[rows, strain], old_strain) * founded).mean()
+        p_loss = p_loss + (ppo_clip(m_lp, old_morph) * hatches).mean()
         p_loss = p_loss + (ppo_clip(t_logp, old_trait_lp) * hatches).mean()
         entropy = -(what_lp.exp() * what_lp).sum(1).mean() * WHAT_ENTROPY
         entropy = entropy - ((banner_lp.exp() * banner_lp).sum(1) * founded).mean() * STRAIN_ENTROPY
         entropy = entropy - ((place.exp() * place).sum(1) * laid).mean() * WHERE_ENTROPY
+        entropy = entropy + (m_ent * hatches).mean() * MORPH_ENTROPY
         entropy = entropy + (t_ent * hatches).mean() * TRAIT_ENTROPY
         return p_loss + HIVE_VALUE_WEIGHT * val_loss - entropy
 
@@ -2140,6 +2193,26 @@ def read_checkpoint(path, device):
         b["cerebrate.head.weight"] = _migrate_messages(b["cerebrate.head.weight"], dim=0, from_version=version)
         b["cerebrate.head.bias"] = _migrate_messages(b["cerebrate.head.bias"], dim=0, from_version=version)
     b = data["brain"]
+    if "overmind.morph_w.weight" not in b:
+        width = b["overmind.what.weight"].shape[1]
+        dtype = b["overmind.what.weight"].dtype
+        dev = b["overmind.what.weight"].device
+        b["overmind.morph_w.weight"] = torch.zeros((WORKER_TEMPLATES, width), dtype=dtype, device=dev)
+        b["overmind.morph_w.bias"] = torch.zeros((WORKER_TEMPLATES,), dtype=dtype, device=dev)
+        b["overmind.morph_f.weight"] = torch.zeros((FIGHTER_TEMPLATES, width), dtype=dtype, device=dev)
+        b["overmind.morph_f.bias"] = torch.zeros((FIGHTER_TEMPLATES,), dtype=dtype, device=dev)
+        old_w = b["overmind.traits_mu.weight"].view(2, w.N_TRAITS, width)
+        old_b = b["overmind.traits_mu.bias"].view(2, w.N_TRAITS)
+        old_ls = b["overmind.traits_logstd"]  # (2, N_TRAITS)
+        new_w = torch.zeros((N_TEMPLATES, w.N_TRAITS, width), dtype=old_w.dtype, device=dev)
+        new_b = torch.tensor(TEMPLATE_INIT_BIAS, dtype=old_b.dtype, device=dev)
+        new_ls = torch.full((N_TEMPLATES, w.N_TRAITS), -0.45, dtype=old_ls.dtype, device=dev)
+        # Preserve trained v13-v17 Worker in W-0 (slot 0) and Fighter in F-0 (slot WORKER_TEMPLATES).
+        new_w[0], new_b[0], new_ls[0] = old_w[0], old_b[0], old_ls[0]
+        new_w[WORKER_TEMPLATES], new_b[WORKER_TEMPLATES], new_ls[WORKER_TEMPLATES] = old_w[1], old_b[1], old_ls[1]
+        b["overmind.traits_mu.weight"] = new_w.view(N_TEMPLATES * w.N_TRAITS, width)
+        b["overmind.traits_mu.bias"] = new_b.view(N_TEMPLATES * w.N_TRAITS)
+        b["overmind.traits_logstd"] = new_ls
     q = b.get("overmind.think.queries")
     if q is not None and q.shape[0] != LOOPS + 1:
         resized = q.new_zeros(LOOPS + 1, q.shape[1])
