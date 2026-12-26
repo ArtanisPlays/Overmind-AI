@@ -1793,7 +1793,8 @@ def test_water_masking_loaded_pull_and_tough_cerebrate_eggs():
         lp_open, _ = br(stats, msg)
     assert float(lp_open[0, w.RIGHT] - lp_open[0, w.LEFT]) > float(lp_open[1, w.RIGHT] - lp_open[1, w.LEFT]) + 1.0
 
-    # 2. Pure-ocean regions (near[..., 0] >= 0.90) contribute zero appeal in Overmind.forward.
+    # 2. Ocean (ch0 >= 0.45) and deep unseen fog contribute zero appeal; Loaded W homes to living Nests;
+    #    confirmed-ocean neighbors clamp outward call components.
     om = br.overmind
     with torch.no_grad():
         om.appeal.weight.fill_(0.05)
@@ -1801,11 +1802,34 @@ def test_water_masking_loaded_pull_and_tough_cerebrate_eggs():
         om.micro_split.weight.zero_()
         om.split.weight.zero_()
         v = torch.zeros((1, 1, b.KNOWN + 2 + b.GLOBALS, b.REGIONS, b.REGIONS))
-        v[:, :, 0] = 1.0  # mark entire map as known ocean
+        v[:, :, 0] = 0.60  # mapped ocean (<0.90, >=0.45)
         rec = torch.zeros((1, b.TOKENS, om.recall.hidden_size))
         raw, _, _ = om(v, rec)
         calls = raw[0, b.MOODS:b.MOODS + 2 * b.DRONE_CALLS]
     assert float(calls.abs().max()) < 1e-5
+
+    # Place one living Nest at (4, 4), explored land at (4, 6), and mapped ocean at (4, 7):
+    # Loaded W at (4, 6) must pull West toward the Nest (dx < 0) and never East into mapped ocean.
+    with torch.no_grad():
+        v2 = torch.zeros((1, 1, b.KNOWN + 2 + b.GLOBALS, b.REGIONS, b.REGIONS))
+        v2[:, :, w.N_CHANNELS, 4, 4:7] = 1.0
+        v2[:, :, w.NEST_CHANNEL, 4, 4] = 1.0
+        v2[:, :, 0, 4, 7] = 0.65  # mapped ocean directly east of (4, 6)
+        # Capture LayerNormed region features so weights produce definite positive appeal & eastward micro_base.
+        feats = {}
+        hk = om.norm_region.register_forward_hook(lambda m, inp, out: feats.__setitem__("t", out.detach().clone()))
+        om(v2, rec)
+        hk.remove()
+        t_nest = feats["t"][0, 4 * b.REGIONS + 4]
+        t_coast = feats["t"][0, 4 * b.REGIONS + 6]
+        om.appeal.weight[0].copy_(t_nest)
+        om.micro_base.weight[1].copy_(t_coast)  # loaded W +dx eastward push at (4, 6)
+        om.micro_base.weight[3].copy_(t_coast)  # empty W +dx eastward push at (4, 6)
+        raw2, _, _ = om(v2, rec)
+        loaded_dx_at_coast = float(raw2[0, b.MOODS + 1, 4, 6])
+        empty_dx_at_coast = float(raw2[0, b.MOODS + 3, 4, 6])
+    assert loaded_dx_at_coast < -0.5
+    assert empty_dx_at_coast <= 1e-6
 
     # 3. Incubating Outpost eggs survive a single soldier hit (carapace takes multiple blows).
     s = empty_field(65)

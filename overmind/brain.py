@@ -255,9 +255,12 @@ class Overmind(nn.Module):
         self.node_micro = nn.Linear(width, (1 + w.CEREBRATE_BROODS) * 2, bias=False)
         offset = coords.view(1, -1, 2) - coords.view(-1, 1, 2)
         distance = offset.norm(dim=-1, keepdim=True)
-        kernel = offset / distance.clamp_min(1e-6) * torch.exp(-distance / 0.55)
-        kernel = kernel / kernel.abs().sum(dim=1, keepdim=True)
+        decay = torch.exp(-distance / 0.55)
+        raw_kernel = offset / distance.clamp_min(1e-6) * decay
+        kernel = raw_kernel / raw_kernel.abs().sum(dim=1, keepdim=True)
         self.register_buffer("bearing", kernel.transpose(1, 2).reshape(-1, REGIONS**2), persistent=False)
+        self.register_buffer("nest_bearing", raw_kernel.transpose(1, 2).reshape(-1, REGIONS**2), persistent=False)
+        self.register_buffer("nest_decay", decay[:, :, 0], persistent=False)
 
         self.what = nn.Linear(width, w.N_BROODS + 1)
         self.strain = nn.Linear(width, w.CEREBRATE_BROODS)  # which Brood Banner (I..III) a new Cerebrate leads
@@ -304,35 +307,68 @@ class Overmind(nn.Module):
         thought = self.think((x + self.recollect(memory)).flatten(0, 1))
         whole, thought = self.norm_hive(thought[:, 0]), self.norm_region(thought[:, 1:])
 
-        # Only passable (non-ocean) regions can attract or repel: known 100%-water blocks never act as sinks.
-        pass_f = (near_use[..., 0] < 0.90).reshape(-1, REGIONS * REGIONS, 1).to(thought.dtype)
+        # Only explored/frontier passable land can attract or repel: neither mapped ocean (ch0 >= 0.45)
+        # nor deep unseen ocean behind the shoreline (fresh == 0) can act as a gravity sink.
+        n_frames = thought.shape[0]
+        near_flat = near_use.reshape(n_frames, REGIONS * REGIONS, -1)
+        ch0 = near_flat[..., 0:1]
+        fresh = near_flat[..., w.N_CHANNELS:w.N_CHANNELS + 1]
+        nest = near_flat[..., w.NEST_CHANNEL:w.NEST_CHANNEL + 1]
+        has_nest = (nest > 0).to(thought.dtype)
+        pass_f = ((ch0 < 0.45) & ((fresh > 0.005) | (nest > 0))).to(thought.dtype)
         pass_n = pass_f.sum(1, keepdim=True).clamp_min(1.0)
+
+        # Confirmed-ocean edge clamp: never push shared caste calls straight into a mapped-ocean neighbor or map edge.
+        sea2d = ch0[:, :, 0].view(n_frames, REGIONS, REGIONS) >= 0.45
+        sea_pad = F.pad(sea2d.float(), (1, 1, 1, 1), value=1.0).bool()
+        sea_n = sea_pad[:, :-2, 1:-1].reshape(n_frames, 1, REGIONS * REGIONS)
+        sea_s = sea_pad[:, 2:, 1:-1].reshape(n_frames, 1, REGIONS * REGIONS)
+        sea_w = sea_pad[:, 1:-1, :-2].reshape(n_frames, 1, REGIONS * REGIONS)
+        sea_e = sea_pad[:, 1:-1, 2:].reshape(n_frames, 1, REGIONS * REGIONS)
+
+        def _clamp_sea(vec):
+            dy, dx = vec[..., 0], vec[..., 1]
+            dy = torch.where(sea_n, dy.clamp_min(0.0), dy)
+            dy = torch.where(sea_s, dy.clamp_max(0.0), dy)
+            dx = torch.where(sea_w, dx.clamp_min(0.0), dx)
+            dx = torch.where(sea_e, dx.clamp_max(0.0), dx)
+            return torch.stack((dy, dx), -1)
 
         # Only differences between regions count: nowhere is better than here if all are equal.
         # Keep squad splits zero-mean within each caste so appeal owns the shared strategy cleanly.
-        loaded, *both = self.appeal(thought).split(1, -1)
+        loaded, empty_a, fight_a = self.appeal(thought).split(1, -1)
+        mb_load, mb_w, mb_f = self.micro_base(thought).unflatten(-1, (3, 2)).unbind(2)
+
+        # Loaded workers home strictly toward living Nests (Overmind chooses per-nest weight via tanh(loaded))
+        # plus a bounded local detour around bays/threats.
+        nest_w = (torch.tanh(loaded) * has_nest).transpose(1, 2)
+        nest_num = F.linear(nest_w, self.nest_bearing).unflatten(2, (-1, 2))
+        nest_den = F.linear(has_nest.transpose(1, 2), self.nest_decay).clamp_min(1e-4).unsqueeze(-1)
+        loaded_call = _clamp_sea(nest_num / nest_den + 0.25 * torch.tanh(mb_load)[:, None])
+
+        base_ef_score = torch.cat((empty_a, fight_a), -1)
+        base_ef_score = ((base_ef_score - (base_ef_score * pass_f).sum(1, keepdim=True) / pass_n) * pass_f).transpose(1, 2)
+        base_ef = _clamp_sea(F.linear(base_ef_score, self.bearing).unflatten(2, (-1, 2)) + torch.stack((mb_w, mb_f), 1))
+
         split = self.split(thought).unflatten(-1, (2, w.STRAINS))
         split = (split - split.mean(-1, keepdim=True)).flatten(-2)
-        score = torch.cat((loaded, torch.cat(both, -1).repeat_interleave(w.STRAINS, -1) + split), -1)
-        score = ((score - (score * pass_f).sum(1, keepdim=True) / pass_n) * pass_f).transpose(1, 2)
-        calls = F.linear(score, self.bearing).unflatten(2, (-1, 2))  # batch, call, region, (dy, dx)
-
-        # Sharp local per-region micro residual (also zero-mean across squads within each caste).
-        mb_load, mb_w, mb_f = self.micro_base(thought).unflatten(-1, (3, 2)).unbind(2)
+        split = ((split - (split * pass_f).sum(1, keepdim=True) / pass_n) * pass_f).transpose(1, 2)
+        split_calls = F.linear(split, self.bearing).unflatten(2, (-1, 2))
         ms = self.micro_split(thought).unflatten(-1, (2, w.STRAINS, 2))
-        ms = ms - ms.mean(3, keepdim=True)
-        micro = torch.cat((mb_load[:, :, None], mb_w[:, :, None] + ms[:, :, 0], mb_f[:, :, None] + ms[:, :, 1]), 2)
-        calls = calls + micro.transpose(1, 2)
+        ms = (ms - ms.mean(3, keepdim=True)).flatten(2, 3).transpose(1, 2)
+        calls = torch.cat((loaded_call, base_ef.repeat_interleave(w.STRAINS, 1) + split_calls + ms), 1)
 
         # Nomadic Cerebrate migration vectors (Brood I..III): smooth regional appeal + sharp local nudge.
+        n_base = self.node_appeal(thought)
+        n_base = ((n_base - (n_base * pass_f).sum(1, keepdim=True) / pass_n) * pass_f).transpose(1, 2)
+        nm = self.node_micro(thought).unflatten(-1, (1 + w.CEREBRATE_BROODS, 2))
+        n_base_call = _clamp_sea(F.linear(n_base, self.bearing).unflatten(2, (-1, 2)) + nm[:, :, :1].transpose(1, 2))
         ns = self.node_split(thought)
         ns = ns - ns.mean(-1, keepdim=True)
-        n_score = self.node_appeal(thought).expand(-1, -1, w.CEREBRATE_BROODS) + ns
-        n_score = ((n_score - (n_score * pass_f).sum(1, keepdim=True) / pass_n) * pass_f).transpose(1, 2)
-        n_calls = F.linear(n_score, self.bearing).unflatten(2, (-1, 2))
-        nm = self.node_micro(thought).unflatten(-1, (1 + w.CEREBRATE_BROODS, 2))
-        nm_split = nm[:, :, 1:] - nm[:, :, 1:].mean(2, keepdim=True)
-        n_calls = n_calls + (nm[:, :, :1] + nm_split).transpose(1, 2)
+        ns = ((ns - (ns * pass_f).sum(1, keepdim=True) / pass_n) * pass_f).transpose(1, 2)
+        ns_calls = F.linear(ns, self.bearing).unflatten(2, (-1, 2))
+        nm_split = (nm[:, :, 1:] - nm[:, :, 1:].mean(2, keepdim=True)).transpose(1, 2)
+        n_calls = n_base_call.expand(-1, w.CEREBRATE_BROODS, -1, -1) + ns_calls + nm_split
         calls = torch.cat((calls, n_calls), 1)
 
         mood = self.speak(thought)
