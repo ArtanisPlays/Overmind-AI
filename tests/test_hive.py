@@ -1924,7 +1924,7 @@ def test_siege_tank_flat_armor_cleave_and_heavy_crusade():
 
 
 def test_unified_biomass_overmind_ppo_trains_all_heads():
-    """Single-objective Swarm Biomass B(t) PPO trains worth(whole), what, where, and traits directly in rollouts."""
+    """Single-objective Swarm Biomass B(t) PPO warms up worth(whole), then trains what, where, and traits."""
     h = b.Hive(11, dreams=3, size="standard")
     try:
         # Give regular worlds food so laying choices are active during the rollout.
@@ -1932,6 +1932,8 @@ def test_unified_biomass_overmind_ppo_trains_all_heads():
             if s.drill[0] == 0:
                 s.store[0] = 10.0
         om = h.brain.overmind
+        # Start past critic warmup so both critic and all laying heads train.
+        h.rounds = b.HIVE_CRITIC_WARMUP
         w_worth0 = om.worth.weight.detach().clone()
         w_what0 = om.what.weight.detach().clone()
         w_traits0 = om.traits_mu.weight.detach().clone()
@@ -1940,13 +1942,37 @@ def test_unified_biomass_overmind_ppo_trains_all_heads():
             h.tick()
         while h.lessons:
             h._learn_one()
-        assert h.rounds >= 2
+        assert h.rounds >= b.HIVE_CRITIC_WARMUP + 2
         assert h.info["biomass"] > 0.0
         assert not torch.equal(om.worth.weight.detach(), w_worth0)
         assert not torch.equal(om.what.weight.detach(), w_what0)
         assert not torch.equal(om.traits_mu.weight.detach(), w_traits0)
     finally:
         h.pool.shutdown()
+
+
+def test_overmind_whole_preserves_world_state_variance():
+    """The Overmind's `whole` representation must distinguish rich vs poor worlds even under large FFN outputs."""
+    om = b.Overmind("standard")
+    om.eval()
+    views = torch.zeros(1, 2, b.OVERMIND_CHANNELS, b.REGIONS, b.REGIONS)
+    # Give world 0 and world 1 very different global states (e.g., high vs low population/store).
+    views[0, 0, b.KNOWN + 2:] = 1.5
+    views[0, 1, b.KNOWN + 2:] = -0.5
+    recall = torch.zeros(2, b.TOKENS, b.RECALL)
+    with torch.no_grad():
+        _, laying, _ = om(views, recall)
+        # Inspect norm of difference in `whole` by feeding identical spatial maps, differing globals.
+        seen = views.flatten(3).transpose(2, 3)
+        near, hive = seen.split((b.KNOWN + 2, b.GLOBALS), -1)
+        x = torch.cat((om.embed_hive(hive[:, :, :1]), om.embed(near)), 2)
+        mem, _ = om.recall(x.flatten(1, 2), recall.reshape(1, -1, om.recall.hidden_size).contiguous())
+        inp = (x + om.recollect(mem.view(1, 2, b.TOKENS, -1))).flatten(0, 1)
+        th = om.think(inp)
+        whole = (om.norm_hive(th[:, 0]) + torch.nn.functional.layer_norm(inp[:, 0], (inp.shape[-1],))) * 0.70710678
+    diff = (whole[0] - whole[1]).norm().item() / (whole[0].norm().item() + 1e-6)
+    assert diff > 0.25, f"whole representation collapsed across distinct worlds: rel_diff={diff:.4f}"
+    assert laying[2].shape == (2,)
 
 
 

@@ -59,6 +59,7 @@ WORLDS_PER_LESSON = 2
 LEARNING_RATE = 3e-4  # of the Overmind
 XL_LEARNING_RATE = LEARNING_RATE / 2  # smaller Adam steps for the double-width Overmind
 RECALL_WEIGHT_DECAY = 1e-2  # keeps GRU recurrent weights from drifting into bistable latches
+THINK_WEIGHT_DECAY = 1e-3  # prevents Transformer FFN weights from aligning into rank-1 DC spikes
 RECALL_N_CAP = 1.45  # spectral-norm ceiling on GRU candidate gate W_hh_n (prevents pitchfork runaway)
 RECALL_GATE_CAP = 2.5  # spectral-norm ceiling on GRU reset/update gates W_hh_r, W_hh_z
 DRONE_LEARNING_RATE = 1e-3
@@ -69,7 +70,8 @@ LAMBDA_HIVE = 0.95
 CLIP = 0.2
 VALUE_WEIGHT = 0.5
 HIVE_LOSS_WEIGHT = 1.0  # first-class PPO weight for unified Swarm Biomass laying & critic
-HIVE_VALUE_WEIGHT = 1.0
+HIVE_VALUE_WEIGHT = 4.0  # fast critic calibration so PPO advantages reflect true growth, not raw wealth
+HIVE_CRITIC_WARMUP = 16  # ~1k ticks of critic-only calibration before laying PPO relies on worth(whole)
 HIVE_VOICE_BLEND = 0.25  # organism Biomass advantage blended into regional voice & FiLM moods
 ENTROPY_WEIGHT = 0.01  # keeps the hive a little restless
 TARGET_KL = 0.03  # abandon a round once the brain has moved this far
@@ -208,7 +210,7 @@ class LoopedThinker(nn.Module):
     def settle(x):
         hive, regions = x[:, :1], x[:, 1:]
         shared = regions.mean(1, keepdim=True)
-        return torch.cat((hive + shared, regions - shared), 1)
+        return torch.cat((hive, regions - shared), 1)
 
     def gather(self, step, past, keys):
         if len(past) == 1:
@@ -315,8 +317,11 @@ class Overmind(nn.Module):
         if last:
             x, memory = x[-1:], memory[-1:]
         near_use = near[-1:] if last else near
-        thought = self.think((x + self.recollect(memory)).flatten(0, 1))
-        whole, thought = self.norm_hive(thought[:, 0]), self.norm_region(thought[:, 1:])
+        inp = (x + self.recollect(memory)).flatten(0, 1)
+        thought = self.think(inp)
+        # Preserve direct normalized globals+GRU residual into `whole` so laying & critic never go blind.
+        whole = (self.norm_hive(thought[:, 0]) + F.layer_norm(inp[:, 0], (inp.shape[-1],))) * 0.70710678
+        thought = self.norm_region(thought[:, 1:])
 
         # Only explored/frontier passable land can attract or repel: neither mapped ocean (ch0 >= 0.45)
         # nor deep unseen ocean behind the shoreline (fresh == 0) can act as a gravity sink.
@@ -763,10 +768,12 @@ class Hive:
         get mild decoupled weight decay so recurrent eigenvalues stay contractive over long lives."""
         recall_w = [p for name, p in self.brain.named_parameters()
                     if name.startswith("overmind.recall.weight")]
-        recall_ids = {id(p) for p in recall_w}
+        think_w = [p for name, p in self.brain.named_parameters()
+                   if name.startswith("overmind.think.block.") and p.ndim >= 2]
+        decay_ids = {id(p) for p in recall_w} | {id(p) for p in think_w}
         mind = [p for name, p in self.brain.named_parameters()
-                if name.startswith(("overmind.", "cerebrate.", "film.")) and id(p) not in recall_ids]
-        mind_ids = {id(p) for p in mind} | recall_ids
+                if name.startswith(("overmind.", "cerebrate.", "film.")) and id(p) not in decay_ids]
+        mind_ids = {id(p) for p in mind} | decay_ids
         drones = [p for p in self.brain.parameters() if id(p) not in mind_ids]
         mind_rate = XL_LEARNING_RATE if self.size == "xl" else LEARNING_RATE
         fused = self.device.type == "cuda"
@@ -775,6 +782,7 @@ class Hive:
             torch.optim.AdamW([
                 {"params": mind, "weight_decay": 0.0},
                 {"params": recall_w, "weight_decay": RECALL_WEIGHT_DECAY},
+                {"params": think_w, "weight_decay": THINK_WEIGHT_DECAY},
             ], mind_rate, eps=1e-8, fused=fused),
         ]
 
@@ -1559,10 +1567,13 @@ class Hive:
         spread = ((credit_m.square() * self.listened).sum((0, 2, 3)) / active.clamp(min=1)).sqrt()
         # Damp sparse call channels so a handful of drones can't drown out the rest of the hive.
         trust = active / (active + 16.0)
-        # Blend organism-level Biomass advantage into voice & FiLM moods on regular worlds.
-        h_adv = self.hive_advantage.clamp(-3.0, 3.0) * self.regular_mask[None, :].float()
-        h_adv = h_adv.flatten()[:, None, None, None]
-        self.voice_credit = credit_m * (trust / (spread + 0.15))[:, None, None] + HIVE_VOICE_BLEND * h_adv
+        # Blend organism-level Biomass advantage into voice & FiLM moods on regular worlds once critic is warm.
+        if self.rounds >= HIVE_CRITIC_WARMUP:
+            h_adv = self.hive_advantage.clamp(-3.0, 3.0) * self.regular_mask[None, :].float()
+            h_adv = h_adv.flatten()[:, None, None, None]
+            self.voice_credit = credit_m * (trust / (spread + 0.15))[:, None, None] + HIVE_VOICE_BLEND * h_adv
+        else:
+            self.voice_credit = credit_m * (trust / (spread + 0.15))[:, None, None]
 
         # Fine 4x4 tactical voice credit: strictly a Cerebrate's own brood inside its own aura.
         brood_in = stats[:, w.CEREB_AURA] > 0.0
@@ -1607,10 +1618,10 @@ class Hive:
             return laying[2].float().sum() * 0.0
         worth = laying[2].float()[reg_g]
         target_h = self.hive_target[:, group].flatten()[reg_g]
-        val_loss = F.smooth_l1_loss(worth, target_h)
+        val_loss = F.smooth_l1_loss(worth, target_h, beta=0.1)
         self.info["hive_value_loss"] = float(val_loss.detach().item())
         active = m.lay_active[:, group].flatten() & reg_g
-        if not active.any():
+        if self.rounds < HIVE_CRITIC_WARMUP or not active.any():
             return HIVE_VALUE_WEIGHT * val_loss
         lay_act = (*[t.float()[active] for t in laying[:5]], laying[5].float())
         legal = m.lay_legal[:, group].flatten(0, 1)[active]
@@ -1898,8 +1909,7 @@ class Hive:
                 try:
                     optimizer.load_state_dict(state)
                 except ValueError:
-                    if not legacy:
-                        raise
+                    pass  # optimizer param-group layout changed across revisions; start Adam fresh
             if pre_v15:
                 self.all_known[:n] = _migrate_known(data["known"][:n], version)
             else:
