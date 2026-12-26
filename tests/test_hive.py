@@ -29,6 +29,7 @@ def empty_field(seed=5):
     s.u_alive[:] = False
     s.c_kind[:] = s.occ[:] = 0
     s.terrain[:] = w.LAND
+    s.elevation[:] = 0.5
     s.food[:] = s.meat[:] = 0
     s.store[0] = 0
     s.counters[:] = 0
@@ -605,6 +606,7 @@ def test_only_useful_actions_are_offered(hive):
     s.u_alive[:] = False
     s.c_kind[:] = s.occ[:] = 0
     s.terrain[:] = w.LAND
+    s.elevation[:] = 0.5
     s.food[:] = s.meat[:] = 0
     y, x = 20, 20
     assert w.seed_drone(s, y, x)
@@ -685,7 +687,7 @@ def test_forecasts_feed_the_next_thought(hive):
     told, wrong = hive.forecast.copy(), hive.surprise.copy()
     for _ in range(b.THOUGHT_EVERY):
         hive.tick()
-    channels = hive.view[:, b.KNOWN + 2 + 11:b.KNOWN + 2 + 15, 0, 0].cpu().numpy()
+    channels = hive.view[:, b.KNOWN + 2 + 13:b.KNOWN + 2 + 17, 0, 0].cpu().numpy()
     assert np.allclose(channels, np.concatenate([told, wrong], 1), atol=1e-4)
     assert int(hive.seer.written) == 4
 
@@ -1058,3 +1060,81 @@ def test_gru_guardrail_bounds_recurrent_spectral_norm():
     assert float(torch.linalg.matrix_norm(whh[2 * H:].detach().float(), 2)) <= b.RECALL_N_CAP + 1e-4
     assert float(torch.linalg.matrix_norm(whh[:H].detach().float(), 2)) <= b.RECALL_GATE_CAP + 1e-4
     assert float(torch.linalg.matrix_norm(whh[H:2 * H].detach().float(), 2)) <= b.RECALL_GATE_CAP + 1e-4
+
+
+def test_elevation_gives_high_ground_combat_vision_and_fertility_gradient(hive):
+    """Lowlands are more fertile than highlands; high ground boosts combat damage, sight, and climb cost."""
+    s = w.new_world(21)
+    land = s.terrain == w.LAND
+    low = land & (s.elevation < 0.30)
+    high = land & (s.elevation > 0.70)
+    assert low.any() and high.any()
+    assert s.fertility[low].mean() > s.fertility[high].mean() * 1.4
+
+    # High-ground combat deals more damage downhill than uphill.
+    f = empty_field(22)
+    f.elevation[30, 30] = 0.90
+    f.elevation[30, 31] = 0.10
+    assert w.elev_combat_mult(f, 30, 30, 30, 31) > 1.25
+    assert w.elev_combat_mult(f, 30, 31, 30, 30) < 0.80
+    assert w.seed_drone(f, 30, 30, w.FIGHTER)
+    assert w.place_wild_critter(f, w.BEHEMOTH, 30, 31)
+    u = int(f.occ[30, 30] - 1)
+    j = int(-f.occ[30, 31] - 1)
+    hp_before = float(f.c_hp[j])
+    act(f, u, w.ATTACK)
+    dmg_downhill = hp_before - float(f.c_hp[j])
+    f.elevation[30, 30], f.elevation[30, 31] = 0.10, 0.90
+    hp_before = float(f.c_hp[j])
+    act(f, u, w.ATTACK)
+    dmg_uphill = hp_before - float(f.c_hp[j])
+    assert dmg_downhill > dmg_uphill * 1.4
+
+    # High ground boosts a drone's Overmind sight ring and paints ELEVATION_CHANNEL.
+    ws = hive.world
+    ws.u_alive[:] = False
+    ws.occ[:] = 0
+    ws.terrain[:] = w.LAND
+    ws.elevation[:] = 0.1
+    assert w.seed_drone(ws, 60, 60, w.WORKER)
+    u0 = int(ws.occ[60, 60] - 1)
+    ws.u_traits[u0, w.T_SIGHT] = 0.1  # base 5-tile vision on lowland
+    seen_low = hive._remember(hive._survey())[0, 0].sum().item()
+    ws.elevation[60, 60] = 0.85  # high ground unlocks +3-tile vision ring
+    seen_high = hive._remember(hive._survey())[0, 0].sum().item()
+    assert seen_high > seen_low * 1.4
+    assert hive.all_known[0, w.ELEVATION_CHANNEL, 60, 60].item() > 0.7
+
+
+def test_day_night_rhythm_governs_settlers_stalkers_and_growth():
+    """Daylight accelerates plants and lets settlers harvest; night shelters settlers and wakes stalkers."""
+    s = empty_field(31)
+    s.clock[w.TICK] = w.DAY_LENGTH // 4  # noon
+    assert w.daylight(s) > 0.95 and not w.is_night(s)
+    s.clock[w.TICK] = 3 * w.DAY_LENGTH // 4  # midnight
+    assert w.daylight(s) < 0.05 and w.is_night(s)
+
+    # Plant growth is noticeably faster at noon than at midnight.
+    s_day, s_night = empty_field(32), empty_field(32)
+    s_day.fertility[:] = s_night.fertility[:] = 0.8
+    s_day.food[:] = s_night.food[:] = 0.2
+    s_day.clock[w.TICK] = w.DAY_LENGTH // 4
+    s_night.clock[w.TICK] = 3 * w.DAY_LENGTH // 4
+    w._land_lives(s_day)
+    w._land_lives(s_night)
+    assert s_day.food.mean() > s_night.food.mean() + 1e-4
+
+    # At night, settlers outside camp retreat toward their camp instead of harvesting.
+    s = empty_field(33)
+    s.food[:] = 0.8
+    cy, cx = (25, 25) if not w._near_core(s, 25, 25, 20) else (100, 100)
+    assert w.found_colony_at(s, cy, cx)
+    # Place a settler 8 tiles away at midnight and verify it moves closer to camp.
+    assert w.place_wild_critter(s, w.SETTLER, cy, cx + 8)
+    si = int(-s.occ[cy, cx + 8] - 1)
+    s.c_home[si] = 0
+    s.c_energy[si] = 0.0
+    s.clock[w.TICK] = 3 * w.DAY_LENGTH // 4
+    for _ in range(6):
+        w._settler_act(s, si)
+    assert abs(int(s.c_x[si]) - cx) < 8

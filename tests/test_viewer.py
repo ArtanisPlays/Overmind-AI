@@ -129,7 +129,10 @@ def test_every_body_and_the_brood_panel_draw(viewer):
         assert w.place_wild_critter(s, kind, *next(spots))
     s.n_alive[1], s.n_hp[1] = True, w.OUTPOST_HP
     s.n_y[1], s.n_x[1] = next(spots)
-    s.u_cargo[np.flatnonzero(s.u_alive)[0]] = 1
+    for u in np.flatnonzero(s.u_alive):
+        if max(abs(s.u_y[u] - s.core[0]), abs(s.u_x[u] - s.core[1])) > w.DROP_RADIUS + 1:
+            s.u_cargo[u] = 1
+            break
     v.advance()
     assert all(len(v.frame.bodies[name][0]) for name in ("egg", "fighter egg", "outpost egg", "outpost", "worker",
                                                         "hauler", "fighter", "grazer", "stalker", "guardian", "behemoth"))

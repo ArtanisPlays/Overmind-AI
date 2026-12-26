@@ -541,10 +541,10 @@ class Viewer:
         elif self.overlay == 3:
             fresh = self.hive.known[-1].cpu().numpy().T[:, :, None]
             known = self.hive.known.cpu().numpy()
-            # Show remembered food and obstacles, never unseen current terrain.
-            food, blocked = known[1].T, known[0].T
-            memory = np.stack([71 - 44*blocked, 70 + 100*food, 65 + 63*blocked], axis=2)
-            g[:] = (memory * (0.18 + 0.82 * fresh)).astype(np.uint8)
+            # Show remembered food, elevation, and obstacles, never unseen current terrain.
+            food, blocked, elev = known[1].T, known[0].T, known[w.ELEVATION_CHANNEL].T
+            memory = np.stack([58 - 34*blocked + 45*elev, 60 + 95*food + 35*elev, 56 + 60*blocked + 30*elev], axis=2)
+            g[:] = (np.clip(memory, 0, 255) * (0.18 + 0.82 * fresh)).astype(np.uint8)
         elif self.overlay == BROOD:
             # Where the Overmind would lay each kind right now, brightest at its favourite spot.
             wish = self.hive.wishes
@@ -669,9 +669,14 @@ class Viewer:
         for n in np.flatnonzero(s.n_alive[1:]) + 1:
             if s.n_y[n] == y and s.n_x[n] == x:
                 return ["Outpost", f"Health {s.n_hp[n] / w.OUTPOST_HP:.0%}    Age {s.n_age[n]:,}"]
-        if self.overlay == 0 and w.pressure(s) > 0 and s.terrain[y, x] == w.LAND:
-            rain, storm = s.weather[:, y, x]
-            return [f"Rain {rain:.0%}    Storm {storm:.0%}", f"Plants {s.food[y,x]:.2f}    Meat {s.meat[y,x]:.2f}"]
+        if self.overlay == 0 and s.terrain[y, x] == w.LAND:
+            e = float(s.elevation[y, x])
+            zone = "High ground (+sight/+dmg)" if e >= w.ELEVATION_HIGH else "Lowland (lush)" if e < 0.35 else "Midland"
+            lines = [f"{zone}   {e:.0%}", f"Plants {s.food[y,x]:.2f}    Meat {s.meat[y,x]:.2f}"]
+            if w.pressure(s) > 0:
+                rain, storm = s.weather[:, y, x]
+                lines.append(f"Rain {rain:.0%}    Storm {storm:.0%}")
+            return lines
         if self.overlay == 1:
             return ["Pheromones", "    ".join(f"{c} {v:.0%}" for c, v in zip("RGB", s.pher[:, y, x]))]
         return []
@@ -713,8 +718,10 @@ class Viewer:
         y = 12 - self.scroll
         year, part = tick // w.YEAR + 1, (tick % w.YEAR) / w.YEAR
         season = ("Spring", "Summer", "Autumn", "Winter")[int(part * 4)]
+        dpart = (tick % w.DAY_LENGTH) / w.DAY_LENGTH
+        tod = "Day" if dpart < 0.45 else "Dusk" if dpart < 0.55 else "Night" if dpart < 0.92 else "Dawn"
         drought = tick < s.clock[w.DROUGHT_UNTIL]
-        self.text(f"{season}   /   Year {year}", (x, y), self.big)
+        self.text(f"{season} · {tod}   /   Y{year}", (x, y), self.big)
         status = "REPLAY" if self.clip else "PAUSED" if self.paused else f"{self.tps:.0f} ticks/s"
         self.text(status, (x + width - self.small.size(status)[0], y + 12), self.small, MINT)
         detail = f"Drought   {s.clock[w.DROUGHT_UNTIL] - tick} ticks left" if drought else f"Plant growth   {w.growth_factor(s):.2f}x"

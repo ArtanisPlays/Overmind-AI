@@ -99,14 +99,20 @@ REWARD_DEATH = -1.0
 REWARD_SHARING = 0.4  # how much of a unit's reward is its neighbours' average
 SHARING_RADIUS = 5
 
-# --- plants ----------------------------------------------------------------
+# --- plants & rhythms ------------------------------------------------------
 GROWTH = 0.006
 SEEDING = 0.0003
 MEAT_DECAY = 0.9995  # a behemoth carcass lasts long enough for freight trains of Harvesters
 YEAR = 4000
+DAY_LENGTH = 500  # diurnal rhythm: bright foraging days vs nocturnal stalker nights
 SEASON_STRENGTH = 0.65
 DROUGHT_GROWTH = 0.12
 DROUGHT_TICKS = 1500
+
+# --- topography (high ground / low ground) ---------------------------------
+ELEVATION_HIGH = 0.65  # ridges at or above this grant +3 vision tiles
+UPHILL_COST = 0.004  # extra move cost per unit of climb
+ELEV_COMBAT_SCALE = 0.8  # up to +35% downhill / -25% uphill damage modifier
 
 # Rain clouds appear at random, drift, and fade. Food blooms under them, and no
 # clock predicts where. Tempest adds a storm front. The first ticks ease a
@@ -160,7 +166,7 @@ SOLDIER_HIT_CHANCE = 0.65
 SOLDIER_LEASH = 14
 SOLDIER_VISION = 7
 MAX_GRAZERS = 100
-MAX_STALKERS = 18
+MAX_STALKERS = 14
 MUTATION = 0.08
 GRAZER_UPKEEP, STALKER_UPKEEP = 0.004, 0.0035
 GRAZER_BITE = 0.08
@@ -232,9 +238,10 @@ HURT_CHANNEL = SIGHT_CHANNEL + 2  # wounded or starving drones
 CASUALTY_CHANNEL = SIGHT_CHANNEL + 3  # fading death-scent where drones recently fell
 COMBAT_CHANNEL = SIGHT_CHANNEL + 4  # fading flash where drones landed hits or kills
 COLONY_CHANNEL = SIGHT_CHANNEL + 5  # human camps / stockpiles
-N_CHANNELS = COLONY_CHANNEL + 1
+ELEVATION_CHANNEL = SIGHT_CHANNEL + 6  # persistent topographic height (valleys -> ridges)
+N_CHANNELS = ELEVATION_CHANNEL + 1
 
-# What a drone feels: its body, the ground under it and on four sides, trails, home if near, packmates, and own traits.
+# What a drone feels: its body, the ground under it and on four sides, trails, home if near, packmates, traits, and elevation.
 NEST_SMELL = 12  # tiles from which a nest can be smelled
 ENERGY, HEALTH, LOAD, KIND, FOOD_HERE, MEAT_HERE = range(6)
 AROUND = 6  # up, down, left, right: blocked, food, meat, size of any critter
@@ -242,7 +249,8 @@ TRAIL = AROUND + 4 * 4  # per pheromone: strength here, then which way it gets s
 HOME = TRAIL + 3 * PHEROMONES  # smell of the nearest nest: strength, dy, dx
 ALLIES_NEAR, FIGHTERS_NEAR = HOME + 3, HOME + 4  # local packmates
 TRAIT_SENSE = HOME + 5  # own Bite, Shell, Haul, Sight
-CAN_EAT, CAN_ATTACK, CAN_GATHER = TRAIT_SENSE + N_TRAITS, TRAIT_SENSE + N_TRAITS + 1, TRAIT_SENSE + N_TRAITS + 2
+ELEVATION_HERE = TRAIT_SENSE + N_TRAITS  # own topographic height [0, 1]
+CAN_EAT, CAN_ATTACK, CAN_GATHER = ELEVATION_HERE + 1, ELEVATION_HERE + 2, ELEVATION_HERE + 3
 N_SENSES = CAN_GATHER + 1
 # What only the drones' teacher knows: season (2), hive size, stores, and the true way home (3).
 N_STATS = N_SENSES + 7 + 1
@@ -252,6 +260,7 @@ PADDED = SIZE + 2 * VIEW
 
 class State(NamedTuple):
     terrain: np.ndarray
+    elevation: np.ndarray  # topographic height in [0, 1] on land (valleys -> midlands -> ridges)
     fertility: np.ndarray
     mainland: np.ndarray  # where a drone could walk to from home, when the world was made
     food: np.ndarray
@@ -362,10 +371,30 @@ def new_world(seed=0):
     rng = np.random.default_rng(seed)
     axis = np.linspace(-1, 1, SIZE)
     edge = np.maximum(np.abs(axis[:, None]), np.abs(axis[None, :]))
-    height = _noise(rng) - 0.75 * np.clip(edge - 0.72, 0, 1) / 0.28
+    raw_h = _noise(rng, (3, 6, 12, 24)) - 0.72 * np.clip(edge - 0.72, 0, 1) / 0.28
+    # Carve meandering river valleys so islands naturally form basins, rolling plains, and highlands.
+    valley = np.abs(_noise(rng, (3, 6)) - 0.5) * 2.0
+    height = raw_h - 0.16 * np.clip(1.0 - valley * 3.2, 0, 1)
     terrain = np.where(height < 0.33, WATER, LAND).astype(np.uint8)
+    elevation = np.zeros((SIZE, SIZE), np.float32)
+    land_mask = terrain == LAND
+    if land_mask.any():
+        lo, hi = float(height[land_mask].min()), float(height[land_mask].max())
+        elevation[land_mask] = np.clip((height[land_mask] - lo) / max(1e-6, hi - lo), 0.0, 1.0)
+        # Natural rocky cliff ledges along the steepest high-ridge edges create choke passes.
+        gy = np.abs(np.diff(elevation, axis=0, prepend=elevation[:1]))
+        gx = np.abs(np.diff(elevation, axis=1, prepend=elevation[:, :1]))
+        slope = np.maximum(gy, gx)
+        ridge = land_mask & (elevation > 0.74)
+        if ridge.sum() > 40:
+            cutoff = float(np.quantile(slope[ridge], 0.88))
+            cliffs = ridge & (slope >= max(cutoff, 0.035))
+            terrain[cliffs] = WALL
     main = _largest_landmass(terrain == LAND)
-    fertility = np.clip(_noise(rng, (6, 12, 24)) * 1.5 - 0.25, 0.05, 1.0).astype(np.float32)
+    base_fert = np.clip(_noise(rng, (6, 12, 24)) * 1.35 - 0.15, 0.10, 1.0)
+    # Lush lowlands vs. sparse highlands: workers must farm valleys while fighters contest ridges.
+    elev_factor = np.clip(1.25 - 0.95 * elevation, 0.18, 1.25)
+    fertility = np.clip(base_fert * elev_factor, 0.05, 1.0).astype(np.float32)
     fertility[terrain != LAND] = 0
 
     # The core settles anywhere on the mainland with food and room around it. If it were always
@@ -400,6 +429,7 @@ def new_world(seed=0):
 
     s = State(
         terrain=terrain,
+        elevation=elevation,
         fertility=fertility,
         mainland=main,
         food=(fertility * 0.7).astype(np.float32),
@@ -622,6 +652,24 @@ def growth_factor(s):
     if s.clock[TICK] < s.clock[DROUGHT_UNTIL]:
         return DROUGHT_GROWTH
     return 1.0 + SEASON_STRENGTH * np.sin(2 * np.pi * s.clock[TICK] / YEAR)
+
+
+@njit(cache=True)
+def daylight(s):
+    """Diurnal brightness in [0, 1]: dawn 0.5 -> noon 1.0 -> dusk 0.5 -> midnight 0.0."""
+    return 0.5 + 0.5 * np.sin(2 * np.pi * s.clock[TICK] / DAY_LENGTH)
+
+
+@njit(cache=True)
+def is_night(s):
+    return daylight(s) < 0.35
+
+
+@njit(cache=True)
+def elev_combat_mult(s, ay, ax, ty, tx):
+    """High ground grants up to +35% damage downhill and -25% uphill."""
+    diff = s.elevation[ay, ax] - s.elevation[ty, tx]
+    return min(1.35, max(0.75, 1.0 + ELEV_COMBAT_SCALE * diff))
 
 
 @njit(cache=True)
@@ -1126,6 +1174,9 @@ def _unit_act(s, i, action, signal, reward):
         cost += trait_move_cost(bite, shell, haul)
         dy, dx = _direction(action - 1)
         if _free(s, y + dy, x + dx):
+            up = s.elevation[y + dy, x + dx] - s.elevation[y, x]
+            if up > 0:
+                cost += UPHILL_COST * up
             if s.u_cargo[i] > 0:
                 closer = nearest_node(s, y, x)[1] - nearest_node(s, y + dy, x + dx)[1]
                 reward[i] += (REWARD_HOMEWARD + NUDGE_HOMEWARD * nudge(s)) * s.u_cargo[i] * closer
@@ -1145,7 +1196,7 @@ def _unit_act(s, i, action, signal, reward):
         if target >= 0:
             prey = s.c_kind[target]
             ty, tx = s.c_y[target], s.c_x[target]
-            damage = min(trait_damage(kind, bite), s.c_hp[target])
+            damage = min(trait_damage(kind, bite) * elev_combat_mult(s, y, x, ty, tx), s.c_hp[target])
             s.c_hp[target] -= damage
             killed = s.c_hp[target] <= 1e-6
             reward[i] += REWARD_DAMAGE * damage + (REWARD_KILL[prey] * _bulk(s, target) if killed else 0.0)
@@ -1315,10 +1366,13 @@ def _thank_guards(s, y, x, respected, reward):
 def _stalker_act(s, i, reward, done):
     y, x = s.c_y[i], s.c_x[i]
     respected = PACK_SIZE + int(s.c_bold[i] * 2)
-    s.c_acc[i] += s.c_speed[i]
+    night = is_night(s)
+    # Stalkers are nocturnal: sluggish and cautious by day, fast and aggressive at night.
+    s.c_acc[i] += s.c_speed[i] * (1.20 if night else 0.55)
+    hungry = STALKER_HUNGRY if night else STALKER_HUNGRY * 0.75
 
     if _pack_count(s, y, x) >= respected:
-        if s.c_energy[i] < STALKER_HUNGRY:
+        if s.c_energy[i] < hungry:
             _thank_guards(s, y, x, respected, reward)
         while s.c_acc[i] >= 1:
             s.c_acc[i] -= 1
@@ -1327,7 +1381,7 @@ def _stalker_act(s, i, reward, done):
 
     # What to hunt: 1 drone, 2 grazer, 3 egg, 4 outpost. Guarded prey is left alone.
     prey, j, best, spared = 0, 0, 1e9, False
-    if s.c_energy[i] < STALKER_HUNGRY:
+    if s.c_energy[i] < hungry:
         r = int(s.c_vision[i])
         for yy in range(max(0, y - r), min(SIZE, y + r + 1)):
             for xx in range(max(0, x - r), min(SIZE, x + r + 1)):
@@ -1404,7 +1458,8 @@ def _approach(s, i, ty, tx):
 @njit(cache=True)
 def _bite_drone(s, i, j, damage, reward, done):
     ty, tx = s.u_y[j], s.u_x[j]
-    s.u_hp[j] -= damage
+    scaled = damage * elev_combat_mult(s, s.c_y[i], s.c_x[i], ty, tx)
+    s.u_hp[j] -= scaled
     dead = s.u_hp[j] <= 0
     if dead:
         _kill_unit(s, j, reward, done, HUNTED)
@@ -1639,6 +1694,14 @@ def _settler_act(s, i):
         s.colonies[c, 3] = min(COLONY_STORE_CAP, s.colonies[c, 3] + s.c_energy[i])
         s.c_energy[i] = 0.0
         return
+    # At night settlers shelter inside the palisade instead of harvesting exposed fields.
+    if is_night(s):
+        s.c_acc[i] += s.c_speed[i]
+        if s.c_acc[i] >= 1:
+            s.c_acc[i] -= 1
+            if max(abs(y - cy), abs(x - cx)) > 2:
+                _approach(s, i, cy, cx)
+        return
     # Harvest here if unloaded and standing on decent food.
     if s.c_energy[i] < SETTLER_CARGO - 0.02 and s.food[y, x] > 0.15 and max(abs(y - cy), abs(x - cx)) > 3:
         take = min(s.food[y, x], SETTLER_BITE, SETTLER_CARGO - s.c_energy[i])
@@ -1673,11 +1736,12 @@ def _soldier_act(s, i, reward, done):
     y, x, c = s.c_y[i], s.c_x[i], s.c_home[i]
     camp_alive = 0 <= c < MAX_COLONIES and s.colonies[c, 0] > 0
     cy, cx = (int(s.colonies[c, 1]), int(s.colonies[c, 2])) if camp_alive else (y, x)
-    raider = camp_alive and s.c_bold[i] > 0.65 and s.colonies[c, 3] >= COLONY_RAID_STORE and s.colonies[c, 4] <= 0
+    night = is_night(s)
+    raider = camp_alive and not night and s.c_bold[i] > 0.65 and s.colonies[c, 3] >= COLONY_RAID_STORE and s.colonies[c, 4] <= 0
 
-    # Find nearest drone target within vision (respecting camp leash unless raiding).
+    # Find nearest drone target within vision (reduced at night for stealth/night-raid windows).
     target, best = -1, 99
-    r = int(s.c_vision[i])
+    r = max(3, int(s.c_vision[i]) - (2 if night else 0))
     for yy in range(max(0, y - r), min(SIZE, y + r + 1)):
         for xx in range(max(0, x - r), min(SIZE, x + r + 1)):
             o = s.occ[yy, xx]
@@ -1837,8 +1901,10 @@ def _critters_live(s, reward, done):
             upkeep, birth, limit, crowd = GRAZER_UPKEEP, 1.0, MAX_GRAZERS, grazers
         else:
             _stalker_act(s, i, reward, done)
-            # A dwindling hive can't feed a full pack.
+            # A dwindling hive can't feed a full pack, and spring/summer give the hive a calmer boom window.
             limit = min(MAX_STALKERS, 3 + s.u_alive.sum() // 7)
+            if growth_factor(s) >= 1.0:
+                limit = max(2, limit // 2)
             upkeep, birth, crowd = STALKER_UPKEEP, 1.4, stalkers
         # Speed and eyesight are not free, or evolution would just max them out.
         s.c_energy[i] -= upkeep * (0.4 + 0.45 * s.c_speed[i] ** 2 + 0.15 * s.c_vision[i] / 6)
@@ -1867,8 +1933,9 @@ def _critters_live(s, reward, done):
 
 @njit(cache=True)
 def _land_lives(s):
-    g = GROWTH * growth_factor(s)
-    seed = SEEDING * growth_factor(s)
+    day_boost = 0.55 + 0.90 * daylight(s)  # average 1.0x: lush sunlit days, slower nights
+    g = GROWTH * growth_factor(s) * day_boost
+    seed = SEEDING * growth_factor(s) * day_boost
     strength = pressure(s)
     for y in range(SIZE):
         for x in range(SIZE):
@@ -2076,6 +2143,7 @@ def survey(s, maps):
             maps[0, py, px] = 0 if s.terrain[y, x] == LAND else 255
             maps[1, py, px] = int(min(1.0, s.food[y, x]) * 255)
             maps[2, py, px] = int(min(1.0, s.meat[y, x] / 3.0) * 255)
+            maps[ELEVATION_CHANNEL, py, px] = int(min(1.0, max(0.0, s.elevation[y, x])) * 255)
             for c in range(PHEROMONES):
                 maps[9 + c, py, px] = int(min(1.0, s.pher[c, y, x]) * 255)
             if s.egg[y, x] > 0:
@@ -2097,7 +2165,9 @@ def survey(s, maps):
                 hp_frac = min(1.0, max(0.0, s.u_hp[u] / max_hp))
                 maps[4, py, px] = int(e_frac * 255)
                 maps[STRAIN_CHANNEL + s.u_strain[u], py, px] = 255
-                maps[SIGHT_CHANNEL, py, px] = int(min(1.0, max(0.0, s.u_traits[u, T_SIGHT])) * 255)
+                # High ground grants a +3-tile vision boost through the Overmind's sight rings.
+                eff_sight = s.u_traits[u, T_SIGHT] + (0.38 if s.elevation[y, x] >= ELEVATION_HIGH else 0.0)
+                maps[SIGHT_CHANNEL, py, px] = int(min(1.0, max(0.0, eff_sight)) * 255)
                 if s.u_kind[u] == WORKER and s.u_cargo[u] > 0:
                     cap = trait_cargo(WORKER, haul)
                     maps[CARGO_CHANNEL, py, px] = int(min(1.0, s.u_cargo[u] / max(1e-6, cap)) * 255)
@@ -2176,6 +2246,7 @@ def feel(s, stats):
         stats[i, FIGHTERS_NEAR] = min(1.0, fighters / 3.0)
         for tr in range(N_TRAITS):
             stats[i, TRAIT_SENSE + tr] = s.u_traits[i, tr]
+        stats[i, ELEVATION_HERE] = s.elevation[y, x]
         stats[i, CAN_EAT], stats[i, CAN_ATTACK], stats[i, CAN_GATHER] = _within_reach(s, i)
 
         stats[i, N_SENSES] = np.sin(angle)

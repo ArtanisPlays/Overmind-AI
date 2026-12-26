@@ -37,8 +37,9 @@ from . import world as w
 
 torch.set_float32_matmul_precision("high")  # plenty for this, and noticeably faster
 
-SAVE_VERSION = 10  # 1: splitting hive. 2,3: early. 4: smart drones. 5: dim nests. 6: no strains/herds.
-# 7: 4 identical strains. 8: fixed 4 morphs. 9: continuous egg traits + micro. 10: swarm awareness + human colonies + GRU guardrail
+SAVE_VERSION = 11  # 1: splitting hive. 2,3: early. 4: smart drones. 5: dim nests. 6: no strains/herds.
+# 7: 4 identical strains. 8: fixed 4 morphs. 9: continuous egg traits + micro.
+# 10: swarm awareness + human colonies + GRU guardrail. 11: topographic elevation + day/night rhythms
 
 DREAMS = 7  # hidden worlds lived alongside the real one
 SPARRING = 3  # how many of them are training grounds for fighters
@@ -95,7 +96,7 @@ TRANSIENT = [2, 3, 4, 5, 6, 7, 8, w.FIGHTER_CHANNEL, w.FLESH_CHANNEL,
              w.CARGO_CHANNEL, w.HURT_CHANNEL, w.CASUALTY_CHANNEL, w.COMBAT_CHANNEL]
 TRANSIENT_DECAY = 0.98  # per thought (~275-tick half-life)
 HORIZONS = (w.YEAR // 4, w.YEAR)  # ticks each forecast looks ahead
-GLOBALS = 11 + 2 * len(HORIZONS) + 2 * w.STRAINS + 2 * w.N_TRAITS  # season x2, pop, store, eggs, fighters,
+GLOBALS = 13 + 2 * len(HORIZONS) + 2 * w.STRAINS + 2 * w.N_TRAITS  # season x2, day x2, pop, store, eggs, fighters,
 # outposts, stalkers, guardians, colonies_on, active_camps, forecasts & errors, squad shares, and mean traits
 OVERMIND_CHANNELS = KNOWN + 2 + GLOBALS  # remembered map, weather in sight, and hive globals (no self-echo)
 CALM = 0.003  # penalty on loud moods, so they never saturate
@@ -313,7 +314,7 @@ class Seer(nn.Module):
     over years of history again and again.
     """
 
-    SENSES = 13  # the hive's situation (11), and the food and freshness of the remembered map
+    SENSES = 15  # the hive's situation (13), and the food and freshness of the remembered map
 
     def __init__(self, worlds):
         super().__init__()
@@ -633,9 +634,11 @@ class Hive:
     @staticmethod
     def _situation(s):
         angle = 2 * np.pi * s.clock[w.TICK] / w.YEAR
+        day_angle = 2 * np.pi * s.clock[w.TICK] / w.DAY_LENGTH
         pop = int(s.u_alive.sum())
         camps = float((s.colonies[:, 0] > 0).sum()) / w.MAX_COLONIES
-        return (np.sin(angle), np.cos(angle), pop / 200, s.store[0] / w.STORE_CAP, s.e_alive.sum() / 60,
+        return (np.sin(angle), np.cos(angle), np.sin(day_angle), np.cos(day_angle),
+                pop / 200, s.store[0] / w.STORE_CAP, s.e_alive.sum() / 60,
                 s.u_kind[s.u_alive].sum() / max(1, pop), (s.n_alive.sum() - 1) / (w.MAX_NODES - 1),
                 s.clock[w.STALKERS_ON], s.clock[w.GUARDIANS_ON], s.clock[w.COLONIES_ON], camps)
 
