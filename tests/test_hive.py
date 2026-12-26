@@ -1073,11 +1073,12 @@ def test_morph_split_is_zero_mean(hive):
         om.appeal.weight.zero_()
         om.micro_base.weight.zero_()
     views = torch.randn(1, 2, b.OVERMIND_CHANNELS, b.REGIONS, b.REGIONS, device=hive.device)
+    views[:, :, 0] = 0.0  # open land so the ocean edge clamp does not clip interior splits
     recall = torch.zeros(2, b.TOKENS, b.RECALL, device=hive.device)
     with torch.no_grad():
         raw, _, _ = om(views, recall)
-    calls = raw[:, b.MOODS:].view(2, b.CALLS, 2, b.REGIONS, b.REGIONS)
-    # With base appeal and micro_base = 0, brood splits sum to zero within workers and within fighters (TF32 tol)
+    calls = raw[:, b.MOODS:].view(2, b.CALLS, 2, b.REGIONS, b.REGIONS)[..., 1:-1, 1:-1]
+    # With base appeal and micro_base = 0, brood splits sum to zero on open land (TF32 tol)
     assert calls[:, 1:1 + w.STRAINS].mean(1).abs().max().item() < 2e-4
     assert calls[:, 1 + w.STRAINS:b.DRONE_CALLS].mean(1).abs().max().item() < 2e-4
 
@@ -1814,8 +1815,8 @@ def test_water_masking_loaded_pull_and_tough_cerebrate_eggs():
         v2 = torch.zeros((1, 1, b.KNOWN + 2 + b.GLOBALS, b.REGIONS, b.REGIONS))
         v2[:, :, w.N_CHANNELS, 4, 4:7] = 1.0
         v2[:, :, w.NEST_CHANNEL, 4, 4] = 1.0
-        v2[:, :, 0, 4, 7] = 0.65  # mapped ocean directly east of (4, 6)
-        # Capture LayerNormed region features so weights produce definite positive appeal & eastward micro_base.
+        v2[:, :, 0, 4, 7] = 0.38  # mapped ocean directly east of (4, 6) (>= 0.35)
+        # Capture LayerNormed region features so weights produce definite positive appeal & eastward micro/split.
         feats = {}
         hk = om.norm_region.register_forward_hook(lambda m, inp, out: feats.__setitem__("t", out.detach().clone()))
         om(v2, rec)
@@ -1825,6 +1826,7 @@ def test_water_masking_loaded_pull_and_tough_cerebrate_eggs():
         om.appeal.weight[0].copy_(t_nest)
         om.micro_base.weight[1].copy_(t_coast)  # loaded W +dx eastward push at (4, 6)
         om.micro_base.weight[3].copy_(t_coast)  # empty W +dx eastward push at (4, 6)
+        om.micro_split.weight[1].copy_(t_coast)  # strain 0 empty W +dx eastward split leak at (4, 6)
         raw2, _, _ = om(v2, rec)
         loaded_dx_at_coast = float(raw2[0, b.MOODS + 1, 4, 6])
         empty_dx_at_coast = float(raw2[0, b.MOODS + 3, 4, 6])

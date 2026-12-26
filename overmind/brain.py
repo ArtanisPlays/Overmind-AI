@@ -318,8 +318,8 @@ class Overmind(nn.Module):
         pass_f = ((ch0 < 0.45) & ((fresh > 0.005) | (nest > 0))).to(thought.dtype)
         pass_n = pass_f.sum(1, keepdim=True).clamp_min(1.0)
 
-        # Confirmed-ocean edge clamp: never push shared caste calls straight into a mapped-ocean neighbor or map edge.
-        sea2d = ch0[:, :, 0].view(n_frames, REGIONS, REGIONS) >= 0.45
+        # Confirmed-ocean edge clamp: never push any call straight into a mapped-ocean neighbor (ch0 >= 0.35) or map edge.
+        sea2d = ch0[:, :, 0].view(n_frames, REGIONS, REGIONS) >= 0.35
         sea_pad = F.pad(sea2d.float(), (1, 1, 1, 1), value=1.0).bool()
         sea_n = sea_pad[:, :-2, 1:-1].reshape(n_frames, 1, REGIONS * REGIONS)
         sea_s = sea_pad[:, 2:, 1:-1].reshape(n_frames, 1, REGIONS * REGIONS)
@@ -344,11 +344,11 @@ class Overmind(nn.Module):
         nest_w = (torch.tanh(loaded) * has_nest).transpose(1, 2)
         nest_num = F.linear(nest_w, self.nest_bearing).unflatten(2, (-1, 2))
         nest_den = F.linear(has_nest.transpose(1, 2), self.nest_decay).clamp_min(1e-4).unsqueeze(-1)
-        loaded_call = _clamp_sea(nest_num / nest_den + 0.25 * torch.tanh(mb_load)[:, None])
+        loaded_call = nest_num / nest_den + 0.25 * torch.tanh(mb_load)[:, None]
 
         base_ef_score = torch.cat((empty_a, fight_a), -1)
         base_ef_score = ((base_ef_score - (base_ef_score * pass_f).sum(1, keepdim=True) / pass_n) * pass_f).transpose(1, 2)
-        base_ef = _clamp_sea(F.linear(base_ef_score, self.bearing).unflatten(2, (-1, 2)) + torch.stack((mb_w, mb_f), 1))
+        base_ef = F.linear(base_ef_score, self.bearing).unflatten(2, (-1, 2)) + torch.stack((mb_w, mb_f), 1)
 
         split = self.split(thought).unflatten(-1, (2, w.STRAINS))
         split = (split - split.mean(-1, keepdim=True)).flatten(-2)
@@ -362,14 +362,14 @@ class Overmind(nn.Module):
         n_base = self.node_appeal(thought)
         n_base = ((n_base - (n_base * pass_f).sum(1, keepdim=True) / pass_n) * pass_f).transpose(1, 2)
         nm = self.node_micro(thought).unflatten(-1, (1 + w.CEREBRATE_BROODS, 2))
-        n_base_call = _clamp_sea(F.linear(n_base, self.bearing).unflatten(2, (-1, 2)) + nm[:, :, :1].transpose(1, 2))
+        n_base_call = F.linear(n_base, self.bearing).unflatten(2, (-1, 2)) + nm[:, :, :1].transpose(1, 2)
         ns = self.node_split(thought)
         ns = ns - ns.mean(-1, keepdim=True)
         ns = ((ns - (ns * pass_f).sum(1, keepdim=True) / pass_n) * pass_f).transpose(1, 2)
         ns_calls = F.linear(ns, self.bearing).unflatten(2, (-1, 2))
         nm_split = (nm[:, :, 1:] - nm[:, :, 1:].mean(2, keepdim=True)).transpose(1, 2)
         n_calls = n_base_call.expand(-1, w.CEREBRATE_BROODS, -1, -1) + ns_calls + nm_split
-        calls = torch.cat((calls, n_calls), 1)
+        calls = _clamp_sea(torch.cat((calls, n_calls), 1))
 
         mood = self.speak(thought)
         raw = torch.cat((mood - mood.mean(1, keepdim=True), calls.transpose(1, 2).flatten(2)), -1)
