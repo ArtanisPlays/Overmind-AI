@@ -37,8 +37,8 @@ from . import world as w
 
 torch.set_float32_matmul_precision("high")  # plenty for this, and noticeably faster
 
-SAVE_VERSION = 9  # 1: splitting hive. 2,3: early. 4: smart drones. 5: dim nests. 6: no strains/herds.
-# 7: 4 identical strains. 8: fixed 4 morphs. 9: Overmind-designed continuous egg traits + sharp micro residuals
+SAVE_VERSION = 10  # 1: splitting hive. 2,3: early. 4: smart drones. 5: dim nests. 6: no strains/herds.
+# 7: 4 identical strains. 8: fixed 4 morphs. 9: continuous egg traits + micro. 10: swarm awareness + human colonies + GRU guardrail
 
 DREAMS = 7  # hidden worlds lived alongside the real one
 SPARRING = 3  # how many of them are training grounds for fighters
@@ -50,6 +50,10 @@ MAX_SAMPLES = 40_000  # a round studies at most this many moments, dropping work
 FIGHTER_SHARE = 0.25  # fighters are rare; let their lessons weigh at least this much
 WORLDS_PER_LESSON = 2
 LEARNING_RATE = 3e-4  # of the Overmind
+XL_LEARNING_RATE = LEARNING_RATE / 2  # smaller Adam steps for the double-width Overmind
+RECALL_WEIGHT_DECAY = 1e-2  # keeps GRU recurrent weights from drifting into bistable latches
+RECALL_N_CAP = 1.45  # spectral-norm ceiling on GRU candidate gate W_hh_n (prevents pitchfork runaway)
+RECALL_GATE_CAP = 2.5  # spectral-norm ceiling on GRU reset/update gates W_hh_r, W_hh_z
 DRONE_LEARNING_RATE = 1e-3
 GAMMA = 0.99
 LAMBDA = 0.95
@@ -79,17 +83,20 @@ HEADS = 8
 GEOMETRY = True  # regions know each other by where they lie from one another, not by fixed addresses
 PATTERNS = 32  # ways of looking around that each thought can mix
 RECALL = 128  # numbers each region carries from one thought to the next
+SIZES = {"standard": (WIDTH, RECALL), "large": (384, 192), "xl": (512, 256)}
 KNOWN = w.N_CHANNELS + 1  # the remembered map plus how fresh each memory is
 # Things that fill one tile (or a small carcass). Averaged over a region they would fade to nothing, so they are counted.
 SINGLES = [2, 3, 4, 5, 6, 7, 8, w.EGG_CHANNEL, w.NEST_CHANNEL, w.FIGHTER_CHANNEL, w.FLESH_CHANNEL,
-           *range(w.STRAIN_CHANNEL, w.STRAIN_CHANNEL + w.STRAINS), w.SIGHT_CHANNEL]
-# Moving entities and rotting meat fade out when unseen, so old sightings don't haunt the map as ghosts.
+           *range(w.STRAIN_CHANNEL, w.STRAIN_CHANNEL + w.STRAINS), w.SIGHT_CHANNEL,
+           w.CARGO_CHANNEL, w.HURT_CHANNEL, w.CASUALTY_CHANNEL, w.COMBAT_CHANNEL, w.COLONY_CHANNEL]
+# Moving entities, rotting meat, and battlefield flashes fade out when unseen, so old sightings don't haunt the map as ghosts.
 TRANSIENT = [2, 3, 4, 5, 6, 7, 8, w.FIGHTER_CHANNEL, w.FLESH_CHANNEL,
-             *range(w.STRAIN_CHANNEL, w.STRAIN_CHANNEL + w.STRAINS), w.SIGHT_CHANNEL]
+             *range(w.STRAIN_CHANNEL, w.STRAIN_CHANNEL + w.STRAINS), w.SIGHT_CHANNEL,
+             w.CARGO_CHANNEL, w.HURT_CHANNEL, w.CASUALTY_CHANNEL, w.COMBAT_CHANNEL]
 TRANSIENT_DECAY = 0.98  # per thought (~275-tick half-life)
 HORIZONS = (w.YEAR // 4, w.YEAR)  # ticks each forecast looks ahead
-GLOBALS = 9 + 2 * len(HORIZONS) + 2 * w.STRAINS + 2 * w.N_TRAITS  # season x2, pop, store, eggs, fighters,
-# outposts, stalkers, guardians, forecasts & errors, squad shares, and mean worker/fighter traits
+GLOBALS = 11 + 2 * len(HORIZONS) + 2 * w.STRAINS + 2 * w.N_TRAITS  # season x2, pop, store, eggs, fighters,
+# outposts, stalkers, guardians, colonies_on, active_camps, forecasts & errors, squad shares, and mean traits
 OVERMIND_CHANNELS = KNOWN + 2 + GLOBALS  # remembered map, weather in sight, and hive globals (no self-echo)
 CALM = 0.003  # penalty on loud moods, so they never saturate
 SCATTER = 0.3  # how much the Overmind varies what it says while learning, to find out what works
@@ -122,7 +129,7 @@ class Geometry(nn.Module):
     offset means the same everywhere, so what is learned about one home holds for any other.
     """
 
-    def __init__(self):
+    def __init__(self, width=WIDTH):
         super().__init__()
         span = 2 * REGIONS - 1
         axis = torch.arange(REGIONS)
@@ -135,7 +142,7 @@ class Geometry(nn.Module):
         aim = aim * torch.linspace(0, REGIONS - 1, PATTERNS)[torch.randperm(PATTERNS)][:, None]
         far = (step[None, :, None] - aim[:, :1, None]) ** 2 + (step[None, None] - aim[:, 1:, None]) ** 2
         self.patterns = nn.Parameter(torch.exp(-far / (2 * size[:, None, None] ** 2)).flatten(1))
-        self.hive, self.regions = nn.Linear(WIDTH, 64), nn.Linear(WIDTH, 64)
+        self.hive, self.regions = nn.Linear(width, 64), nn.Linear(width, 64)
         self.mix = nn.Linear(64, HEADS * PATTERNS)
         nn.init.zeros_(self.mix.weight)  # a newborn looks everywhere alike
         nn.init.zeros_(self.mix.bias)
@@ -160,17 +167,17 @@ class LoopedThinker(nn.Module):
     between regions, which are all that placing and speaking can use, drown in it.
     """
 
-    def __init__(self):
+    def __init__(self, width=WIDTH):
         super().__init__()
         self.block = nn.ModuleList([
-            nn.TransformerEncoderLayer(WIDTH, HEADS, WIDTH * 2, dropout=0.0, activation="gelu",
+            nn.TransformerEncoderLayer(width, HEADS, width * 2, dropout=0.0, activation="gelu",
                                        batch_first=True, norm_first=True)
             for _ in range(LAYERS)
         ])
-        self.key = nn.LayerNorm(WIDTH, elementwise_affine=False)
-        self.queries = nn.Parameter(torch.zeros(LOOPS + 1, WIDTH))  # zero: start as a plain average
+        self.key = nn.LayerNorm(width, elementwise_affine=False)
+        self.queries = nn.Parameter(torch.zeros(LOOPS + 1, width))  # zero: start as a plain average
         if GEOMETRY:
-            self.geometry = Geometry()
+            self.geometry = Geometry(width)
 
     @staticmethod
     def settle(x):
@@ -181,7 +188,7 @@ class LoopedThinker(nn.Module):
     def gather(self, step, past, keys):
         if len(past) == 1:
             return past[0]
-        weights = (torch.stack(keys) @ self.queries[step] / WIDTH**0.5).softmax(0)
+        weights = (torch.stack(keys) @ self.queries[step] / self.queries.size(1)**0.5).softmax(0)
         return (weights.unsqueeze(-1) * torch.stack(past)).sum(0)
 
     def forward(self, x):
@@ -199,42 +206,43 @@ class LoopedThinker(nn.Module):
 class Overmind(nn.Module):
     """Looks at everything the hive remembers, recalls what it was thinking, then decides."""
 
-    def __init__(self):
+    def __init__(self, size="standard"):
         super().__init__()
+        width, recall_size = SIZES[size]
         axis = torch.linspace(-1, 1, REGIONS)
         coords = torch.stack(torch.meshgrid(axis, axis, indexing="ij"), dim=-1).view(-1, 2)
         self.register_buffer("coords", coords, persistent=False)
-        self.embed = nn.Linear(OVERMIND_CHANNELS - GLOBALS + (0 if GEOMETRY else 2), WIDTH)
-        self.embed_hive = nn.Linear(GLOBALS, WIDTH)
+        self.embed = nn.Linear(OVERMIND_CHANNELS - GLOBALS + (0 if GEOMETRY else 2), width)
+        self.embed_hive = nn.Linear(GLOBALS, width)
         if not GEOMETRY:
-            self.place = nn.Parameter(torch.randn(REGIONS**2, WIDTH) * 0.02)
-        self.recall = nn.GRU(WIDTH, RECALL)
-        self.recollect = nn.Linear(RECALL, WIDTH)
-        self.think = LoopedThinker()
-        self.norm_hive, self.norm_region = nn.LayerNorm(WIDTH), nn.LayerNorm(WIDTH)
-        self.speak = nn.Linear(WIDTH, MOODS)
+            self.place = nn.Parameter(torch.randn(REGIONS**2, width) * 0.02)
+        self.recall = nn.GRU(width, recall_size)
+        self.recollect = nn.Linear(recall_size, width)
+        self.think = LoopedThinker(width)
+        self.norm_hive, self.norm_region = nn.LayerNorm(width), nn.LayerNorm(width)
+        self.speak = nn.Linear(width, MOODS)
         # Each region can attract or repel drones elsewhere. Give the policy the
         # geometry of movement, but no rules about what is worth visiting. What suits all
         # loaded workers, empty workers or fighters is learned once, and strains split off from that.
-        self.appeal = nn.Linear(WIDTH, 3, bias=False)
-        self.split = nn.Linear(WIDTH, 2 * w.STRAINS, bias=False)
+        self.appeal = nn.Linear(width, 3, bias=False)
+        self.split = nn.Linear(width, 2 * w.STRAINS, bias=False)
         # Sharp per-region (dy, dx) micro residuals on top of the smooth appeal+bearing field:
         # lets the Overmind draw local detours, flanking arcs, and stalker dodges in one region
         # without disturbing the rest of the map.
-        self.micro_base = nn.Linear(WIDTH, 3 * 2, bias=False)
-        self.micro_split = nn.Linear(WIDTH, 2 * w.STRAINS * 2, bias=False)
+        self.micro_base = nn.Linear(width, 3 * 2, bias=False)
+        self.micro_split = nn.Linear(width, 2 * w.STRAINS * 2, bias=False)
         offset = coords.view(1, -1, 2) - coords.view(-1, 1, 2)
         distance = offset.norm(dim=-1, keepdim=True)
         kernel = offset / distance.clamp_min(1e-6) * torch.exp(-distance / 0.55)
         kernel = kernel / kernel.abs().sum(dim=1, keepdim=True)
         self.register_buffer("bearing", kernel.transpose(1, 2).reshape(-1, REGIONS**2), persistent=False)
 
-        self.what = nn.Linear(WIDTH, w.N_BROODS + 1)
-        self.strain = nn.Linear(WIDTH, 2 * w.STRAINS)  # for workers, then for fighters
-        self.where = nn.Linear(WIDTH, w.N_BROODS)
-        self.worth = nn.Linear(WIDTH, 1)
+        self.what = nn.Linear(width, w.N_BROODS + 1)
+        self.strain = nn.Linear(width, 2 * w.STRAINS)  # for workers, then for fighters
+        self.where = nn.Linear(width, w.N_BROODS)
+        self.worth = nn.Linear(width, 1)
         # Location-aware bio-engineering head: outputs logit-space mean for (Bite, Shell, Haul, Sight).
-        self.traits_mu = nn.Linear(WIDTH, 2 * w.N_TRAITS)
+        self.traits_mu = nn.Linear(width, 2 * w.N_TRAITS)
         self.traits_logstd = nn.Parameter(torch.full((2, w.N_TRAITS), -0.45))
         # A newborn Overmind has no preferences: it must earn its influence.
         nn.init.zeros_(self.appeal.weight)
@@ -250,7 +258,7 @@ class Overmind(nn.Module):
         nn.init.constant_(self.traits_mu.bias, -0.62)  # sigmoid(-0.62) ~= 0.35 balanced start
 
     def forward(self, views, recall, last=False):
-        """views: (time, batch, channels, regions, regions). recall: (batch, TOKENS, RECALL).
+        """views: (time, batch, channels, regions, regions). recall: (batch, TOKENS, memory width).
 
         Returns raw messages, (what, where, worth, strain), and the new recall. With `last`, it only
         remembers the earlier moments and thinks about the final one.
@@ -263,8 +271,8 @@ class Overmind(nn.Module):
         else:
             x = self.embed(torch.cat((near, self.coords.expand(time, batch, -1, -1)), -1)) + self.place
         x = torch.cat((self.embed_hive(hive[:, :, :1]), x), 2)
-        memory, recall = self.recall(x.flatten(1, 2), recall.reshape(1, -1, RECALL).contiguous())
-        memory = memory.view(time, batch, TOKENS, RECALL)
+        memory, recall = self.recall(x.flatten(1, 2), recall.reshape(1, -1, self.recall.hidden_size).contiguous())
+        memory = memory.view(time, batch, TOKENS, self.recall.hidden_size)
         if last:
             x, memory = x[-1:], memory[-1:]
         thought = self.think((x + self.recollect(memory)).flatten(0, 1))
@@ -294,7 +302,7 @@ class Overmind(nn.Module):
         trait_std = self.traits_logstd.clamp(-2.0, 0.25).exp()
         laying = (self.what(whole), self.where(thought).transpose(1, 2), self.worth(whole)[:, 0],
                   self.strain(whole).unflatten(1, (2, w.STRAINS)), trait_mu, trait_std)
-        return raw, laying, recall.view(batch, TOKENS, RECALL)
+        return raw, laying, recall.view(batch, TOKENS, self.recall.hidden_size)
 
 
 class Seer(nn.Module):
@@ -305,7 +313,7 @@ class Seer(nn.Module):
     over years of history again and again.
     """
 
-    SENSES = 11  # the hive's situation (9), and the food and freshness of the remembered map
+    SENSES = 13  # the hive's situation (11), and the food and freshness of the remembered map
 
     def __init__(self, worlds):
         super().__init__()
@@ -375,7 +383,7 @@ class Brain(nn.Module):
     more than the drone does, but nothing it knows ever reaches the drone.
     """
 
-    def __init__(self):
+    def __init__(self, size="standard"):
         super().__init__()
         self.reflex = nn.Linear(w.N_SENSES, HIDDEN)
         # Workers and fighters share reflexes but not instincts.
@@ -386,7 +394,7 @@ class Brain(nn.Module):
         self.film = nn.Linear(MOODS, 2 * HIDDEN, bias=False)
         self.teacher = nn.Sequential(nn.Linear(w.STRAIN, TEACHER), nn.Tanh(), nn.Linear(TEACHER, TEACHER), nn.Tanh(),
                                      nn.Linear(TEACHER, 2))
-        self.overmind = Overmind()
+        self.overmind = Overmind(size)
         nn.init.orthogonal_(self.film.weight, 0.5)
         for head in (self.act, self.signal):
             nn.init.orthogonal_(head.weight, 0.01)
@@ -465,10 +473,10 @@ class Memory:
     Drones are indexed by slot: world * MAX_UNITS + unit.
     """
 
-    def __init__(self, worlds, device):
+    def __init__(self, worlds, device, recall_size=RECALL):
         slots = worlds * w.MAX_UNITS
         self.views = torch.zeros((THOUGHTS, worlds, OVERMIND_CHANNELS, REGIONS, REGIONS), device=device)
-        self.recall = torch.zeros((worlds, TOKENS, RECALL), device=device)  # as the rollout began
+        self.recall = torch.zeros((worlds, TOKENS, recall_size), device=device)  # as the rollout began
         self.scatter = torch.zeros((THOUGHTS, worlds, MESSAGES, REGIONS, REGIONS), device=device)  # variations tried
         self.said = torch.zeros_like(self.scatter)  # what was said with them, before squashing
         self.logp = torch.zeros((ROLLOUT, slots), device=device)
@@ -485,18 +493,23 @@ class Memory:
 class Hive:
     """Worlds + brain + learner, advanced one tick at a time."""
 
-    def __init__(self, seed=0, device=None, dreams=DREAMS):
+    def __init__(self, seed=0, device=None, dreams=DREAMS, size="standard", *, islands=None):
+        self.size = size
+        _, recall_size = SIZES[size]
         self.device = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
         torch.manual_seed(seed)
-        self.worlds = [w.new_world(seed + 1000 * k) for k in range(1 + dreams)]
-        for k, dream in enumerate(self.worlds[1:]):  # dreams start in different seasons
-            dream.clock[w.TICK] = 500 * (k + 1)
-            w.update_weather(dream)
-            if k < SPARRING:
-                w.make_sparring(dream, SPARRING_FIGHTERS)
+        if islands is None:
+            self.worlds = [w.new_world(seed + 1000 * k) for k in range(1 + dreams)]
+            for k, dream in enumerate(self.worlds[1:]):  # dreams start in different seasons
+                dream.clock[w.TICK] = 500 * (k + 1)
+                w.update_weather(dream)
+                if k < SPARRING:
+                    w.make_sparring(dream, SPARRING_FIGHTERS)
+        else:  # Evaluation islands start together with no sparring bonuses.
+            self.worlds = [w.new_world(s) for s in islands]
         self.world = self.worlds[0]
         self.pool = ThreadPoolExecutor(min(8, len(self.worlds)))
-        self.brain = Brain().to(self.device)
+        self.brain = Brain(size).to(self.device)
         self._new_optimizers()
         self.learning = True
         self.rounds = 0
@@ -505,7 +518,8 @@ class Hive:
                      "kl": 0.0, "value_loss": 0.0}
 
         count, n = len(self.worlds), w.MAX_UNITS
-        self.recording, self.studying = Memory(count, self.device), Memory(count, self.device)
+        self.recording = Memory(count, self.device, recall_size)
+        self.studying = Memory(count, self.device, recall_size)
         self.t = 0
         self.lessons = []  # minibatches still waiting to be learned
         self.lessons_per_tick = 0.0
@@ -524,7 +538,7 @@ class Hive:
         self.all_moods = torch.zeros(count, MESSAGES, REGIONS, REGIONS, device=self.device)  # what it means to say
         self.heard = torch.zeros_like(self.all_moods)  # and what it says, with a little variation while learning
         self.raw, self.scatter = torch.zeros_like(self.all_moods), torch.zeros_like(self.all_moods)
-        self.recall = torch.zeros(count, TOKENS, RECALL, device=self.device)
+        self.recall = torch.zeros(count, TOKENS, recall_size, device=self.device)
         self.since_thought = THOUGHT_EVERY
 
         # Forecasts, per world and horizon, and the living they are checked against.
@@ -551,12 +565,24 @@ class Hive:
 
     def _new_optimizers(self):
         """Drones and the Overmind learn at their own pace. The Overmind's gradients are tiny, so
-        its epsilon has to be tinier, or most of its thinking would barely move."""
-        mind = [p for name, p in self.brain.named_parameters() if name.startswith(("overmind.", "film."))]
-        ids = {id(p) for p in mind}
-        drones = [p for p in self.brain.parameters() if id(p) not in ids]
-        self.optimizers = [torch.optim.Adam(params, rate, eps=eps, fused=self.device.type == "cuda")
-                           for params, rate, eps in ((drones, DRONE_LEARNING_RATE, 1e-5), (mind, LEARNING_RATE, 1e-8))]
+        its epsilon has to be tinier, or most of its thinking would barely move. GRU recall weights
+        get mild decoupled weight decay so recurrent eigenvalues stay contractive over long lives."""
+        recall_w = [p for name, p in self.brain.named_parameters()
+                    if name.startswith("overmind.recall.weight")]
+        recall_ids = {id(p) for p in recall_w}
+        mind = [p for name, p in self.brain.named_parameters()
+                if name.startswith(("overmind.", "film.")) and id(p) not in recall_ids]
+        mind_ids = {id(p) for p in mind} | recall_ids
+        drones = [p for p in self.brain.parameters() if id(p) not in mind_ids]
+        mind_rate = XL_LEARNING_RATE if self.size == "xl" else LEARNING_RATE
+        fused = self.device.type == "cuda"
+        self.optimizers = [
+            torch.optim.Adam(drones, DRONE_LEARNING_RATE, eps=1e-5, fused=fused),
+            torch.optim.AdamW([
+                {"params": mind, "weight_decay": 0.0},
+                {"params": recall_w, "weight_decay": RECALL_WEIGHT_DECAY},
+            ], mind_rate, eps=1e-8, fused=fused),
+        ]
 
     # The real world's share of the Overmind's state, for the viewer.
     @property
@@ -608,9 +634,10 @@ class Hive:
     def _situation(s):
         angle = 2 * np.pi * s.clock[w.TICK] / w.YEAR
         pop = int(s.u_alive.sum())
+        camps = float((s.colonies[:, 0] > 0).sum()) / w.MAX_COLONIES
         return (np.sin(angle), np.cos(angle), pop / 200, s.store[0] / w.STORE_CAP, s.e_alive.sum() / 60,
                 s.u_kind[s.u_alive].sum() / max(1, pop), (s.n_alive.sum() - 1) / (w.MAX_NODES - 1),
-                s.clock[w.STALKERS_ON], s.clock[w.GUARDIANS_ON])
+                s.clock[w.STALKERS_ON], s.clock[w.GUARDIANS_ON], s.clock[w.COLONIES_ON], camps)
 
     def _strains(self):
         """Each squad's share of the hive, as workers and as fighters, in every world."""
@@ -933,10 +960,21 @@ class Hive:
             optimizer.zero_grad(set_to_none=True)
         loss.backward()
         for optimizer in self.optimizers:
-            params = [p for p in optimizer.param_groups[0]["params"] if p.grad is not None]
+            params = [p for group in optimizer.param_groups for p in group["params"] if p.grad is not None]
             if params:
                 nn.utils.clip_grad_norm_(params, 0.5)
                 optimizer.step()
+
+    @torch.no_grad()
+    def _stabilize_recall(self):
+        """Keep GRU recurrent gate blocks below the pitchfork-bifurcation cliff over continual lifetimes."""
+        whh = self.brain.overmind.recall.weight_hh_l0
+        h = whh.shape[1]
+        for idx, cap in ((0, RECALL_GATE_CAP), (1, RECALL_GATE_CAP), (2, RECALL_N_CAP)):
+            block = whh[idx * h:(idx + 1) * h]
+            s1 = float(torch.linalg.matrix_norm(block.float(), 2))
+            if s1 > cap:
+                block.mul_(cap / s1)
 
     def _finish_rollout(self, next_value):
         while self.lessons:
@@ -994,6 +1032,7 @@ class Hive:
         self.lesson_credit = 0.0
 
         self.rounds += 1
+        self._stabilize_recall()
         if self.rounds % SHRINK_EVERY == 0:
             self._stay_young()
 
@@ -1096,7 +1135,7 @@ class Hive:
     @torch.no_grad()
     def _stay_young(self):
         """Shrink-and-perturb: drift slightly toward a random brain so learning never sets hard."""
-        newborn = Brain().to(self.device)
+        newborn = Brain(self.size).to(self.device)
         for old, new in zip(self.brain.parameters(), newborn.parameters()):
             old.lerp_(new, SHRINK)
 
@@ -1206,6 +1245,9 @@ class Hive:
         data = torch.load(path, map_location=self.device, weights_only=True)
         if data.get("version") != SAVE_VERSION:
             raise ValueError(f"{path} comes from an older kind of hive that this version can't run")
+        size = _brain_size(data["brain"])
+        if size != self.size:
+            raise ValueError(f"{path} requires a {size} hive, got {self.size}")
         self.brain.load_state_dict(data["brain"])
         self.rounds = data["rounds"]
         self._new_optimizers()
@@ -1234,6 +1276,22 @@ class Hive:
                 w.update_weather(s)
         self.since_thought = THOUGHT_EVERY
         self.set_learning(self.learning)
+
+
+def _brain_size(weights):
+    # Infer the architecture from the GRU so original v9 saves work unchanged.
+    gates, width = weights["overmind.recall.weight_ih_l0"].shape
+    for name, (hidden, memory) in SIZES.items():
+        if (width, gates) == (hidden, 3 * memory):
+            return name
+    raise ValueError(f"Unknown Overmind dimensions {width} x {gates // 3}")
+
+
+def save_size(path):
+    data = torch.load(path, map_location="meta", weights_only=True)
+    if data.get("version") != SAVE_VERSION:
+        raise ValueError(f"{path} comes from an older kind of hive that this version can't run")
+    return _brain_size(data["brain"])
 
 
 def save_version(path):

@@ -16,6 +16,7 @@ def check_bodies(s):
         assert s.occ[s.c_y[i], s.c_x[i]] == -(i + 1)
     assert (s.occ > 0).sum() == s.u_alive.sum()
     assert (s.occ < 0).sum() == (s.c_kind > 0).sum()
+    assert w.count_critters(s, w.CAMP) <= w.MAX_COLONIES
     for i in np.flatnonzero(s.e_alive):
         assert s.egg[s.e_y[i], s.e_x[i]] == i + 1
         assert s.terrain[s.e_y[i], s.e_x[i]] == w.LAND
@@ -49,8 +50,9 @@ def test_world_stays_consistent_under_chaos():
     s, rng = w.new_world(4), np.random.default_rng(4)
     reward, done = np.zeros(w.MAX_UNITS, np.float32), np.zeros(w.MAX_UNITS, np.bool_)
     w.immigrate(s, w.STALKER, 15)
-    s.clock[w.STALKERS_ON] = s.clock[w.GUARDIANS_ON] = s.clock[w.OUTPOSTS_ON] = 1
+    s.clock[w.STALKERS_ON] = s.clock[w.GUARDIANS_ON] = s.clock[w.OUTPOSTS_ON] = s.clock[w.COLONIES_ON] = 1
     s.clock[w.TICK] = 2000
+    w._found_colony(s)
     everywhere = np.ones((w.SIZE, w.SIZE), np.bool_)
     for i in range(w.GUARDED_BLOOMS):
         w._settle_guardian(s, i)
@@ -361,6 +363,38 @@ def test_smite_ends_the_story(hive):
     check_bodies(s)
 
 
+@pytest.mark.parametrize("size", list(b.SIZES))
+def test_size_roundtrip_and_perturbation(size, tmp_path):
+    width, memory = b.SIZES[size]
+    h = Hive(103, dreams=0, size=size)
+    rates = [optimizer.param_groups[0]["lr"] for optimizer in h.optimizers]
+    assert rates == [1e-3, 1.5e-4 if size == "xl" else 3e-4]
+    assert h.brain.overmind.embed.out_features == width
+    assert h.recall.shape == h.recording.recall.shape == h.studying.recall.shape == (1, b.TOKENS, memory)
+    h.tick()
+    h._stay_young()
+    if size == "xl":
+        # Full checkpoints from the original XL experiment retain their Adam rate.
+        h.optimizers[1].param_groups[0]["lr"] = 3e-4
+    full, snapshot = tmp_path / "full.pt", tmp_path / "snapshot.pt"
+    h.save(full)
+    h.save_brain(snapshot)
+    assert b.save_size(full) == b.save_size(snapshot) == size
+    other = Hive(123, dreams=0, size=size)
+    other.load(snapshot)
+    assert [o.param_groups[0]["lr"] for o in other.optimizers] == rates
+    assert other.world.clock[w.TICK] == 0
+    assert torch.equal(other.brain.overmind.embed.weight, h.brain.overmind.embed.weight)
+    other.load(full)
+    assert other.optimizers[1].param_groups[0]["lr"] == 3e-4
+    assert torch.equal(other.recall, h.recall)
+    other.tick()
+    assert other.world.clock[w.TICK] == 2
+    if size != "standard":
+        with pytest.raises(ValueError, match="requires a"):
+            Hive(1, dreams=0).load(snapshot)
+
+
 def test_save_and_load(hive, tmp_path):
     hive.set_challenge(w.TEMPEST)
     for _ in range(150):
@@ -651,7 +685,7 @@ def test_forecasts_feed_the_next_thought(hive):
     told, wrong = hive.forecast.copy(), hive.surprise.copy()
     for _ in range(b.THOUGHT_EVERY):
         hive.tick()
-    channels = hive.view[:, b.KNOWN + 2 + 9:b.KNOWN + 2 + 13, 0, 0].cpu().numpy()
+    channels = hive.view[:, b.KNOWN + 2 + 11:b.KNOWN + 2 + 15, 0, 0].cpu().numpy()
     assert np.allclose(channels, np.concatenate([told, wrong], 1), atol=1e-4)
     assert int(hive.seer.written) == 4
 
@@ -923,3 +957,104 @@ def test_overmind_learns_custom_egg_traits(hive):
             hive._learn_one_clutch()
     after, _, _ = mean_haul()
     assert after > before + 0.08
+
+
+def test_overmind_sees_cargo_injuries_casualties_and_combat(hive):
+    """Swarm awareness: cargo, wounds, recent casualties, and combat hits all reach the Overmind."""
+    s = hive.world
+    alive = np.flatnonzero(s.u_alive & (s.u_kind == w.WORKER))
+    hive._think(hive._survey())
+    base_cargo = hive.view[0, w.CARGO_CHANNEL].sum().item()
+    base_hurt = hive.view[0, w.HURT_CHANNEL].sum().item()
+    base_cas = hive.view[0, w.CASUALTY_CHANNEL].sum().item()
+    base_com = hive.view[0, w.COMBAT_CHANNEL].sum().item()
+
+    # Fill cargo and wound living workers — Overmind must see both immediately.
+    s.u_cargo[alive] = 0.8
+    s.u_hp[alive] *= 0.2
+    hive._think(hive._survey())
+    assert hive.view[0, w.CARGO_CHANNEL].sum().item() > base_cargo + 0.5
+    assert hive.view[0, w.HURT_CHANNEL].sum().item() > base_hurt + 0.5
+
+    # Combat hit + drone casualty must light up COMBAT_CHANNEL and CASUALTY_CHANNEL.
+    u = int(alive[0])
+    uy, ux = int(s.u_y[u]), int(s.u_x[u])
+    for dy, dx in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+        if w._free(s, uy + dy, ux + dx):
+            assert w.place_wild_critter(s, w.GRAZER, uy + dy, ux + dx)
+            act(s, u, w.ATTACK)
+            break
+    reward = np.zeros(w.MAX_UNITS, np.float32)
+    done = np.zeros(w.MAX_UNITS, np.bool_)
+    w._kill_unit(s, int(alive[1]), reward, done, w.HUNTED)
+    hive._think(hive._survey())
+    assert hive.view[0, w.COMBAT_CHANNEL].sum().item() > base_com + 0.1
+    assert hive.view[0, w.CASUALTY_CHANNEL].sum().item() > base_cas + 0.1
+
+
+def test_human_colony_lifecycle_alarm_and_sack():
+    """Human colonies build gated palisades, haul food, sound alarms on attack, and spill plunder when sacked."""
+    s = empty_field(9)
+    s.food[:] = 0.8
+    cy, cx = (25, 25) if not w._near_core(s, 25, 25, 20) else (100, 100)
+    assert w.found_colony_at(s, cy, cx)
+    assert s.colonies[0, 0] == 1.0
+    # Corner palisade walls exist, while all four cardinal gates remain open land.
+    assert s.terrain[cy - 3, cx - 3] == w.WALL and s.terrain[cy + 3, cx + 3] == w.WALL
+    assert s.terrain[cy - 3, cx] == w.LAND and s.terrain[cy + 3, cx] == w.LAND
+    assert s.terrain[cy, cx - 3] == w.LAND and s.terrain[cy, cx + 3] == w.LAND
+    assert w.count_critters(s, w.CAMP) == 1
+    assert w.count_critters(s, w.SETTLER) == 3 and w.count_critters(s, w.SOLDIER) == 1
+
+    # Settlers harvest food and grow the camp economy (stockpile + newly trained humans).
+    start_store = float(s.colonies[0, 3])
+    actions = np.zeros(w.MAX_UNITS, np.int64)
+    signals = np.zeros(w.MAX_UNITS, np.int64)
+    reward, done = np.zeros(w.MAX_UNITS, np.float32), np.zeros(w.MAX_UNITS, np.bool_)
+    for _ in range(180):
+        w.step(s, actions, signals, reward, done)
+    trained_value = ((w.count_critters(s, w.SETTLER) - 3) * w.COLONY_SETTLER_COST
+                     + (w.count_critters(s, w.SOLDIER) - 1) * w.COLONY_SOLDIER_COST)
+    assert s.colonies[0, 3] + trained_value > start_store + 0.5
+
+    # Attacking the camp triggers the alarm, spills chip meat, and sacking collapses the palisade & bursts plunder.
+    for yy in range(cy - 2, cy + 3):
+        for xx in range(cx - 2, cx + 3):
+            if (yy, xx) != (cy, cx) and s.occ[yy, xx] < 0:
+                s.c_kind[-s.occ[yy, xx] - 1] = w.NONE
+                s.occ[yy, xx] = 0
+    assert w.seed_drone(s, cy - 1, cx, w.FIGHTER)
+    f = int(s.occ[cy - 1, cx] - 1)
+    s.u_traits[f, w.T_BITE] = 1.0
+    camp_id = int(-s.occ[cy, cx] - 1)
+    s.colonies[0, 3] = 8.0
+    s.meat[:] = 0
+    r_hit = act(s, f, w.ATTACK)
+    assert r_hit > 0
+    assert s.colonies[0, 4] == w.COLONY_ALARM_TICKS
+    assert s.meat[cy - 1:cy + 2, cx - 1:cx + 2].sum() > 0
+
+    s.c_hp[camp_id] = 0.2
+    r_sack = act(s, f, w.ATTACK)
+    assert r_sack >= w.REWARD_KILL[w.CAMP]
+    assert s.counters[w.CAMPS_SACKED] == 1
+    assert s.colonies[0, 0] == 0
+    assert s.terrain[cy - 3, cx - 3] == w.LAND and s.terrain[cy + 3, cx + 3] == w.LAND
+    assert s.meat[cy - 1:cy + 2, cx - 1:cx + 2].sum() > 10.0
+    check_bodies(s)
+
+
+def test_gru_guardrail_bounds_recurrent_spectral_norm():
+    """XL uses decoupled weight decay on GRU recall weights and caps W_hh spectral norm below runaway."""
+    h = Hive(11, dreams=0, size="xl")
+    groups = h.optimizers[1].param_groups
+    assert len(groups) == 2 and groups[1]["weight_decay"] == b.RECALL_WEIGHT_DECAY
+    whh = h.brain.overmind.recall.weight_hh_l0
+    H = whh.shape[1]
+    with torch.no_grad():
+        whh.mul_(4.0)
+    assert float(torch.linalg.matrix_norm(whh[2 * H:].detach().float(), 2)) > 3.5
+    h._stabilize_recall()
+    assert float(torch.linalg.matrix_norm(whh[2 * H:].detach().float(), 2)) <= b.RECALL_N_CAP + 1e-4
+    assert float(torch.linalg.matrix_norm(whh[:H].detach().float(), 2)) <= b.RECALL_GATE_CAP + 1e-4
+    assert float(torch.linalg.matrix_norm(whh[H:2 * H].detach().float(), 2)) <= b.RECALL_GATE_CAP + 1e-4

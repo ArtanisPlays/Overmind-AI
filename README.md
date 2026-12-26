@@ -15,6 +15,7 @@ Double-click `run.bat`, or:
 uv run main.py                     continue the saved world, or begin a new one
 uv run main.py --new --seed 7      begin a new world (the old save is kept as a backup)
 uv run main.py --brain FILE        drop an old brain snapshot into the current world
+uv run main.py --size xl           start or continue the biggest Overmind
 uv run main.py --headless 20000    live 20,000 ticks without a window, then save
 ```
 
@@ -24,6 +25,60 @@ every 50,000 ticks. Everything lands in `saves/`.
 A save from the older hive, whose drones split in two instead of hatching, can't be
 continued. The launcher keeps it as `splitting_hive_*.pt` and starts a new world. To
 revisit it, run `git checkout v1-splitting-hive` and rename that file to `latest.pt`.
+
+## Try a bigger Overmind
+
+Each size has its own live save, backups and snapshots. The drones, rules, attention
+heads and number of thinking passes stay the same. New XL hives use a smaller
+Overmind learning rate of `0.00015`. Standard and large use `0.0003`. The drone
+learning rate stays at `0.001` for all three sizes.
+
+| `--size` | Transformer width | Regional memory | Live save |
+|---|---:|---:|---|
+| `standard` (default) | 256 | 128 | `saves/latest.pt` |
+| `large` | 384 | 192 | `saves/large/latest.pt` |
+| `xl` | 512 | 256 | `saves/xl/latest.pt` |
+
+Use `uv run main.py --size xl --new --seed 501 --headless 30000` to train a fresh XL
+hive for 30,000 ticks. Run `uv run main.py --size xl` afterward to watch it continue.
+The launcher infers the size of a file given to `--brain`. A full checkpoint restores
+its saved worlds and optimizer settings, including the original learning rate.
+A brain-only snapshot keeps the current worlds and starts fresh optimizers at
+the rates above.
+
+### Compare checkpoints
+
+```
+uv run evaluate.py saves/latest.pt saves/xl/latest.pt
+```
+
+Each checkpoint plays one year on the same ten new migration islands, with learning
+and sparring disabled. Normal emergency eggs remain available. The evaluator loads
+learned weights, including the Seer when available, and starts with fresh memory.
+It prints one JSON record per checkpoint without changing any saves. Use
+`--ticks 1000 --islands 101 102 --seed 7` for a shorter run. The seed controls
+action sampling. Island numbers control the maps and world simulation.
+
+Compare population alongside emergency eggs (`spores`), purchased eggs, deaths
+and kills. The `gathered` and `meat` amounts count cargo picked up, including loads
+lost on the way home. `deliveries` counts drop-offs. Mean traits are weighted by
+eggs actually laid and follow Bite, Shell, Haul, Sight order. `egg_spend` counts
+food withdrawn when laying, excluding later upkeep. `below_worker_cost` is the
+fraction of thoughts when stores were too low to offer even a worker egg at
+home under the initial affordability check. Try multiple training seeds before
+attributing a difference to size.
+
+To test how strongly a policy depends on previously explored terrain, run the
+same evaluation again with `--reveal-at-start`. This control gives the hive a
+single map preview before its first thought. Visibility then works as usual.
+Use the ordinary run to judge performance on unfamiliar islands.
+
+`regional_saturation_96` and `regional_saturation_final` measure the fraction of
+regional memory values with absolute value above 0.95 after 96 ticks and at the
+end of the run. They include unseen regions and exclude the whole-hive token.
+`candidate_spectral_radius` is the largest absolute eigenvalue of the GRU's
+candidate recurrent matrix. The gates also affect how memory evolves, so
+interpret this number alongside saturation and behavior.
 
 ## Give the Overmind a challenge
 

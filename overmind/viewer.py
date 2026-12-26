@@ -22,12 +22,13 @@ PANEL_BG, BUTTON, BUTTON_ON = (19, 23, 33), (34, 41, 56), (90, 71, 162)
 HIVE, GRAZER, STALKER = (204, 165, 255), (245, 205, 110), (255, 92, 92)
 
 TOOLS = ["Look", "Food", "Wall", "Water", "Erase", "Grazer", "Stalker", "Smite",
-         "Spore", "Trail R", "Trail G", "Trail B"]
+         "Spore", "Trail R", "Trail G", "Trail B", "Camp"]
 OVERLAYS = ["Terrain", "Trails", "Calls", "Memory", "Impact", "Brood"]
 CALLS, IMPACT, BROOD = 2, 4, 5
 
 MINT, GOLD = (96, 228, 192), (255, 202, 117)
 FIGHTER, GUARDIAN, BEHEMOTH = (255, 138, 196), (255, 120, 48), (214, 226, 240)
+SETTLER, SOLDIER, HUMAN_CAMP = (102, 206, 255), (255, 146, 92), (242, 182, 72)
 STRAINS = [(130, 200, 255), (150, 240, 140)]  # Harvester/Hunter, Scout/Brute
 MORPH_COLORS = [(130, 200, 255), (150, 240, 140), (255, 138, 196), (255, 178, 92)]  # Harvester, Scout, Hunter, Brute
 DRONE = ["..##..", ".####.", "##..##", "######", ".####.", ".#..#."]
@@ -38,17 +39,20 @@ SPRITES = {
     "fighter egg": ((255, 160, 205), EGG),
     "outpost egg": (MINT, EGG),
     "outpost": (MINT, ["..##..", ".#..#.", "#.##.#", "#.##.#", ".####.", "##..##"]),
+    "camp": (HUMAN_CAMP, ["#.##.#", "######", "#.oo.#", "#.oo.#", "######", "##..##"]),
     "worker": (HIVE, DRONE),
     "hauler": (HIVE, ["..oo..", ".oooo.", "##oo##", "######", ".####.", ".#..#."]),
     "fighter": (FIGHTER, ["#.##.#", "######", "##..##", ".####.", "######", "#.##.#"]),
     "grazer": (GRAZER, ["......", ".###.#", "######", "#####.", "#..#..", "#..#.."]),
     "stalker": (STALKER, ["#....#", "##..##", "######", "#.##.#", ".####.", ".#..#."]),
     "guardian": (GUARDIAN, ["##..##", "######", "#.##.#", "######", "######", "#.##.#"]),
+    "settler": (SETTLER, ["..##..", "..##..", ".####.", "..##..", ".#..#.", ".#..#."]),
+    "soldier": (SOLDIER, ["..##..", ".####.", "######", ".####.", ".#..#.", "##..##"]),
     "calf": (BEHEMOTH, ["......", "#....#", "######", ".####.", "######", ".#..#."]),
     "behemoth": (BEHEMOTH, ["#....#", "######", "#.##.#", "######", "######", "##..##"]),
     "overmind": ((226, 190, 255), [".####.", "##.###", "#.##.#", "###.##", ".####.", "#.##.#"]),
 }
-BIG = {"outpost": 2, "guardian": 2, "behemoth": 3, "overmind": 4}  # drawn larger than their one tile
+BIG = {"outpost": 2, "camp": 3, "guardian": 2, "behemoth": 3, "overmind": 4}  # drawn larger than their one tile
 FORETOLD = (104, 88, 140)  # what the Overmind expects, behind what happens
 BROOD_COLORS = np.array([HIVE, FIGHTER, MINT], float)
 
@@ -159,7 +163,8 @@ class Viewer:
             self.history.append((*self.census(), int(self.hive.outlook[0])))
         for k, news in ((w.STALKERS_ON, "Stalkers have found the hive"),
                         (w.OUTPOSTS_ON, "The hive is big enough for outposts"),
-                        (w.GUARDIANS_ON, "Guardians now hold the richest blooms")):
+                        (w.GUARDIANS_ON, "Guardians now hold the richest blooms"),
+                        (w.COLONIES_ON, "Human settlers have founded a camp")):
             if s.clock[k] and not self.unlocked[k]:
                 self.unlocked[k] = 1
                 self.say(news, 6)
@@ -215,7 +220,7 @@ class Viewer:
 
     def select_tool(self, k):
         self.tool, self.watch, self.painting = k, 0, False
-        if k >= 9:
+        if 9 <= k <= 11:
             self.overlay = 1
 
     def set_speed(self, k):
@@ -332,10 +337,15 @@ class Viewer:
         elif k == 8:
             if not w.seed_drone(s, y, x):
                 self.say("A drone needs open land and a free drone slot")
-        elif k >= 9:
+        elif 9 <= k <= 11:
             r = self.radii[k]
             yy, xx = np.ogrid[:w.SIZE, :w.SIZE]
             s.pher[k - 9, (yy - y)**2 + (xx - x)**2 <= r*r] = 1
+        elif k == 12:
+            if w.found_colony_at(s, y, x):
+                s.clock[w.COLONIES_ON] = 1
+            else:
+                self.say("A human camp needs open land away from the Overmind (max 3)")
         else:
             w.paint(s, y, x, self.radii[k], k - 1)
         self.frame = Frame.capture(s, False)
@@ -625,7 +635,27 @@ class Viewer:
             return lines
         if o < 0:
             j = -o - 1
-            name = w.CRITTER_NAMES[s.c_kind[j]]
+            ck = int(s.c_kind[j])
+            name = w.CRITTER_NAMES[ck]
+            if ck == w.CAMP:
+                c = int(s.c_home[j])
+                store = s.colonies[c, 3] if 0 <= c < w.MAX_COLONIES else 0.0
+                alarm = int(s.colonies[c, 4]) if 0 <= c < w.MAX_COLONIES else 0
+                return [
+                    f"{name} {c + 1}",
+                    f"Health {s.c_hp[j]:.1f}/{w.CRITTER_HP[w.CAMP]:.0f}    Stockpile {store:.1f}",
+                    f"Status   {'ALARM (' + str(alarm) + 't)' if alarm > 0 else 'Quiet'}",
+                ]
+            if ck in (w.SETTLER, w.SOLDIER):
+                c = int(s.c_home[j])
+                camp_ok = 0 <= c < w.MAX_COLONIES and s.colonies[c, 0] > 0
+                role = (f"Carrying {s.c_energy[j]:.2f}/{w.SETTLER_CARGO:.1f}" if ck == w.SETTLER
+                        else ("Raiding" if camp_ok and s.c_bold[j] > 0.65 and s.colonies[c, 3] >= w.COLONY_RAID_STORE
+                              else "Alarm" if camp_ok and s.colonies[c, 4] > 0 else "Patrol"))
+                return [
+                    f"{name} {-o}   /   Camp {c + 1}",
+                    f"Health {s.c_hp[j]:.2f}/{w.CRITTER_HP[ck]:.1f}    {role}",
+                ]
             return [
                 f"{name} {-o}",
                 f"Energy {s.c_energy[j]:.2f}    Health {s.c_hp[j]:.2f}",
@@ -702,10 +732,17 @@ class Viewer:
         self.draw_graph(pygame.Rect(x, y, width, chart))
         y += chart + 6
         c = s.counters
+        humans = len(self.frame.bodies["settler"][0]) + len(self.frame.bodies["soldier"][0])
+        camps = len(self.frame.bodies["camp"][0])
         self.text(f"Hatched {c[w.HATCHED]:,}    Starved {c[w.STARVED]:,}    Hunted {c[w.HUNTED]:,}", (x, y), self.small, DIM)
-        self.text(f"Kills  {c[w.KILLED_GRAZERS]:,} grazers  {c[w.KILLED_STALKERS]:,} stalkers  "
-                  f"{c[w.KILLED_GUARDIANS]:,} guards  {c[w.KILLED_BEHEMOTHS]:,} behemoths", (x, y + 18), self.small, DIM)
-        y += 44
+        self.text(f"Kills  {c[w.KILLED_GRAZERS]:,}g  {c[w.KILLED_STALKERS]:,}s  "
+                  f"{c[w.KILLED_BEHEMOTHS]:,}b  {c[w.KILLED_SETTLERS] + c[w.KILLED_SOLDIERS]:,}h  {c[w.CAMPS_SACKED]:,} camps",
+                  (x, y + 18), self.small, DIM)
+        if camps or humans:
+            self.text(f"Humans   {camps} camps   {humans} alive", (x, y + 36), self.small, HUMAN_CAMP)
+            y += 60
+        else:
+            y += 44
         y = self.draw_brood(x, y, width)
         y = self.button_row(x, y, ["Play" if self.paused else "Pause"] + [n for n, _ in SPEEDS],
                             lambda k: self.paused if k == 0 else not self.paused and self.speed == k - 1,

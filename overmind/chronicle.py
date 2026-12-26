@@ -66,7 +66,8 @@ def bodies(s):
     for name, mask in (("worker", drones & ~fighter & ~hauling), ("hauler", drones & ~fighter & hauling),
                        ("fighter", drones & fighter)):
         out[name] = s.u_y[mask], s.u_x[mask]
-    for name, kind in (("grazer", w.GRAZER), ("stalker", w.STALKER), ("guardian", w.GUARDIAN),
+    for name, kind in (("camp", w.CAMP), ("grazer", w.GRAZER), ("stalker", w.STALKER), ("guardian", w.GUARDIAN),
+                       ("settler", w.SETTLER), ("soldier", w.SOLDIER),
                        ("calf", w.BEHEMOTH), ("behemoth", w.BEHEMOTH)):
         mask = critters == kind
         if kind == w.BEHEMOTH:
@@ -123,6 +124,8 @@ class Clip:
 def describe(event):
     kind, actor, target, _, _, _, _, killed = event
     if kind == w.HIT:
+        if killed == w.CAMP:
+            return f"Drone {actor} sacked a human camp"
         if killed:
             return f"Drone {actor} killed a {w.CRITTER_NAMES[killed].lower()}"
         return f"Drone {actor} hit a critter"
@@ -162,12 +165,12 @@ class Chronicle:
             if kind == w.LIGHTNING or (kind in (w.BITE_DRONE, w.BITE_GRAZER) and not killed):
                 continue
             key = kind, killed
-            gap = 0 if kind == w.HIT and killed in (w.GUARDIAN, w.BEHEMOTH) else 36 if kind == w.HIT else 120
+            gap = 0 if kind == w.HIT and killed in (w.GUARDIAN, w.BEHEMOTH, w.CAMP) else 36 if kind == w.HIT else 120
             if frame.tick - self.last.get(key, -gap) < gap:
                 continue
             priority = {w.OUTPOST_LOST: 9, w.FOUNDED: 8, w.HIT: 6, w.EGG_EATEN: 5, w.BITE_DRONE: 4,
                         w.BITE_GRAZER: 3, w.HATCH: 2}.get(kind, 0) + (
-                            4 if kind == w.HIT and killed in (w.GUARDIAN, w.BEHEMOTH) else 0)
+                            4 if kind == w.HIT and killed in (w.GUARDIAN, w.BEHEMOTH, w.CAMP) else 0)
             if best is None or priority > best[0]:
                 best = priority, key, event
         if best is not None:

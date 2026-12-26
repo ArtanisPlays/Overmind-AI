@@ -3,6 +3,7 @@
     uv run main.py                     continue the saved world, or begin a new one
     uv run main.py --new --seed 7      begin a new world (the old save is kept as a backup)
     uv run main.py --brain FILE        drop an old brain snapshot into the current world
+    uv run main.py --size xl           continue or start an independent 5M-parameter hive
     uv run main.py --headless 20000    live 20,000 ticks without a window, then save
 """
 
@@ -18,25 +19,40 @@ def main():
     parser.add_argument("--new", action="store_true")
     parser.add_argument("--seed", type=int, default=None)
     parser.add_argument("--brain", type=Path)
+    parser.add_argument("--size", choices=("standard", "large", "xl"),
+                        help="Overmind size (inferred from --brain, otherwise standard)")
     parser.add_argument("--headless", type=int, metavar="TICKS")
     args = parser.parse_args()
 
     print("Waking the hive (the first start after a rules change compiles for up to a minute)...", flush=True)
-    from overmind.brain import SAVE_VERSION, Hive, save_version
+    from overmind.brain import SAVE_VERSION, Hive, save_size, save_version
 
-    latest = SAVES / "latest.pt"
+    size = args.size or "standard"
+    if args.brain:
+        try:
+            size = save_size(args.brain)
+        except (OSError, ValueError) as exc:
+            parser.error(str(exc))
+        if args.size and args.size != size:
+            parser.error(f"{args.brain} requires --size {size}")
+    save_dir = SAVES if size == "standard" else SAVES / size
+    latest = save_dir / "latest.pt"
     seed = args.seed if args.seed is not None else int(time.time()) % 100_000
-    hive = Hive(seed)
+    hive = Hive(seed, size=size)
+    params = sum(p.numel() for p in hive.brain.overmind.parameters())
+    print(f"Overmind {size} ({params:,} parameters) · saves in {save_dir}")
     outdated = latest.exists() and save_version(latest) != SAVE_VERSION
     if latest.exists() and (args.new or outdated):
         version = save_version(latest)
         name = {1: "splitting_hive", SAVE_VERSION: "world"}.get(version, f"hive_v{version}")
-        backup = SAVES / f"{name}_{time.strftime('%Y%m%d_%H%M%S')}.pt"
+        backup = save_dir / f"{name}_{time.strftime('%Y%m%d_%H%M%S')}.pt"
+        if args.brain and args.brain.resolve() == latest.resolve():
+            args.brain = backup
         latest.rename(backup)
         print(f"Previous world kept as {backup.name}")
         if outdated:
             print("It comes from an older kind of hive that can't run here, so a new one begins.")
-        tag = {1: "v1-splitting-hive", 4: "v2-smart-drones", 5: "3af6854", 6: "9309554", 7: "1afb1ff", 8: "bcbc18f"}.get(version)
+        tag = {1: "v1-splitting-hive", 4: "v2-smart-drones", 5: "3af6854", 6: "9309554", 7: "1afb1ff", 8: "bcbc18f", 9: "e24d7d5"}.get(version)
         if tag and outdated:
             print(f"To revisit it: git checkout {tag}, then rename the file back to latest.pt")
     elif latest.exists():
@@ -57,7 +73,7 @@ def main():
     else:
         from overmind.viewer import Viewer
 
-        Viewer(hive, SAVES).run()
+        Viewer(hive, save_dir).run()
 
 
 if __name__ == "__main__":

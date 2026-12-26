@@ -154,3 +154,22 @@ def test_calls_can_be_shown_one_strain_at_a_time(viewer):
         seen.append(v.strain)
         v.draw()
     assert seen == [*range(w.STRAINS + 1), 0]
+
+
+def test_human_colony_draws_inspects_and_camp_tool(viewer):
+    v = viewer
+    s = v.hive.world
+    cy, cx = (25, 25) if not w._near_core(s, 25, 25, 20) else (100, 100)
+    s.terrain[cy - 4:cy + 5, cx - 4:cx + 5] = w.LAND
+    s.occ[cy - 4:cy + 5, cx - 4:cx + 5] = 0
+    v.select_tool(12)  # Camp tool
+    v.use_tool_once(cy, cx)
+    assert s.clock[w.COLONIES_ON] == 1 and w.count_critters(s, w.CAMP) == 1
+    v.advance()
+    assert all(len(v.frame.bodies[name][0]) for name in ("camp", "settler", "soldier"))
+    v.draw()
+    camp_card = v.inspect(cy, cx)
+    assert camp_card and "Stockpile" in camp_card[1]
+    sy, sx = int(v.frame.bodies["settler"][0][0]), int(v.frame.bodies["settler"][1][0])
+    gy, gx = int(v.frame.bodies["soldier"][0][0]), int(v.frame.bodies["soldier"][1][0])
+    assert v.inspect(sy, sx) and v.inspect(gy, gx)

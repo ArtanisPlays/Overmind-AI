@@ -74,7 +74,7 @@ OUTPOST_HIVE_SIZE = 80
 LEDGER = 4096
 JUDGE_TICKS = 500  # how much of a drone's life counts
 LIFE_VALUE = 1.0  # living through all of it repays a worker's egg
-KILL_VALUE = (0.0, 0.5, 3.5, 8.0, 6.5)  # nothing, grazer, stalker, guardian, behemoth
+KILL_VALUE = (0.0, 0.5, 3.5, 8.0, 6.5, 1.6, 2.4, 5.0)  # none, grazer, stalker, guardian, behemoth, settler, soldier, camp
 OUTPOST_SHARE = 0.25  # an outpost's part of the food dropped off there
 # Fighters protect everyone, which their own clutch would never show. So each tick a hungry
 # stalker is turned away only because of a fighter, that fighter earns this. It is about
@@ -93,7 +93,7 @@ REWARD_HOMEWARD = 0.03  # per tile closer to a nest, times cargo; walking away c
 NUDGE_GATHER, NUDGE_HOMEWARD = 0.7, 0.05  # on top of the above, at first
 NUDGE_FADES = (10_000, 30_000)  # ticks between which that praise fades to nothing
 REWARD_DAMAGE = 0.15  # modest hit reward: solo suicide into a behemoth loses net reward
-REWARD_KILL = (0.0, 0.5, 1.5, 3.0, 2.5)  # big kill payoff (shared with packmates) for finishing prey
+REWARD_KILL = (0.0, 0.5, 1.5, 3.0, 2.5, 1.8, 2.6, 5.0)  # big kill payoff (shared with packmates) for finishing prey
 REWARD_GUARD = 0.01  # the same moment, as the fighter feels it
 REWARD_DEATH = -1.0
 REWARD_SHARING = 0.4  # how much of a unit's reward is its neighbours' average
@@ -119,17 +119,46 @@ CLASSIC, MIGRATION, TEMPEST = range(3)
 CHALLENGES = ("Classic", "Migration", "Tempest")
 STORM_COST = 0.010
 
-# --- pheromones ------------------------------------------------------------
+# --- pheromones & battlefields ---------------------------------------------
 PHER_DEPOSIT = 0.5
 PHER_DECAY = 0.985
 PHER_SPREAD = 0.06
+CASUALTY_DECAY = 0.985  # fading death-scent trail (~45-tick half-life)
+COMBAT_DECAY = 0.97  # fading combat/kill flash (~23-tick half-life)
 
-# --- critters --------------------------------------------------------------
-NONE, GRAZER, STALKER, GUARDIAN, BEHEMOTH = range(5)
-CRITTER_NAMES = ("", "Grazer", "Stalker", "Guardian", "Behemoth")
-CRITTER_SIZE = (0.0, 0.3, 0.6, 1.0, 0.8)
-CRITTER_HP = (0.0, 0.6, 1.0, 6.0, 8.0)
-CRITTER_MEAT = (0.0, 1.8, 2.5, 7.0, 18.0)
+# --- critters & rival human colonies ---------------------------------------
+NONE, GRAZER, STALKER, GUARDIAN, BEHEMOTH, SETTLER, SOLDIER, CAMP = range(8)
+CRITTER_NAMES = ("", "Grazer", "Stalker", "Guardian", "Behemoth", "Settler", "Soldier", "Human camp")
+CRITTER_SIZE = (0.0, 0.3, 0.6, 1.0, 0.8, 0.45, 0.65, 1.0)
+CRITTER_HP = (0.0, 0.6, 1.0, 6.0, 8.0, 1.8, 3.6, 18.0)
+CRITTER_MEAT = (0.0, 1.8, 2.5, 7.0, 18.0, 3.5, 5.5, 12.0)
+
+# Scripted human colonies: patterned gatherers, alarm-driven guards, gated palisades, and lootable stockpiles.
+MAX_COLONIES = 3
+COLONY_HIVE_SIZE = 75
+COLONY_DELIVERIES = 300
+COLONY_PATIENCE = 600
+COLONY_DISTANCE = 24
+COLONY_SPACING = 26
+COLONY_DRILL_DISTANCE, COLONY_DRILL_REACH = 12, 24
+COLONY_START_STORE = 3.0
+COLONY_STORE_CAP = 20.0
+COLONY_PLUNDER_SCALE = 2.0  # extra meat/plunder burst per unit of human stockpile on sack
+COLONY_SETTLER_COST = 2.0
+COLONY_SOLDIER_COST = 3.0
+COLONY_EXPAND_COST = 11.0
+COLONY_MAX_SETTLERS = 5
+COLONY_MAX_SOLDIERS = 4
+COLONY_RAID_STORE = 6.5
+COLONY_ALARM_TICKS = 160
+COLONY_RETURN_TICKS = 2000
+SETTLER_CARGO = 0.6
+SETTLER_BITE = 0.12
+SETTLER_REACH = 18
+SOLDIER_DAMAGE = 0.45
+SOLDIER_HIT_CHANCE = 0.65
+SOLDIER_LEASH = 14
+SOLDIER_VISION = 7
 MAX_GRAZERS = 100
 MAX_STALKERS = 18
 MUTATION = 0.08
@@ -179,14 +208,15 @@ STALKER_PATIENCE = 1000  # ...for this many ticks
 RETURN_TICKS = 2500  # an extinct species wanders back in after this long
 
 # --- clock slots -----------------------------------------------------------
-TICK, DROUGHT_UNTIL, STABLE, STALKERS_ON, NO_GRAZERS, NO_STALKERS, GUARDIANS_ON, OUTPOSTS_ON = range(8)
+TICK, DROUGHT_UNTIL, STABLE, STALKERS_ON, NO_GRAZERS, NO_STALKERS, GUARDIANS_ON, OUTPOSTS_ON, COLONIES_ON, NO_COLONIES = range(10)
 # --- counters ---------------------------------------------------------------
 (HATCHED, STARVED, HUNTED, SPORES, KILLED_GRAZERS, KILLED_STALKERS, SMITTEN, KILLED_GUARDIANS,
  LAID_WORKERS, LAID_FIGHTERS, LAID_OUTPOSTS, EGGS_EATEN, FOUNDED_OUTPOSTS, LOST_OUTPOSTS, DELIVERIES,
- KILLED_BEHEMOTHS) = range(16)
+ KILLED_BEHEMOTHS, KILLED_SETTLERS, KILLED_SOLDIERS, CAMPS_SACKED) = range(19)
 COUNTER_NAMES = ["hatched", "starved", "hunted", "spores", "grazers killed", "stalkers killed", "smitten",
                  "guardians killed", "workers laid", "fighters laid", "outposts laid", "eggs eaten",
-                 "outposts founded", "outposts lost", "deliveries", "behemoths killed"]
+                 "outposts founded", "outposts lost", "deliveries", "behemoths killed",
+                 "settlers killed", "soldiers killed", "camps sacked"]
 
 # Observed outcomes for the viewer. Positive actor IDs are drones, negative IDs
 # are critters, just like occ. No policy inputs or rewards depend on this log.
@@ -197,7 +227,12 @@ EGG_CHANNEL, NEST_CHANNEL, FIGHTER_CHANNEL = 9 + PHEROMONES, 10 + PHEROMONES, 11
 FLESH_CHANNEL = 12 + PHEROMONES  # how much meat is on a living critter
 STRAIN_CHANNEL = 13 + PHEROMONES  # the first of one per squad: where its drones are
 SIGHT_CHANNEL = STRAIN_CHANNEL + STRAINS  # each drone's Sight trait, driving Overmind vision range
-N_CHANNELS = SIGHT_CHANNEL + 1
+CARGO_CHANNEL = SIGHT_CHANNEL + 1  # cargo carried by workers (lets Overmind see loaded haulers)
+HURT_CHANNEL = SIGHT_CHANNEL + 2  # wounded or starving drones
+CASUALTY_CHANNEL = SIGHT_CHANNEL + 3  # fading death-scent where drones recently fell
+COMBAT_CHANNEL = SIGHT_CHANNEL + 4  # fading flash where drones landed hits or kills
+COLONY_CHANNEL = SIGHT_CHANNEL + 5  # human camps / stockpiles
+N_CHANNELS = COLONY_CHANNEL + 1
 
 # What a drone feels: its body, the ground under it and on four sides, trails, home if near, packmates, and own traits.
 NEST_SMELL = 12  # tiles from which a nest can be smelled
@@ -268,6 +303,9 @@ class State(NamedTuple):
     ledger: np.ndarray  # per laying decision: value gained, food spent
     blooms: np.ndarray  # y, x, dy, dx, age, lifetime
     herds: np.ndarray  # y, x, where it is heading (y, x), ticks since it was last a herd
+    colonies: np.ndarray  # per human colony: alive, y, x, store, alarm_ticks, alarm_y, alarm_x
+    casualties: np.ndarray  # fading death-scent map where drones fell
+    combat: np.ndarray  # fading combat/kill flash map
     gathered: np.ndarray  # all the plants and meat ever picked up, in stored food
     drill: np.ndarray  # free fighters kept up in a sparring dream; 0 in the real world
     events: np.ndarray
@@ -369,7 +407,7 @@ def new_world(seed=0):
         pher=np.zeros((PHEROMONES, SIZE, SIZE), np.float32),
         occ=np.zeros((SIZE, SIZE), np.int32),
         core=core,
-        clock=np.zeros(8, np.int64),
+        clock=np.zeros(10, np.int64),
         counters=np.zeros(len(COUNTER_NAMES), np.int64),
         u_alive=units(np.bool_),
         u_y=units(np.int64),
@@ -413,6 +451,9 @@ def new_world(seed=0):
         ledger=np.zeros((LEDGER, 2), np.float64),
         blooms=np.zeros((N_BLOOMS, 6), np.float64),
         herds=np.zeros((HERDS, 5), np.float64),
+        colonies=np.zeros((MAX_COLONIES, 7), np.float64),
+        casualties=np.zeros((SIZE, SIZE), np.float32),
+        combat=np.zeros((SIZE, SIZE), np.float32),
         gathered=np.zeros(2, np.float64),
         drill=np.zeros(1, np.int64),
         # At most one action and one death per drone, plus critter actions,
@@ -687,7 +728,7 @@ def place_critter(s, kind, y, x, speed, vision, bold, energy):
             s.c_y[i], s.c_x[i] = y, x
             s.c_energy[i] = energy
             s.c_hp[i] = CRITTER_HP[kind]
-            s.c_speed[i] = min(1.8, max(0.4, speed))
+            s.c_speed[i] = 0.0 if kind == CAMP else min(1.8, max(0.4, speed))
             s.c_vision[i] = min(12.0, max(2.0, vision))
             s.c_bold[i] = min(1.0, max(0.0, bold))
             s.c_acc[i] = 0
@@ -707,6 +748,12 @@ def place_wild_critter(s, kind, y, x):
         return place_critter(s, kind, y, x, 0.6, 6.0, 1.0, 1.0)
     if kind == BEHEMOTH:
         return place_critter(s, kind, y, x, 0.5, 2.0, 1.0, 1.0)
+    if kind == SETTLER:
+        return place_critter(s, kind, y, x, 0.85, 6.0, 0.25, 0.0)
+    if kind == SOLDIER:
+        return place_critter(s, kind, y, x, 1.0, float(SOLDIER_VISION), 0.35 + 0.45 * np.random.random(), 1.0)
+    if kind == CAMP:
+        return place_critter(s, kind, y, x, 0.0, 6.0, 0.0, 1.0)
     return place_critter(s, kind, y, x, np.random.normal(1.0, 0.08), np.random.normal(8.0, 0.8),
                          np.random.random() * 0.6, 0.9)
 
@@ -982,21 +1029,52 @@ def _bulk(s, i):
 
 
 @njit(cache=True)
+def _palisade(s, cy, cx, build):
+    """Build or clear a 4-gated corner palisade (radius 3) around a human camp."""
+    for dy in range(-3, 4):
+        for dx in range(-3, 4):
+            if max(abs(dy), abs(dx)) != 3 or min(abs(dy), abs(dx)) < 2:
+                continue  # leave 3-tile-wide gates on N/S/E/W
+            yy, xx = cy + dy, cx + dx
+            if not _inside(yy, xx):
+                continue
+            if build:
+                if _free(s, yy, xx) and s.egg[yy, xx] == 0 and not _on_node(s, yy, xx):
+                    s.terrain[yy, xx] = WALL
+                    s.food[yy, xx] = 0
+                    s.meat[yy, xx] = 0
+            elif s.terrain[yy, xx] == WALL:
+                s.terrain[yy, xx] = LAND
+                s.fertility[yy, xx] = max(s.fertility[yy, xx], 0.25)
+
+
+@njit(cache=True)
 def kill_critter(s, i):
-    s.occ[s.c_y[i], s.c_x[i]] = 0
-    _drop_meat(s, s.c_y[i], s.c_x[i], CRITTER_MEAT[s.c_kind[i]] * _bulk(s, i))
+    kind, y, x = s.c_kind[i], s.c_y[i], s.c_x[i]
+    s.occ[y, x] = 0
+    drop = CRITTER_MEAT[kind] * _bulk(s, i)
+    if kind == CAMP:
+        c = s.c_home[i]
+        if 0 <= c < MAX_COLONIES and s.colonies[c, 0] > 0:
+            drop += s.colonies[c, 3] * COLONY_PLUNDER_SCALE
+            _palisade(s, int(s.colonies[c, 1]), int(s.colonies[c, 2]), False)
+            s.colonies[c, 0] = 0
+            s.colonies[c, 3] = 0
+            s.colonies[c, 4] = 0
+    _drop_meat(s, y, x, drop)
     s.c_kind[i] = NONE
 
 
 @njit(cache=True)
 def _kill_unit(s, i, reward, done, counter):
+    y, x = s.u_y[i], s.u_x[i]
     if counter != HUNTED:
-        y, x = s.u_y[i], s.u_x[i]
         _event(s, FAMINE if counter == STARVED else LIGHTNING, 0, i + 1, y, x, y, x, 1)
+    s.casualties[y, x] = min(1.0, s.casualties[y, x] + (1.0 if counter == HUNTED else 0.45))
     s.u_alive[i] = False
-    s.occ[s.u_y[i], s.u_x[i]] = 0
+    s.occ[y, x] = 0
     # Whatever it carried spills where it fell.
-    s.food[s.u_y[i], s.u_x[i]] = min(1.0, s.food[s.u_y[i], s.u_x[i]] + s.u_cargo[i])
+    s.food[y, x] = min(1.0, s.food[y, x] + s.u_cargo[i])
     s.u_cargo[i] = 0
     reward[i] += REWARD_DEATH
     done[i] = True
@@ -1066,16 +1144,28 @@ def _unit_act(s, i, action, signal, reward):
                     target, weakest = j, s.c_hp[j]
         if target >= 0:
             prey = s.c_kind[target]
+            ty, tx = s.c_y[target], s.c_x[target]
             damage = min(trait_damage(kind, bite), s.c_hp[target])
             s.c_hp[target] -= damage
             killed = s.c_hp[target] <= 1e-6
             reward[i] += REWARD_DAMAGE * damage + (REWARD_KILL[prey] * _bulk(s, target) if killed else 0.0)
+            s.combat[ty, tx] = min(1.0, s.combat[ty, tx] + (1.0 if killed else 0.5))
             if s.u_age[i] <= JUDGE_TICKS:
                 _credit(s, s.u_brood[i], KILL_VALUE[prey] * damage / CRITTER_HP[prey])
-            _event(s, HIT, i + 1, -target - 1, y, x, s.c_y[target], s.c_x[target], prey if killed else 0)
+            if prey == SETTLER or prey == SOLDIER or prey == CAMP:
+                c = s.c_home[target]
+                if 0 <= c < MAX_COLONIES and s.colonies[c, 0] > 0:
+                    s.colonies[c, 4] = COLONY_ALARM_TICKS
+                    s.colonies[c, 5], s.colonies[c, 6] = y, x
+                if prey == CAMP and not killed:
+                    _drop_meat(s, ty, tx, 0.45)  # chipping a camp spills plunder immediately
+            _event(s, HIT, i + 1, -target - 1, y, x, ty, tx, prey if killed else 0)
             if killed:
-                s.counters[KILLED_GRAZERS if prey == GRAZER else KILLED_STALKERS if prey == STALKER
-                           else KILLED_GUARDIANS if prey == GUARDIAN else KILLED_BEHEMOTHS] += 1
+                c_slot = (KILLED_GRAZERS if prey == GRAZER else KILLED_STALKERS if prey == STALKER
+                          else KILLED_GUARDIANS if prey == GUARDIAN else KILLED_BEHEMOTHS if prey == BEHEMOTH
+                          else KILLED_SETTLERS if prey == SETTLER else KILLED_SOLDIERS if prey == SOLDIER
+                          else CAMPS_SACKED)
+                s.counters[c_slot] += 1
                 kill_critter(s, target)
 
     elif kind == WORKER:  # GATHER
@@ -1115,7 +1205,7 @@ def _unit_act(s, i, action, signal, reward):
 
 @njit(cache=True)
 def _critter_can_enter(s, kind, y, x):
-    return _free(s, y, x) and not (kind == STALKER and _near_core(s, y, x, SANCTUARY))
+    return _free(s, y, x) and not ((kind == STALKER or kind == SOLDIER) and _near_core(s, y, x, SANCTUARY))
 
 
 @njit(cache=True)
@@ -1132,7 +1222,7 @@ def _critter_move(s, i, dy, dx):
 
 @njit(cache=True)
 def _hunts(kind):
-    return kind == STALKER or kind == GUARDIAN
+    return kind == STALKER or kind == GUARDIAN or kind == SOLDIER
 
 
 @njit(cache=True)
@@ -1465,11 +1555,273 @@ def _herds_live(s):
 
 
 @njit(cache=True)
+def _spawn_human(s, c, kind, cy, cx):
+    for _ in range(30):
+        yy = cy + np.random.randint(-2, 3)
+        xx = cx + np.random.randint(-2, 3)
+        if _inside(yy, xx) and place_wild_critter(s, kind, yy, xx):
+            s.c_home[-s.occ[yy, xx] - 1] = c
+            return True
+    return False
+
+
+@njit(cache=True)
+def found_colony_at(s, cy, cx):
+    """Establish a scripted human camp with a gated palisade, settlers, and a guard."""
+    slot = -1
+    for c in range(MAX_COLONIES):
+        if s.colonies[c, 0] == 0:
+            slot = c
+            break
+    if slot < 0 or not _free(s, cy, cx) or _near_core(s, cy, cx, SANCTUARY + 4):
+        return False
+    if not place_wild_critter(s, CAMP, cy, cx):
+        return False
+    camp_id = -s.occ[cy, cx] - 1
+    s.c_home[camp_id] = slot
+    s.colonies[slot, 0] = 1.0
+    s.colonies[slot, 1] = cy
+    s.colonies[slot, 2] = cx
+    s.colonies[slot, 3] = COLONY_START_STORE
+    s.colonies[slot, 4] = 0.0
+    s.colonies[slot, 5] = cy
+    s.colonies[slot, 6] = cx
+    _palisade(s, cy, cx, True)
+    for _ in range(3):
+        _spawn_human(s, slot, SETTLER, cy, cx)
+    _spawn_human(s, slot, SOLDIER, cy, cx)
+    return True
+
+
+@njit(cache=True)
+def _found_colony(s):
+    near = COLONY_DRILL_DISTANCE if s.drill[0] else COLONY_DISTANCE
+    reach = COLONY_DRILL_REACH if s.drill[0] else SIZE
+    for _ in range(500):
+        yy, xx = np.random.randint(10, SIZE - 10), np.random.randint(10, SIZE - 10)
+        if not (s.mainland[yy, xx] and _free(s, yy, xx) and s.fertility[yy, xx] > 0.25):
+            continue
+        if _near_core(s, yy, xx, near) or not _near_core(s, yy, xx, reach):
+            continue
+        far_enough = True
+        for c in range(MAX_COLONIES):
+            if s.colonies[c, 0] > 0 and max(abs(yy - int(s.colonies[c, 1])), abs(xx - int(s.colonies[c, 2]))) < COLONY_SPACING:
+                far_enough = False
+                break
+        if far_enough and found_colony_at(s, yy, xx):
+            return True
+    return False
+
+
+@njit(cache=True)
+def _settler_act(s, i):
+    """Harvests nearby food and carries it along a readable supply trail back to camp."""
+    y, x, c = s.c_y[i], s.c_x[i], s.c_home[i]
+    camp_alive = 0 <= c < MAX_COLONIES and s.colonies[c, 0] > 0
+    # Flee nearby drones.
+    for yy in range(max(0, y - 3), min(SIZE, y + 4)):
+        for xx in range(max(0, x - 3), min(SIZE, x + 4)):
+            if s.occ[yy, xx] > 0:
+                s.c_acc[i] += s.c_speed[i]
+                while s.c_acc[i] >= 1:
+                    s.c_acc[i] -= 1
+                    _flee(s, i, 4.0, True, False)
+                return
+    if not camp_alive:
+        s.c_acc[i] += s.c_speed[i] * 0.5
+        if s.c_acc[i] >= 1:
+            s.c_acc[i] -= 1
+            _wander(s, i)
+        return
+    cy, cx = int(s.colonies[c, 1]), int(s.colonies[c, 2])
+    # Drop off cargo when adjacent to camp.
+    if s.c_energy[i] > 0.05 and max(abs(y - cy), abs(x - cx)) <= 2:
+        s.colonies[c, 3] = min(COLONY_STORE_CAP, s.colonies[c, 3] + s.c_energy[i])
+        s.c_energy[i] = 0.0
+        return
+    # Harvest here if unloaded and standing on decent food.
+    if s.c_energy[i] < SETTLER_CARGO - 0.02 and s.food[y, x] > 0.15 and max(abs(y - cy), abs(x - cx)) > 3:
+        take = min(s.food[y, x], SETTLER_BITE, SETTLER_CARGO - s.c_energy[i])
+        s.food[y, x] -= take
+        s.c_energy[i] += take
+        s.c_dy[i] = s.c_dx[i] = 0
+        return
+    s.c_acc[i] += s.c_speed[i]
+    if s.c_acc[i] < 1:
+        return
+    s.c_acc[i] -= 1
+    if s.c_energy[i] >= SETTLER_CARGO * 0.75:
+        _approach(s, i, cy, cx)
+        return
+    # Seek the best nearby food tile within SETTLER_REACH of camp.
+    best_f, ty, tx = 0.18, -1, -1
+    for yy in range(max(0, y - 5), min(SIZE, y + 6)):
+        for xx in range(max(0, x - 5), min(SIZE, x + 6)):
+            if s.terrain[yy, xx] == LAND and s.food[yy, xx] > best_f and max(abs(yy - cy), abs(xx - cx)) <= SETTLER_REACH and max(abs(yy - cy), abs(xx - cx)) > 3:
+                best_f, ty, tx = s.food[yy, xx], yy, xx
+    if ty >= 0:
+        _approach(s, i, ty, tx)
+    elif max(abs(y - cy), abs(x - cx)) > SETTLER_REACH:
+        _approach(s, i, cy, cx)
+    else:
+        _wander(s, i)
+
+
+@njit(cache=True)
+def _soldier_act(s, i, reward, done):
+    """Patrols the camp, rallies to alarms, and occasionally joins a raiding party."""
+    y, x, c = s.c_y[i], s.c_x[i], s.c_home[i]
+    camp_alive = 0 <= c < MAX_COLONIES and s.colonies[c, 0] > 0
+    cy, cx = (int(s.colonies[c, 1]), int(s.colonies[c, 2])) if camp_alive else (y, x)
+    raider = camp_alive and s.c_bold[i] > 0.65 and s.colonies[c, 3] >= COLONY_RAID_STORE and s.colonies[c, 4] <= 0
+
+    # Find nearest drone target within vision (respecting camp leash unless raiding).
+    target, best = -1, 99
+    r = int(s.c_vision[i])
+    for yy in range(max(0, y - r), min(SIZE, y + r + 1)):
+        for xx in range(max(0, x - r), min(SIZE, x + r + 1)):
+            o = s.occ[yy, xx]
+            if o > 0 and not _near_core(s, yy, xx, SANCTUARY):
+                if camp_alive and not raider and max(abs(yy - cy), abs(xx - cx)) > SOLDIER_LEASH:
+                    continue
+                d = max(abs(yy - y), abs(xx - x))
+                if d < best:
+                    target, best = o - 1, d
+    # Check adjacent hive outpost to raid.
+    outpost_hit = -1
+    for n in range(1, MAX_NODES):
+        if s.n_alive[n] and max(abs(s.n_y[n] - y), abs(s.n_x[n] - x)) <= 1:
+            outpost_hit = n
+            break
+
+    if target >= 0 and best <= 1:
+        if np.random.random() < SOLDIER_HIT_CHANCE:
+            _bite_drone(s, i, target, SOLDIER_DAMAGE, reward, done)
+        return
+    if outpost_hit >= 0:
+        if np.random.random() < SOLDIER_HIT_CHANCE:
+            s.n_hp[outpost_hit] -= SOLDIER_DAMAGE
+            if s.n_hp[outpost_hit] <= 0:
+                _lose_outpost(s, outpost_hit)
+        return
+
+    s.c_acc[i] += s.c_speed[i]
+    if s.c_acc[i] < 1:
+        return
+    s.c_acc[i] -= 1
+    if target >= 0:
+        _approach(s, i, s.u_y[target], s.u_x[target])
+    elif camp_alive and s.colonies[c, 4] > 0:
+        # Rally to camp alarm!
+        _approach(s, i, int(s.colonies[c, 5]), int(s.colonies[c, 6]))
+    elif raider:
+        # Raid nearest outpost if one exists, otherwise push toward outer hive edge.
+        ry, rx = s.core[0], s.core[1]
+        best_nd = 1e9
+        for n in range(1, MAX_NODES):
+            if s.n_alive[n]:
+                d = abs(s.n_y[n] - y) + abs(s.n_x[n] - x)
+                if d < best_nd:
+                    best_nd, ry, rx = d, s.n_y[n], s.n_x[n]
+        if max(abs(y - s.core[0]), abs(x - s.core[1])) > SANCTUARY + 3:
+            _approach(s, i, ry, rx)
+        else:
+            _wander(s, i)
+    elif camp_alive:
+        dist = max(abs(y - cy), abs(x - cx))
+        if dist > 7:
+            _approach(s, i, cy, cx)
+        elif dist < 4:
+            _approach(s, i, y + (y - cy), x + (x - cx))
+        else:
+            _wander(s, i)
+    else:
+        _wander(s, i)
+
+
+@njit(cache=True)
+def _colonies_live(s):
+    """Manage human colony alarms, camp repairs, training, and expansion."""
+    settlers = np.zeros(MAX_COLONIES, np.int64)
+    soldiers = np.zeros(MAX_COLONIES, np.int64)
+    for i in range(MAX_CRITTERS):
+        k = s.c_kind[i]
+        if k == SETTLER or k == SOLDIER:
+            c = s.c_home[i]
+            if 0 <= c < MAX_COLONIES:
+                if k == SETTLER:
+                    settlers[c] += 1
+                else:
+                    soldiers[c] += 1
+    active = 0
+    for c in range(MAX_COLONIES):
+        if s.colonies[c, 0] > 0:
+            cy, cx = int(s.colonies[c, 1]), int(s.colonies[c, 2])
+            o = s.occ[cy, cx]
+            if o < 0 and s.c_kind[-o - 1] == CAMP:
+                active += 1
+            else:
+                # Camp was cleared externally (e.g. empty_field / smite); sync state cleanly.
+                s.colonies[c, 0] = 0
+                s.colonies[c, 3] = 0
+                s.colonies[c, 4] = 0
+    for c in range(MAX_COLONIES):
+        if s.colonies[c, 0] == 0:
+            continue
+        cy, cx = int(s.colonies[c, 1]), int(s.colonies[c, 2])
+        o = s.occ[cy, cx]
+        if not (o < 0 and s.c_kind[-o - 1] == CAMP):
+            continue
+        ci = -o - 1
+        if s.colonies[c, 4] > 0:
+            s.colonies[c, 4] -= 1
+        elif settlers[c] > 0 and s.c_hp[ci] < CRITTER_HP[CAMP]:
+            s.c_hp[ci] = min(CRITTER_HP[CAMP], s.c_hp[ci] + 0.015)
+        if s.clock[TICK] % 20 == 0:
+            if settlers[c] < COLONY_MAX_SETTLERS and s.colonies[c, 3] >= COLONY_SETTLER_COST:
+                if _spawn_human(s, c, SETTLER, cy, cx):
+                    s.colonies[c, 3] -= COLONY_SETTLER_COST
+                    settlers[c] += 1
+            elif soldiers[c] < COLONY_MAX_SOLDIERS and s.colonies[c, 3] >= COLONY_SOLDIER_COST:
+                if _spawn_human(s, c, SOLDIER, cy, cx):
+                    s.colonies[c, 3] -= COLONY_SOLDIER_COST
+                    soldiers[c] += 1
+            elif active < MAX_COLONIES and s.colonies[c, 3] >= COLONY_EXPAND_COST:
+                if _found_colony(s):
+                    s.colonies[c, 3] -= COLONY_EXPAND_COST
+                    active += 1
+
+
+@njit(cache=True)
 def _critters_live(s, reward, done):
     grazers, stalkers = count_critters(s, GRAZER), count_critters(s, STALKER)
     for i in range(MAX_CRITTERS):
         kind = s.c_kind[i]
         if kind == NONE:
+            continue
+        if kind == CAMP:
+            continue
+        if kind == SETTLER:
+            _settler_act(s, i)
+            c = s.c_home[i]
+            if 0 <= c < MAX_COLONIES and s.colonies[c, 0] > 0:
+                s.c_hp[i] = min(CRITTER_HP[kind], s.c_hp[i] + 0.005)
+            else:
+                s.c_hp[i] -= 0.004  # orphaned settlers scatter and fade
+                if s.c_hp[i] <= 0:
+                    s.occ[s.c_y[i], s.c_x[i]] = 0
+                    s.c_kind[i] = NONE
+            continue
+        if kind == SOLDIER:
+            _soldier_act(s, i, reward, done)
+            c = s.c_home[i]
+            if 0 <= c < MAX_COLONIES and s.colonies[c, 0] > 0:
+                s.c_hp[i] = min(CRITTER_HP[kind], s.c_hp[i] + 0.006)
+            else:
+                s.c_hp[i] -= 0.004  # orphaned soldiers fade without a camp
+                if s.c_hp[i] <= 0:
+                    s.occ[s.c_y[i], s.c_x[i]] = 0
+                    s.c_kind[i] = NONE
             continue
         if kind == GUARDIAN:
             _guardian_act(s, i, reward, done)
@@ -1533,6 +1885,10 @@ def _land_lives(s):
                     f = min(cap, f + growth * (g * f * (1 - f / cap) + seed) * (0.3 + cap))
                 s.food[y, x] = f
             s.meat[y, x] *= MEAT_DECAY
+            cv = s.casualties[y, x] * CASUALTY_DECAY
+            s.casualties[y, x] = cv if cv > 0.004 else 0.0
+            cm = s.combat[y, x] * COMBAT_DECAY
+            s.combat[y, x] = cm if cm > 0.004 else 0.0
 
 
 @njit(cache=True)
@@ -1604,6 +1960,20 @@ def _arrivals(s):
         if s.clock[NO_STALKERS] > RETURN_TICKS:
             immigrate(s, STALKER, 4)
 
+    if s.clock[COLONIES_ON] == 0:
+        s.clock[NO_COLONIES] = s.clock[NO_COLONIES] + 1 if (
+            pop >= COLONY_HIVE_SIZE and s.counters[DELIVERIES] >= COLONY_DELIVERIES) else 0
+        if s.clock[NO_COLONIES] >= COLONY_PATIENCE:
+            s.clock[COLONIES_ON] = 1
+            s.clock[NO_COLONIES] = 0
+            _found_colony(s)
+    else:
+        camps = count_critters(s, CAMP)
+        s.clock[NO_COLONIES] = 0 if camps else s.clock[NO_COLONIES] + 1
+        if s.clock[NO_COLONIES] > COLONY_RETURN_TICKS:
+            s.clock[NO_COLONIES] = 0
+            _found_colony(s)
+
 
 @njit(cache=True)
 def _share_rewards(s, acted, reward):
@@ -1662,6 +2032,7 @@ def step(s, actions, signals, reward, done):
     _pheromones_drift(s)
     _blooms_drift(s)
     _herds_live(s)
+    _colonies_live(s)
     _arrivals(s)
     s.clock[TICK] += 1
     update_weather(s)
@@ -1709,20 +2080,41 @@ def survey(s, maps):
                 maps[9 + c, py, px] = int(min(1.0, s.pher[c, y, x]) * 255)
             if s.egg[y, x] > 0:
                 maps[EGG_CHANNEL, py, px] = 255
+            if s.casualties[y, x] > 0.004:
+                maps[CASUALTY_CHANNEL, py, px] = int(min(1.0, s.casualties[y, x]) * 255)
+            if s.combat[y, x] > 0.004:
+                maps[COMBAT_CHANNEL, py, px] = int(min(1.0, s.combat[y, x]) * 255)
             o = s.occ[y, x]
             if o > 0:
                 u = o - 1
                 maps[3, py, px] = 255
                 if s.u_kind[u] == FIGHTER:
                     maps[FIGHTER_CHANNEL, py, px] = 255
-                max_e = trait_max_energy(s.u_kind[u], s.u_traits[u, T_HAUL])
-                maps[4, py, px] = int(min(1.0, max(0.0, s.u_energy[u] / max_e)) * 255)
+                haul = s.u_traits[u, T_HAUL]
+                max_e = trait_max_energy(s.u_kind[u], haul)
+                max_hp = trait_hp(s.u_kind[u], s.u_traits[u, T_SHELL])
+                e_frac = min(1.0, max(0.0, s.u_energy[u] / max_e))
+                hp_frac = min(1.0, max(0.0, s.u_hp[u] / max_hp))
+                maps[4, py, px] = int(e_frac * 255)
                 maps[STRAIN_CHANNEL + s.u_strain[u], py, px] = 255
                 maps[SIGHT_CHANNEL, py, px] = int(min(1.0, max(0.0, s.u_traits[u, T_SIGHT])) * 255)
+                if s.u_kind[u] == WORKER and s.u_cargo[u] > 0:
+                    cap = trait_cargo(WORKER, haul)
+                    maps[CARGO_CHANNEL, py, px] = int(min(1.0, s.u_cargo[u] / max(1e-6, cap)) * 255)
+                distress = max(1.0 - hp_frac, max(0.0, 0.5 - e_frac) * 2.0)
+                if distress > 0.02:
+                    maps[HURT_CHANNEL, py, px] = int(min(1.0, distress) * 255)
             elif o < 0:
                 j = -o - 1
-                maps[5, py, px] = int(CRITTER_SIZE[s.c_kind[j]] * _bulk(s, j) * 255)
-                maps[FLESH_CHANNEL, py, px] = int(CRITTER_MEAT[s.c_kind[j]] / CRITTER_MEAT[BEHEMOTH] * _bulk(s, j) * 255)
+                ck = s.c_kind[j]
+                maps[5, py, px] = int(CRITTER_SIZE[ck] * _bulk(s, j) * 255)
+                flesh = CRITTER_MEAT[ck] * _bulk(s, j)
+                if ck == CAMP:
+                    c = s.c_home[j]
+                    if 0 <= c < MAX_COLONIES and s.colonies[c, 0] > 0:
+                        flesh += s.colonies[c, 3] * COLONY_PLUNDER_SCALE
+                        maps[COLONY_CHANNEL, py, px] = int(min(1.0, 0.35 + 0.65 * s.colonies[c, 3] / COLONY_STORE_CAP) * 255)
+                maps[FLESH_CHANNEL, py, px] = int(min(1.0, flesh / CRITTER_MEAT[BEHEMOTH]) * 255)
                 maps[6, py, px] = int(min(1.0, s.c_speed[j] / 2) * 255)
                 maps[7, py, px] = 128 + 100 * s.c_dy[j]
                 maps[8, py, px] = 128 + 100 * s.c_dx[j]
@@ -1855,8 +2247,9 @@ def make_sparring(s, fighters):
         s.occ[s.c_y[i], s.c_x[i]] = s.c_kind[i] = 0
     for h in range(HERDS):
         _found_herd(s, h)
-    s.clock[STALKERS_ON] = s.clock[GUARDIANS_ON] = 1
+    s.clock[STALKERS_ON] = s.clock[GUARDIANS_ON] = s.clock[COLONIES_ON] = 1
     immigrate(s, STALKER, 6)
+    _found_colony(s)
 
 
 def toggle_drought(s):
