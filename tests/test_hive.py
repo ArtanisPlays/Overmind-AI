@@ -1845,6 +1845,78 @@ def test_water_masking_loaded_pull_and_tough_cerebrate_eggs():
     assert s.e_alive.sum() == 1 and s.e_left[0] > w.EGG_TICKS[w.OUTPOST]
 
 
+def test_siege_tank_flat_armor_cleave_and_heavy_crusade():
+    """Siege Tanks shrug off cheap Worker bites, cleave Worker blobs, take heavy damage from high-Bite Fighters, and deploy in Heavy Crusades."""
+    s = empty_field(77)
+    s.terrain[:] = w.LAND
+    s.elevation[:] = 0.5
+    ty, tx = (60, 60) if not w._near_core(s, 60, 60, 30) else (160, 160)
+    assert w.place_wild_critter(s, w.TANK, ty, tx)
+    tank_id = int(-s.occ[ty, tx] - 1)
+    start_hp = float(s.c_hp[tank_id])
+
+    # 1. Cheap 0.15-Bite Worker bounces off TANK_ARMOR (only 0.02 scratch); 0.80-Bite Ultralisk Fighter pierces hard (>20x dmg).
+    s.u_alive[0] = True
+    s.u_kind[0] = w.WORKER
+    s.u_y[0], s.u_x[0] = ty, tx - 1
+    s.u_hp[0] = w.trait_hp(w.WORKER, 0.08)
+    s.u_energy[0] = 1.0
+    s.u_traits[0] = [0.15, 0.08, 0.17, 0.20]
+    s.occ[ty, tx - 1] = 1
+
+    s.u_alive[1] = True
+    s.u_kind[1] = w.FIGHTER
+    s.u_y[1], s.u_x[1] = ty, tx + 1
+    s.u_hp[1] = w.trait_hp(w.FIGHTER, 0.75)
+    s.u_energy[1] = 1.0
+    s.u_traits[1] = [0.80, 0.75, 0.02, 0.30]
+    s.occ[ty, tx + 1] = 2
+
+    r, d = np.zeros(w.MAX_UNITS, np.float32), np.zeros(w.MAX_UNITS, np.bool_)
+    w._unit_act(s, 0, w.ATTACK, 0, r)
+    worker_dmg = start_hp - float(s.c_hp[tank_id])
+    assert worker_dmg == pytest.approx(w.TANK_MIN_DAMAGE, abs=1e-4)
+
+    hp_before_f = float(s.c_hp[tank_id])
+    w._unit_act(s, 1, w.ATTACK, 0, r)
+    fighter_dmg = hp_before_f - float(s.c_hp[tank_id])
+    assert fighter_dmg > 20.0 * worker_dmg
+
+    # 2. Tank direct + splash cleave 1-shots cheap 0.08-Shell Worker & splashes adjacent clump, while 0.75-Shell Fighter survives.
+    s.u_alive[2] = True
+    s.u_kind[2] = w.WORKER
+    s.u_y[2], s.u_x[2] = ty - 1, tx - 1  # adjacent to Worker 0 for splash
+    s.u_hp[2] = w.trait_hp(w.WORKER, 0.08)
+    s.u_energy[2] = 1.0
+    s.u_traits[2] = [0.15, 0.08, 0.17, 0.20]
+    s.occ[ty - 1, tx - 1] = 3
+    # Remove Fighter 1 briefly to test Worker 0 direct + Worker 2 splash guaranteed hit
+    s.occ[ty, tx + 1] = 0
+    s.u_alive[1] = False
+    np.random.seed(1)
+    for _ in range(10):
+        if not s.u_alive[0]:
+            break
+        w._soldier_strike(s, tank_id, ty, tx, -1, w.TANK_DAMAGE, True, r, d)
+    assert not s.u_alive[0]  # 1-shot by 0.85 direct shell (0.812 HP)
+    assert s.u_hp[2] < w.trait_hp(w.WORKER, 0.08) - 0.40  # splashed by 0.45 cleave
+
+    # 3. Veteran wealthy camp launches a Heavy Crusade and fields 1 Siege Tank.
+    s2 = empty_field(78)
+    s2.terrain[:] = w.LAND
+    cy, cx = (60, 60) if not w._near_core(s2, 60, 60, 40) else (180, 180)
+    assert w.found_colony_at(s2, cy, cx)
+    assert w._spawn_human(s2, 0, w.SOLDIER, cy, cx)  # ensure >= 2 soldiers
+    s2.colonies[0, w.C_STORE] = 18.0
+    s2.colonies[0, w.C_AGE] = float(w.COLONY_TANK_MIN_AGE + 10)
+    s2.clock[w.TICK] = w.DAY_LENGTH // 4  # daylight, divisible by 20
+    s2.clock[w.TICK] -= s2.clock[w.TICK] % 20
+    w._colonies_live(s2)
+    assert w.count_critters(s2, w.TANK) == 1
+    assert s2.colonies[0, w.C_RAID] == pytest.approx(w.COLONY_HEAVY_CRUSADE_TICKS)
+    assert s2.colonies[0, w.C_STORE] < 18.0 - (w.COLONY_CRUSADE_COST + w.COLONY_TANK_COST) + 0.1
+
+
 
 
 

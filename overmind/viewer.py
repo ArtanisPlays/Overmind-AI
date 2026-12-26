@@ -28,7 +28,7 @@ CALLS, IMPACT, BROOD = 2, 4, 5
 
 MINT, GOLD = (96, 228, 192), (255, 202, 117)
 FIGHTER, GUARDIAN, BEHEMOTH = (255, 138, 196), (255, 120, 48), (214, 226, 240)
-SETTLER, SOLDIER, HUMAN_CAMP = (102, 206, 255), (255, 146, 92), (242, 182, 72)
+SETTLER, SOLDIER, HUMAN_CAMP, TANK_COLOR = (102, 206, 255), (255, 146, 92), (242, 182, 72), (255, 78, 56)
 STRAINS = [(195, 175, 255), (120, 205, 255), (125, 240, 165), (255, 205, 110)]  # Core, Brood I, II, III
 FIGHTER_BROODS = [(255, 138, 196), (255, 118, 136), (230, 155, 255), (255, 168, 86)]
 MORPH_COLORS = STRAINS + FIGHTER_BROODS
@@ -50,11 +50,12 @@ SPRITES = {
     "guardian": (GUARDIAN, ["##..##", "######", "#.##.#", "######", "######", "#.##.#"]),
     "settler": (SETTLER, ["..##..", "..##..", ".####.", "..##..", ".#..#.", ".#..#."]),
     "soldier": (SOLDIER, ["..##..", ".####.", "######", ".####.", ".#..#.", "##..##"]),
+    "tank": (TANK_COLOR, ["..oo..", ".oooo.", "######", "#oooo#", "######", "##..##"]),
     "calf": (BEHEMOTH, ["......", "#....#", "######", ".####.", "######", ".#..#."]),
     "behemoth": (BEHEMOTH, ["#....#", "######", "#.##.#", "######", "######", "##..##"]),
     "overmind": ((226, 190, 255), [".####.", "##.###", "#.##.#", "###.##", ".####.", "#.##.#"]),
 }
-BIG = {"outpost": 2, "camp": 3, "guardian": 2, "behemoth": 3, "overmind": 4}  # drawn larger than their one tile
+BIG = {"outpost": 2, "camp": 3, "guardian": 2, "behemoth": 3, "tank": 3, "overmind": 4}  # drawn larger than their one tile
 FORETOLD = (104, 88, 140)  # what the Overmind expects, behind what happens
 BROOD_COLORS = np.array([HIVE, FIGHTER, MINT], float)
 
@@ -716,23 +717,28 @@ class Viewer:
                     f"{name} {c + 1}",
                     f"Health {s.c_hp[j]:.1f}/{w.CRITTER_HP[w.CAMP]:.0f}",
                 ]
-            if ck in (w.SETTLER, w.SOLDIER):
+            if ck in (w.SETTLER, w.SOLDIER, w.TANK):
                 c = int(s.c_home[j])
                 camp_ok = 0 <= c < w.MAX_COLONIES and s.colonies[c, w.C_ALIVE] > 0
                 if camp_ok:
                     genes = s.colonies[c, w.C_GENE:w.C_GENE + w.H_TRAITS]
                     cargo = w._camp_settler_cargo(float(genes[w.H_AGILITY]))
                     raid_store = w._camp_raid_store(float(genes[w.H_MILITANCY]))
-                    max_hp = w._camp_soldier_hp(float(genes[w.H_FORTIFY])) if ck == w.SOLDIER else w.CRITTER_HP[ck]
+                    max_hp = (w._camp_tank_hp(float(genes[w.H_FORTIFY])) if ck == w.TANK
+                              else w._camp_soldier_hp(float(genes[w.H_FORTIFY])) if ck == w.SOLDIER
+                              else w.CRITTER_HP[ck])
                     label = w.human_archetype(genes)
                 else:
                     cargo, raid_store, max_hp, label = w.SETTLER_CARGO, w.COLONY_RAID_STORE, w.CRITTER_HP[ck], "Orphan"
                 role = (f"Carrying {s.c_energy[j]:.2f}/{cargo:.2f}" if ck == w.SETTLER
-                        else ("Raiding" if camp_ok and s.c_bold[j] > 0.62 and s.colonies[c, w.C_STORE] >= raid_store
+                        else ("Heavy Crusade" if camp_ok and s.colonies[c, w.C_RAID] > 0 else "Garrison") if ck == w.TANK
+                        else ("Crusading" if camp_ok and s.colonies[c, w.C_RAID] > 0
+                              else "Raiding" if camp_ok and s.c_bold[j] > 0.62 and s.colonies[c, w.C_STORE] >= raid_store
                               else "Alarm" if camp_ok and s.colonies[c, w.C_ALARM] > 0 else "Patrol"))
+                extra = f"    Armor {w.TANK_ARMOR:.2f}" if ck == w.TANK else ""
                 return [
                     f"{name} {-o}   /   Camp {c + 1}  ({label})",
-                    f"Health {s.c_hp[j]:.2f}/{max_hp:.1f}    {role}",
+                    f"Health {s.c_hp[j]:.2f}/{max_hp:.1f}{extra}    {role}",
                 ]
             return [
                 f"{name} {-o}",
@@ -830,20 +836,23 @@ class Viewer:
         self.draw_graph(pygame.Rect(x, y, width, chart))
         y += chart + 6
         c = s.counters
-        humans = len(self.frame.bodies["settler"][0]) + len(self.frame.bodies["soldier"][0])
+        tanks = len(self.frame.bodies["tank"][0])
+        humans = len(self.frame.bodies["settler"][0]) + len(self.frame.bodies["soldier"][0]) + tanks
         camps = len(self.frame.bodies["camp"][0])
         self.text(f"Hatched {c[w.HATCHED]:,}    Starved {c[w.STARVED]:,}    Hunted {c[w.HUNTED]:,}", (x, y), self.small, DIM)
+        t_kill = f"  {c[w.KILLED_TANKS]:,}T" if c[w.KILLED_TANKS] else ""
         self.text(f"Kills  {c[w.KILLED_GRAZERS]:,}g  {c[w.KILLED_STALKERS]:,}s  "
-                  f"{c[w.KILLED_BEHEMOTHS]:,}b  {c[w.KILLED_SETTLERS] + c[w.KILLED_SOLDIERS]:,}h  {c[w.CAMPS_SACKED]:,} camps",
+                  f"{c[w.KILLED_BEHEMOTHS]:,}b  {c[w.KILLED_SETTLERS] + c[w.KILLED_SOLDIERS]:,}h{t_kill}  {c[w.CAMPS_SACKED]:,} camps",
                   (x, y + 18), self.small, DIM)
         if camps or humans:
             top_gen = int(max((s.colonies[k, w.C_GEN] for k in range(w.MAX_COLONIES) if s.colonies[k, w.C_ALIVE] > 0), default=0))
             crusades = sum(1 for k in range(w.MAX_COLONIES)
                            if s.colonies[k, w.C_ALIVE] > 0 and s.colonies[k, w.C_RAID] > 0)
             gen_txt = f"   Gen {top_gen}" if camps else ""
+            tank_txt = f" ({tanks}T)" if tanks else ""
             raid_txt = f"   {crusades} crusade{'s' if crusades != 1 else ''}" if crusades else ""
-            self.text(f"Humans   {camps} camps   {humans} alive{raid_txt}{gen_txt}", (x, y + 36), self.small,
-                      STALKER if crusades else HUMAN_CAMP)
+            self.text(f"Humans   {camps} camps   {humans} alive{tank_txt}{raid_txt}{gen_txt}", (x, y + 36), self.small,
+                      TANK_COLOR if tanks else STALKER if crusades else HUMAN_CAMP)
             y += 60
         else:
             y += 44

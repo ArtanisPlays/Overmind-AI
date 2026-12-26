@@ -1796,9 +1796,9 @@ class Hive:
                 self.payback[w.OUTPOST] = None  # judge Cerebrates fresh under v15+ brood economics
             for index, (s, saved) in enumerate(zip(self.worlds, data["worlds"])):
                 for k, v in saved.items():
-                    if version == 13 and k == "counters":
-                        s.counters[:w.AGED_OUT] = v.cpu().numpy()
-                        s.counters[w.AGED_OUT] = 0
+                    if k == "counters" and v.shape[0] < len(w.COUNTER_NAMES):
+                        s.counters.fill(0)
+                        s.counters[:v.shape[0]] = v.cpu().numpy()
                     elif pre_v15 and k == "losses":
                         s.losses.fill(0)
                         old_l = v.cpu().numpy()

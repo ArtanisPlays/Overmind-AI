@@ -87,7 +87,7 @@ CEREBRATE_RADIUS = 32  # tiles of sharp local tactical aura around each grown Ce
 LEDGER = 4096
 JUDGE_TICKS = 500  # how much of a drone's life counts
 LIFE_VALUE = 1.0  # living through all of it repays a worker's egg
-KILL_VALUE = (0.0, 0.5, 3.5, 8.0, 6.5, 2.2, 4.5, 9.0)  # none, grazer, stalker, guardian, behemoth, settler, soldier, camp
+KILL_VALUE = (0.0, 0.5, 3.5, 8.0, 6.5, 2.2, 4.5, 9.0, 14.0)  # none, grazer, stalker, guardian, behemoth, settler, soldier, camp, tank
 OUTPOST_SHARE = 0.55  # a Cerebrate's share of food dropped off there
 OUTPOST_COMBAT_SHARE = 0.35  # a Cerebrate's share of combat/guard value earned by its own brood
 OUTPOST_JUDGE_TICKS = 1200  # productive life after gestation, including a seasonal change
@@ -108,7 +108,7 @@ REWARD_HOMEWARD = 0.03  # per tile closer to a nest, times cargo; walking away c
 NUDGE_GATHER, NUDGE_HOMEWARD = 0.7, 0.05  # on top of the above, at first
 NUDGE_FADES = (10_000, 30_000)  # ticks between which that praise fades to nothing
 REWARD_DAMAGE = 0.15  # modest hit reward: solo suicide into a behemoth loses net reward
-REWARD_KILL = (0.0, 0.5, 1.5, 3.0, 2.5, 1.8, 2.6, 5.0)  # big kill payoff (shared with packmates) for finishing prey
+REWARD_KILL = (0.0, 0.5, 1.5, 3.0, 2.5, 1.8, 2.6, 5.0, 4.5)  # big kill payoff (shared with packmates) for finishing prey
 REWARD_GUARD = 0.01  # the same moment, as the fighter feels it
 REWARD_DEATH = -1.0
 REWARD_SHARING = 0.4  # how much of a unit's reward is its neighbours' average
@@ -150,11 +150,11 @@ CASUALTY_DECAY = 0.985  # fading death-scent trail (~45-tick half-life)
 COMBAT_DECAY = 0.97  # fading combat/kill flash (~23-tick half-life)
 
 # --- critters & rival human colonies ---------------------------------------
-NONE, GRAZER, STALKER, GUARDIAN, BEHEMOTH, SETTLER, SOLDIER, CAMP = range(8)
-CRITTER_NAMES = ("", "Grazer", "Stalker", "Guardian", "Behemoth", "Settler", "Soldier", "Human camp")
-CRITTER_SIZE = (0.0, 0.3, 0.6, 1.0, 0.8, 0.45, 0.65, 1.0)
-CRITTER_HP = (0.0, 0.6, 1.0, 6.0, 8.0, 1.8, 3.6, 12.0)
-CRITTER_MEAT = (0.0, 1.8, 2.5, 7.0, 18.0, 3.5, 5.5, 12.0)
+NONE, GRAZER, STALKER, GUARDIAN, BEHEMOTH, SETTLER, SOLDIER, CAMP, TANK = range(9)
+CRITTER_NAMES = ("", "Grazer", "Stalker", "Guardian", "Behemoth", "Settler", "Soldier", "Human camp", "Siege tank")
+CRITTER_SIZE = (0.0, 0.3, 0.6, 1.0, 0.8, 0.45, 0.65, 1.0, 1.0)
+CRITTER_HP = (0.0, 0.6, 1.0, 6.0, 8.0, 1.8, 3.6, 12.0, 9.0)
+CRITTER_MEAT = (0.0, 1.8, 2.5, 7.0, 18.0, 3.5, 5.5, 12.0, 14.0)
 
 # Darwinian human colonies: lean frontier tribes, heritable 5-gene lineages, local fission, and a niche-diverse mainland pool.
 MAX_COLONIES = 8
@@ -171,8 +171,13 @@ C_GEN = 15
 C_RAID = 16  # >0: active warband crusade ticks remaining; <0: post-crusade cooldown ticks remaining
 COLONY_COLS = 17
 COLONY_CRUSADE_TICKS = 450
+COLONY_HEAVY_CRUSADE_TICKS = 600  # slower siege tank spearhead gets extra march time across the continent
 COLONY_CRUSADE_COOLDOWN = 1200  # 1 full season between crusades (or after Core collapse)
 COLONY_CRUSADE_COST = 4.0  # camp food spent to provision a warband crusade
+COLONY_TANK_COST = 7.0  # extra camp stockpile spent to field a Siege Tank in a Heavy Crusade
+COLONY_TANK_MIN_AGE = 1200  # veteran camps (or hives with 25+ soldier kills) escalate to Siege Tanks
+COLONY_TANK_SOLDIER_KILLS = 25
+COLONY_UPKEEP_TANK = 0.0045
 HUMAN_POOL_SIZE = 16
 POOL_FIT = H_TRAITS
 POOL_GEN = H_TRAITS + 1
@@ -212,6 +217,14 @@ SOLDIER_DAMAGE = 0.45
 SOLDIER_HIT_CHANCE = 0.65
 SOLDIER_LEASH = 14
 SOLDIER_VISION = 7
+TANK_ARMOR = 0.22  # flat armor: cheap 0.15-Bite workers bounce off (0.02 scratch); heavy Fighters pierce cleanly
+TANK_MIN_DAMAGE = 0.02
+TANK_DAMAGE = 0.85  # direct shell 1-shots unarmored workers; armored Fighters soak multiple hits
+TANK_SPLASH = 0.45  # 3x3 cleave wipes cheap worker clumps around the primary target
+TANK_SIEGE_MULT = 1.6  # heavy siege damage against Cerebrates and the Hive Core
+TANK_HIT_CHANCE = 0.75
+TANK_SPEED = 0.55  # lumbering juggernaut: slow enough for Fighters to rally and intercept
+TANK_VISION = 8
 MAX_GRAZERS = 300  # safety ceiling inside MAX_CRITTERS=512; real carrying capacity regulates ~120-170
 MAX_STALKERS = 22
 MUTATION = 0.08
@@ -270,11 +283,11 @@ TICK, DROUGHT_UNTIL, STABLE, STALKERS_ON, NO_GRAZERS, NO_STALKERS, GUARDIANS_ON,
 # --- counters ---------------------------------------------------------------
 (HATCHED, STARVED, HUNTED, SPORES, KILLED_GRAZERS, KILLED_STALKERS, SMITTEN, KILLED_GUARDIANS,
  LAID_WORKERS, LAID_FIGHTERS, LAID_OUTPOSTS, EGGS_EATEN, FOUNDED_OUTPOSTS, LOST_OUTPOSTS, DELIVERIES,
- KILLED_BEHEMOTHS, KILLED_SETTLERS, KILLED_SOLDIERS, CAMPS_SACKED, AGED_OUT) = range(20)
+ KILLED_BEHEMOTHS, KILLED_SETTLERS, KILLED_SOLDIERS, CAMPS_SACKED, AGED_OUT, KILLED_TANKS) = range(21)
 COUNTER_NAMES = ["hatched", "starved", "hunted", "spores", "grazers killed", "stalkers killed", "smitten",
                  "guardians killed", "workers laid", "fighters laid", "outposts laid", "eggs eaten",
                  "outposts founded", "outposts lost", "deliveries", "behemoths killed",
-                 "settlers killed", "soldiers killed", "camps sacked", "old age"]
+                 "settlers killed", "soldiers killed", "camps sacked", "old age", "tanks killed"]
 
 # Observed outcomes for the viewer. Positive actor IDs are drones, negative IDs
 # are critters, just like occ. No policy inputs or rewards depend on this log.
@@ -903,6 +916,8 @@ def place_wild_critter(s, kind, y, x):
         return place_critter(s, kind, y, x, 0.85, 6.0, 0.25, 0.0)
     if kind == SOLDIER:
         return place_critter(s, kind, y, x, 1.0, float(SOLDIER_VISION), 0.35 + 0.45 * np.random.random(), 1.0)
+    if kind == TANK:
+        return place_critter(s, kind, y, x, TANK_SPEED, float(TANK_VISION), 0.9, 1.0)
     if kind == CAMP:
         return place_critter(s, kind, y, x, 0.0, 6.0, 0.0, 1.0)
     return place_critter(s, kind, y, x, np.random.normal(1.0, 0.08), np.random.normal(8.0, 0.8),
@@ -1295,19 +1310,19 @@ def _palisade(s, cy, cx, build):
 
 @njit(cache=True)
 def _orphan_colony(s, c):
-    """Sever all settlers and soldiers from a dead/replaced camp so they can never re-attach to slot c."""
+    """Sever all settlers, soldiers, and siege tanks from a dead/replaced camp so they can never re-attach to slot c."""
     for i in range(MAX_CRITTERS):
         k = s.c_kind[i]
-        if (k == SETTLER or k == SOLDIER) and s.c_home[i] == c:
+        if (k == SETTLER or k == SOLDIER or k == TANK) and s.c_home[i] == c:
             s.c_home[i] = -1
 
 
 def sanitize_colonies(s):
-    """Clean up pre-fix glitched excess settlers/soldiers bound to reused colony slots on load."""
+    """Clean up pre-fix glitched excess settlers/soldiers/tanks bound to reused colony slots on load."""
     removed = 0
     for i in range(MAX_CRITTERS):
         k = int(s.c_kind[i])
-        if k == SETTLER or k == SOLDIER:
+        if k == SETTLER or k == SOLDIER or k == TANK:
             c = int(s.c_home[i])
             if not (0 <= c < MAX_COLONIES and s.colonies[c, C_ALIVE] > 0):
                 s.c_home[i] = -1
@@ -1316,7 +1331,7 @@ def sanitize_colonies(s):
             continue
         cy, cx = float(s.colonies[c, C_Y]), float(s.colonies[c, C_X])
         mil = float(s.colonies[c, C_GENE + H_MILITANCY])
-        for kind, cap in ((SETTLER, _camp_max_settlers(mil)), (SOLDIER, _camp_max_soldiers(mil))):
+        for kind, cap in ((SETTLER, _camp_max_settlers(mil)), (SOLDIER, _camp_max_soldiers(mil)), (TANK, 1)):
             members = [i for i in range(MAX_CRITTERS) if s.c_kind[i] == kind and s.c_home[i] == c]
             if len(members) > cap:
                 members.sort(key=lambda i: (float(s.c_y[i]) - cy) ** 2 + (float(s.c_x[i]) - cx) ** 2)
@@ -1444,7 +1459,10 @@ def _unit_act(s, i, action, signal, reward):
         if target >= 0:
             prey = s.c_kind[target]
             ty, tx = s.c_y[target], s.c_x[target]
-            damage = min(trait_damage(kind, bite) * elev_combat_mult(s, y, x, ty, tx), s.c_hp[target])
+            raw_dmg = trait_damage(kind, bite) * elev_combat_mult(s, y, x, ty, tx)
+            if prey == TANK:
+                raw_dmg = max(TANK_MIN_DAMAGE, raw_dmg - TANK_ARMOR)
+            damage = min(raw_dmg, s.c_hp[target])
             s.c_hp[target] -= damage
             killed = s.c_hp[target] <= 1e-6
             reward[i] += REWARD_DAMAGE * damage + (REWARD_KILL[prey] * _bulk(s, target) if killed else 0.0)
@@ -1454,7 +1472,7 @@ def _unit_act(s, i, action, signal, reward):
             owner = s.u_owner[i]
             if owner > 0 and s.n_alive[owner] and s.n_age[owner] <= OUTPOST_JUDGE_TICKS:
                 _credit(s, s.n_brood[owner], OUTPOST_COMBAT_SHARE * KILL_VALUE[prey] * damage / CRITTER_HP[prey])
-            if prey == SETTLER or prey == SOLDIER or prey == CAMP:
+            if prey == SETTLER or prey == SOLDIER or prey == CAMP or prey == TANK:
                 c = s.c_home[target]
                 if 0 <= c < MAX_COLONIES and s.colonies[c, 0] > 0:
                     s.colonies[c, 4] = COLONY_ALARM_TICKS
@@ -1466,7 +1484,7 @@ def _unit_act(s, i, action, signal, reward):
                 c_slot = (KILLED_GRAZERS if prey == GRAZER else KILLED_STALKERS if prey == STALKER
                           else KILLED_GUARDIANS if prey == GUARDIAN else KILLED_BEHEMOTHS if prey == BEHEMOTH
                           else KILLED_SETTLERS if prey == SETTLER else KILLED_SOLDIERS if prey == SOLDIER
-                          else CAMPS_SACKED)
+                          else KILLED_TANKS if prey == TANK else CAMPS_SACKED)
                 s.counters[c_slot] += 1
                 kill_critter(s, target)
 
@@ -1513,7 +1531,7 @@ def _critter_can_enter(s, kind, y, x):
         return False
     if kind == STALKER and _near_core(s, y, x, SANCTUARY):
         return False
-    if kind == SOLDIER and y == s.core[0] and x == s.core[1]:
+    if (kind == SOLDIER or kind == TANK) and y == s.core[0] and x == s.core[1]:
         return False
     return True
 
@@ -1532,7 +1550,7 @@ def _critter_move(s, i, dy, dx):
 
 @njit(cache=True)
 def _hunts(kind):
-    return kind == STALKER or kind == GUARDIAN or kind == SOLDIER
+    return kind == STALKER or kind == GUARDIAN or kind == SOLDIER or kind == TANK
 
 
 @njit(cache=True)
@@ -1945,6 +1963,11 @@ def _camp_soldier_hp(fortify):
 
 
 @njit(cache=True)
+def _camp_tank_hp(fortify):
+    return 7.5 + 3.0 * fortify
+
+
+@njit(cache=True)
 def _camp_soldier_speed(fortify):
     return 1.18 - 0.20 * fortify
 
@@ -2129,6 +2152,11 @@ def _spawn_human(s, c, kind, cy, cx):
                 s.c_vision[idx] = _camp_soldier_vision(agi)
                 b = 0.25 + 0.55 * mil + 0.20 * np.random.random()
                 s.c_bold[idx] = 0.0 if b < 0.0 else (1.0 if b > 1.0 else b)
+            elif kind == TANK:
+                s.c_hp[idx] = _camp_tank_hp(fort)
+                s.c_speed[idx] = TANK_SPEED
+                s.c_vision[idx] = float(TANK_VISION)
+                s.c_bold[idx] = 0.95
             return True
     return False
 
@@ -2305,8 +2333,24 @@ def _collapse_core(s, c, reward, done):
 
 
 @njit(cache=True)
+def _tank_splash(s, i, ty, tx, skip_u, crusade, reward, done):
+    """3x3 explosive cleave around a Siege Tank's impact tile; melts cheap unarmored Worker clumps."""
+    for sy in range(max(0, ty - 1), min(SIZE, ty + 2)):
+        for sx in range(max(0, tx - 1), min(SIZE, tx + 2)):
+            if not crusade and _near_core(s, sy, sx, SANCTUARY):
+                continue
+            o = s.occ[sy, sx]
+            if o > 0:
+                u = o - 1
+                if u != skip_u and s.u_alive[u]:
+                    _bite_drone(s, i, u, TANK_SPLASH, reward, done)
+
+
+@njit(cache=True)
 def _soldier_strike(s, i, y, x, c, dmg, crusade, reward, done):
     """Attempt an adjacent strike on an intercepting Fighter, Cerebrate, Hive Core (during Crusade), egg, or Worker."""
+    is_tank = s.c_kind[i] == TANK
+    hit_chance = TANK_HIT_CHANCE if is_tank else SOLDIER_HIT_CHANCE
     best_u, best_is_f = -1, False
     egg_hit = -1
     for yy in range(max(0, y - 1), min(SIZE, y + 2)):
@@ -2328,37 +2372,46 @@ def _soldier_strike(s, i, y, x, c, dmg, crusade, reward, done):
             break
     core_hit = crusade and max(abs(s.core[0] - y), abs(s.core[1] - x)) <= 1
     if best_u >= 0 and best_is_f:
-        # An intercepting Fighter shields workers/Cerebrates/Core and earns real guard credit.
-        reward[best_u] += REWARD_GUARD
+        # An intercepting Fighter shields workers/Cerebrates/Core and earns real guard credit (3x vs Siege Tanks).
+        g_mult = 3.0 if is_tank else 1.0
+        reward[best_u] += g_mult * REWARD_GUARD
         if s.u_age[best_u] <= JUDGE_TICKS:
-            _credit(s, s.u_brood[best_u], GUARD_VALUE)
+            _credit(s, s.u_brood[best_u], g_mult * GUARD_VALUE)
         owner = s.u_owner[best_u]
         if owner > 0 and s.n_alive[owner] and s.n_age[owner] <= OUTPOST_JUDGE_TICKS:
-            _credit(s, s.n_brood[owner], OUTPOST_COMBAT_SHARE * GUARD_VALUE)
-        if np.random.random() < SOLDIER_HIT_CHANCE:
+            _credit(s, s.n_brood[owner], g_mult * OUTPOST_COMBAT_SHARE * GUARD_VALUE)
+        if np.random.random() < hit_chance:
+            by, bx = s.u_y[best_u], s.u_x[best_u]
             _bite_drone(s, i, best_u, dmg, reward, done)
+            if is_tank:
+                _tank_splash(s, i, by, bx, best_u, crusade, reward, done)
         return True
     if outpost_hit >= 0:
-        if np.random.random() < SOLDIER_HIT_CHANCE:
-            s.n_hp[outpost_hit] -= dmg
+        if np.random.random() < hit_chance:
+            ny, nx = s.n_y[outpost_hit], s.n_x[outpost_hit]
+            s.n_hp[outpost_hit] -= dmg * (TANK_SIEGE_MULT if is_tank else 1.0)
+            if is_tank:
+                _tank_splash(s, i, ny, nx, -1, crusade, reward, done)
             if s.n_hp[outpost_hit] <= 0:
                 _lose_outpost(s, outpost_hit)
         return True
     if core_hit:
-        if np.random.random() < SOLDIER_HIT_CHANCE:
-            s.n_hp[0] -= dmg
-            loot = min(s.store[0], CORE_LOOT)
+        if np.random.random() < hit_chance:
+            s.n_hp[0] -= dmg * (TANK_SIEGE_MULT if is_tank else 1.0)
+            loot = min(s.store[0], CORE_LOOT * (1.5 if is_tank else 1.0))
             s.store[0] -= loot
             if loot > 0.0:
                 _drop_meat(s, y, x, 0.5 * loot)
             s.casualties[s.core[0], s.core[1]] = 1.0
+            if is_tank:
+                _tank_splash(s, i, s.core[0], s.core[1], -1, crusade, reward, done)
             if s.n_hp[0] <= 0.0:
                 _collapse_core(s, c, reward, done)
         return True
     if egg_hit >= 0:
         if s.e_kind[egg_hit] == OUTPOST:
-            # Incubating Cerebrate eggs have a tough carapace: soldiers must hammer them down instead of 1-shotting.
-            s.e_left[egg_hit] += 35.0
+            # Incubating Cerebrate eggs have a tough carapace: soldiers take many blows, Tanks crack them in ~3 shells.
+            s.e_left[egg_hit] += 110.0 if is_tank else 35.0
             if s.e_left[egg_hit] > EGG_TICKS[OUTPOST] * 2.5:
                 _credit(s, s.e_brood[egg_hit], -RAID_LOSS)
                 _remove_egg(s, egg_hit)
@@ -2367,29 +2420,33 @@ def _soldier_strike(s, i, y, x, c, dmg, crusade, reward, done):
             _remove_egg(s, egg_hit)
         return True
     if best_u >= 0:
-        if np.random.random() < SOLDIER_HIT_CHANCE:
+        if np.random.random() < hit_chance:
+            by, bx = s.u_y[best_u], s.u_x[best_u]
             _bite_drone(s, i, best_u, dmg, reward, done)
+            if is_tank:
+                _tank_splash(s, i, by, bx, best_u, crusade, reward, done)
         return True
     return False
 
 
 @njit(cache=True)
 def _soldier_act(s, i, reward, done):
-    """Patrols the camp, hunts nearby drones/Cerebrates, rallies to alarms, and marches in warband crusades."""
+    """Patrols the camp, hunts nearby drones/Cerebrates, rallies to alarms, and marches in warband/heavy crusades."""
     y, x, c = s.c_y[i], s.c_x[i], s.c_home[i]
+    is_tank = s.c_kind[i] == TANK
     camp_alive = 0 <= c < MAX_COLONIES and s.colonies[c, C_ALIVE] > 0
     cy, cx = (int(s.colonies[c, C_Y]), int(s.colonies[c, C_X])) if camp_alive else (y, x)
     mil = s.colonies[c, C_GENE + H_MILITANCY] if camp_alive else 0.5
     noc = s.colonies[c, C_GENE + H_NOCTURNAL] if camp_alive else 0.0
     agi = s.colonies[c, C_GENE + H_AGILITY] if camp_alive else 0.5
     leash = _camp_soldier_leash(agi)
-    dmg = _camp_soldier_damage(agi)
+    dmg = TANK_DAMAGE if is_tank else _camp_soldier_damage(agi)
     raid_store = _camp_raid_store(mil)
     night = is_night(s)
     can_raid_now = (not night) or (noc >= 0.60)
     crusade = camp_alive and s.colonies[c, C_RAID] > 0
     on_cooldown = camp_alive and s.colonies[c, C_RAID] < 0
-    raider = crusade or (camp_alive and not on_cooldown and can_raid_now and s.c_bold[i] > 0.65
+    raider = crusade or (not is_tank and camp_alive and not on_cooldown and can_raid_now and s.c_bold[i] > 0.65
                          and s.colonies[c, C_STORE] >= raid_store and s.colonies[c, C_ALARM] <= 0)
 
     if _soldier_strike(s, i, y, x, c, dmg, crusade, reward, done):
@@ -2471,18 +2528,21 @@ def _soldier_act(s, i, reward, done):
 
 @njit(cache=True)
 def _colonies_live(s):
-    """Manage human colony alarms, camp repairs, training, Darwinian expansion, and milestone selection."""
+    """Manage human colony alarms, camp repairs, training, Darwinian expansion, and heavy crusades."""
     settlers = np.zeros(MAX_COLONIES, np.int64)
     soldiers = np.zeros(MAX_COLONIES, np.int64)
+    tanks = np.zeros(MAX_COLONIES, np.int64)
     for i in range(MAX_CRITTERS):
         k = s.c_kind[i]
-        if k == SETTLER or k == SOLDIER:
+        if k == SETTLER or k == SOLDIER or k == TANK:
             c = s.c_home[i]
             if 0 <= c < MAX_COLONIES:
                 if k == SETTLER:
                     settlers[c] += 1
-                else:
+                elif k == SOLDIER:
                     soldiers[c] += 1
+                else:
+                    tanks[c] += 1
     active = 0
     for c in range(MAX_COLONIES):
         if s.colonies[c, C_ALIVE] > 0:
@@ -2509,7 +2569,8 @@ def _colonies_live(s):
         fort = s.colonies[c, C_GENE + H_FORTIFY]
         max_hp = _camp_max_hp(fort)
         # Real garrison food upkeep: camps burn winter pantries and collapse if left in barren steppe.
-        upkeep = COLONY_UPKEEP_BASE + COLONY_UPKEEP_SETTLER * settlers[c] + COLONY_UPKEEP_SOLDIER * soldiers[c]
+        upkeep = (COLONY_UPKEEP_BASE + COLONY_UPKEEP_SETTLER * settlers[c]
+                  + COLONY_UPKEEP_SOLDIER * soldiers[c] + COLONY_UPKEEP_TANK * tanks[c])
         if s.colonies[c, C_STORE] >= upkeep:
             s.colonies[c, C_STORE] -= upkeep
         else:
@@ -2544,7 +2605,16 @@ def _colonies_live(s):
                     and s.colonies[c, C_ALARM] <= 0
                     and s.colonies[c, C_STORE] >= max(_camp_raid_store(mil), COLONY_CRUSADE_COST)):
                 s.colonies[c, C_STORE] -= COLONY_CRUSADE_COST
-                s.colonies[c, C_RAID] = float(COLONY_CRUSADE_TICKS)
+                # Wealthy veteran camps (or camps responding to heavy soldier casualties) roll out a Siege Tank!
+                heavy = (tanks[c] > 0)
+                if (tanks[c] == 0 and s.colonies[c, C_STORE] >= COLONY_TANK_COST
+                        and (s.colonies[c, C_AGE] >= COLONY_TANK_MIN_AGE
+                             or s.counters[KILLED_SOLDIERS] >= COLONY_TANK_SOLDIER_KILLS)):
+                    if _spawn_human(s, c, TANK, cy, cx):
+                        s.colonies[c, C_STORE] -= COLONY_TANK_COST
+                        tanks[c] += 1
+                        heavy = True
+                s.colonies[c, C_RAID] = float(COLONY_HEAVY_CRUSADE_TICKS if heavy else COLONY_CRUSADE_TICKS)
             if settlers[c] < max_set and s.colonies[c, C_STORE] >= COLONY_SETTLER_COST:
                 if _spawn_human(s, c, SETTLER, cy, cx):
                     s.colonies[c, C_STORE] -= COLONY_SETTLER_COST
@@ -2580,14 +2650,15 @@ def _critters_live(s, reward, done):
                     s.occ[s.c_y[i], s.c_x[i]] = 0
                     s.c_kind[i] = NONE
             continue
-        if kind == SOLDIER:
+        if kind == SOLDIER or kind == TANK:
             _soldier_act(s, i, reward, done)
             c = s.c_home[i]
             if 0 <= c < MAX_COLONIES and s.colonies[c, C_ALIVE] > 0:
-                max_hp = _camp_soldier_hp(s.colonies[c, C_GENE + H_FORTIFY])
-                s.c_hp[i] = min(max_hp, s.c_hp[i] + 0.006)
+                fort = s.colonies[c, C_GENE + H_FORTIFY]
+                max_hp = _camp_tank_hp(fort) if kind == TANK else _camp_soldier_hp(fort)
+                s.c_hp[i] = min(max_hp, s.c_hp[i] + (0.008 if kind == TANK else 0.006))
             else:
-                s.c_hp[i] -= 0.004  # orphaned soldiers fade without a camp
+                s.c_hp[i] -= 0.004  # orphaned soldiers and tanks fade without a camp
                 if s.c_hp[i] <= 0:
                     s.occ[s.c_y[i], s.c_x[i]] = 0
                     s.c_kind[i] = NONE
