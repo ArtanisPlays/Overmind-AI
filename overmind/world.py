@@ -1106,11 +1106,10 @@ def lay(s, kind, ry, rx, region, seen, brood, strain=0, bite=DEFAULT_TRAIT, shel
         if n == 0:
             break
         cost = egg_cost(s, kind, ty, tx, bite, shell, haul, sight)
-        # First egg can stretch a slightly tight pantry (up to 55% of custom cost), while the
-        # ledger still charges full true cost so expensive monsters never get a hidden discount.
-        if s.store[0] < cost and (laid > 0 or s.store[0] < 0.55 * cost):
+        # Strict conservation of mass: every egg pays 100% of its exact designed + distance food cost.
+        if s.store[0] < cost:
             break
-        paid = min(cost, s.store[0])
+        paid = cost
         if kind == OUTPOST:
             owner = 0
             egg_strain = max(1, min(CEREBRATE_BROODS, strain if strain > 0 else 1))

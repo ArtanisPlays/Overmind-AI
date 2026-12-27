@@ -2038,6 +2038,43 @@ def test_multi_template_morphs_train_and_migrate_from_v17():
         h.pool.shutdown()
 
 
+def test_conserved_living_biomass_has_zero_arbitrage():
+    """Every unit of living Swarm biomass costs >= 1.0 real food spent (no cheap-egg or Outpost arbitrage)."""
+    s = w.new_world(23)
+    s.u_alive[:] = False
+    s.n_alive[1:] = False
+    assert b.swarm_biomass(s) == 0.0
+
+    # 10 food of cheap Zerglings vs 10 food of heavy Ultralisks -> identical living biomass per food spent!
+    tr_ling = (0.05, 0.15, 0.05, 0.90)
+    tr_ultra = (0.90, 0.90, 0.05, 0.40)
+    c_ling = w.trait_egg_cost(w.FIGHTER, *tr_ling)
+    c_ultra = w.trait_egg_cost(w.FIGHTER, *tr_ultra)
+    assert c_ultra > 1.8 * c_ling
+
+    # Laying 1 Ultralisk egg must deduct >= exact intrinsic cost (no 0.55 stretch discount!)
+    s.terrain[:, :] = w.LAND
+    seen = np.ones((w.SIZE, w.SIZE), dtype=np.bool_)
+    cy, cx = int(s.core[0]), int(s.core[1])
+    ry, rx = cy // b.REGION, cx // b.REGION
+    s.store[0] = c_ultra * 0.70  # below true cost: must refuse to lay
+    assert w.lay(s, w.FIGHTER, ry, rx, b.REGION, seen, 1, 0, *tr_ultra) == 0
+    s.store[0] = c_ultra * 1.50
+    before = float(s.store[0])
+    laid = w.lay(s, w.FIGHTER, ry, rx, b.REGION, seen, 1, 0, *tr_ultra)
+    assert laid == 1
+    paid = before - float(s.store[0])
+    assert paid >= c_ultra - 1e-6
+
+    # Check exact conservation for 1 living Ultralisk and 1 living Cerebrate
+    s.u_alive[0] = True
+    s.u_kind[0] = w.FIGHTER
+    s.u_traits[0] = tr_ultra
+    assert abs(b.swarm_biomass(s) * 100.0 - c_ultra) < 1e-5
+    s.n_alive[1] = True
+    assert abs(b.swarm_biomass(s) * 100.0 - (c_ultra + b.OUTPOST_TOTAL_COST)) < 1e-5
+
+
 
 
 

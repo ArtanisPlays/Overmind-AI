@@ -65,7 +65,7 @@ RECALL_GATE_CAP = 2.5  # spectral-norm ceiling on GRU reset/update gates W_hh_r,
 DRONE_LEARNING_RATE = 1e-3
 GAMMA = 0.99
 LAMBDA = 0.95
-GAMMA_HIVE = 0.99  # per 8-tick Overmind thought (~800-tick / 1-season biomass horizon)
+GAMMA_HIVE = 0.995  # per 8-tick Overmind thought (~1,600-tick / full 4-season year biomass horizon)
 LAMBDA_HIVE = 0.95
 CLIP = 0.2
 VALUE_WEIGHT = 0.5
@@ -629,13 +629,29 @@ def credit_regions(credit, group, pos, groups, cell=REGION, grid=REGIONS):
     return out.view(2, groups, grid, grid)
 
 
-def swarm_biomass(s):
-    """Single un-hackable organism objective: living Swarm population (drones / 100).
+OUTPOST_TOTAL_COST = w.BASE_EGG_COST[w.OUTPOST] + w.EGG_TICKS[w.OUTPOST] * w.OUTPOST_FEED
 
-    Zero fake outpost multipliers or egg-cost inflation: Cerebrates, Fighters, traits, and
-    reserves only pay off to the exact extent they sustain more living drones over the future.
+
+def swarm_biomass(s):
+    """Exact Conserved Living Biomass (hundreds of food-equivalents embodied in the living Swarm).
+
+    Strict conservation of mass (>= 1.0 real harvested food spent per 1.0 living biomass):
+    10 food of cheap Zerglings == 10 food of heavy Ultralisks == 10 food of Creep Cerebrates.
+    Eliminates both termite-headcount bias and stat/outpost arbitrage; only quality, survival,
+    food throughput, and winning wars can grow it over the 1-year horizon.
     """
-    return float(s.u_alive.sum()) / 100.0
+    alive = s.u_alive
+    drone_mass = 0.0
+    if alive.any():
+        k = s.u_kind[alive]
+        tr = s.u_traits[alive]
+        base = np.where(k == w.FIGHTER, w.BASE_EGG_COST[w.FIGHTER], w.BASE_EGG_COST[w.WORKER])
+        load = (0.55 * (tr[:, 0] ** 1.6) + 0.50 * (tr[:, 1] ** 1.6)
+                + 0.45 * (tr[:, 2] ** 1.6) + 0.10 * (tr[:, 3] ** 1.6))
+        synergy = 0.12 * (tr[:, 0] + tr[:, 1] + tr[:, 2]) ** 2
+        drone_mass = float((base + load + synergy).sum())
+    cer_mass = float(s.n_alive[1:].sum()) * OUTPOST_TOTAL_COST
+    return (drone_mass + cer_mass) / 100.0
 
 
 class Memory:
