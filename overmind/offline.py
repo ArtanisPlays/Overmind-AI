@@ -202,6 +202,8 @@ def record_shard(
     thoughts: int = 768,
     scatter: float = 0.0,
     sample_lay: bool = True,
+    gamma: float = b.GAMMA_HIVE,
+    tail_window: int = 32,
     device: str | None = None,
     log_every: int = 128,
 ) -> dict:
@@ -258,7 +260,9 @@ def record_shard(
     finally:
         hive.pool.shutdown()
 
-    returns = compute_realized_returns(buf_biomass, b.GAMMA_HIVE)
+    returns = compute_realized_returns(buf_biomass, gamma, tail_window=tail_window)
+    camps_total = int(sum(int(s.counters[w.CAMPS_SACKED]) for s in hive.worlds))
+    tanks_total = int(sum(int(s.counters[w.KILLED_TANKS]) for s in hive.worlds))
     meta = {
         "teacher": str(teacher_path),
         "mode": mode,
@@ -267,12 +271,15 @@ def record_shard(
         "thoughts": thoughts,
         "scatter": scatter,
         "sample_lay": sample_lay,
+        "gamma": gamma,
         "mean_pop": float(buf_pop.float().mean().item()),
         "end_pop": float(buf_pop[-32:].float().mean().item()),
         "mean_biomass": float(buf_biomass.mean().item() * 100.0),
         "mean_return": float(returns[:-128].mean().item() * 100.0) if thoughts > 128 else float(returns.mean().item() * 100.0),
         "max_return": float(returns.max().item() * 100.0),
         "mean_cer": float(buf_cer.float().mean().item()),
+        "camps_sacked_per_world": round(camps_total / max(1, n_w), 2),
+        "tanks_killed_per_world": round(tanks_total / max(1, n_w), 2),
         "elapsed_s": round(time.perf_counter() - t0, 1),
     }
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -304,7 +311,8 @@ def record_shard(
 class ReplayArchive:
     """In-RAM multi-lineage replay archive serving causal sequence chunks to the GPU."""
 
-    def __init__(self, shard_paths: list[Path], *, tail_guard: int = 128, chunk_len: int = b.TEMPORAL_WINDOW):
+    def __init__(self, shard_paths: list[Path], *, tail_guard: int = 128, chunk_len: int = b.TEMPORAL_WINDOW,
+                 return_gamma: float | None = None, tail_window: int = 64):
         self.shards = []
         self.chunk_len = chunk_len
         self.tail_guard = tail_guard
@@ -313,6 +321,8 @@ class ReplayArchive:
         total_thoughts = 0
         for si, path in enumerate(shard_paths):
             d = torch.load(path, map_location="cpu", weights_only=False)
+            if return_gamma is not None:
+                d["returns"] = compute_realized_returns(d["biomass"], gamma=return_gamma, tail_window=tail_window)
             t_len, n_w = d["biomass"].shape
             usable = max(chunk_len, t_len - tail_guard)
             max_start = max(0, usable - chunk_len)
@@ -397,9 +407,9 @@ class ReplayArchive:
             t_len, n_w = d["biomass"].shape
             usable = max(1, t_len - self.tail_guard)
             v_pred = torch.zeros((t_len, n_w), dtype=torch.float32)
-            # Process 4 worlds at a time under no_grad with live GRU + KV cache carry (~2.2 GB VRAM).
-            for w0 in range(0, n_w, 4):
-                w1 = min(n_w, w0 + 4)
+            # Process 2 worlds at a time under no_grad to stay strictly below the 4.5 GB WDDM wall.
+            for w0 in range(0, n_w, 2):
+                w1 = min(n_w, w0 + 2)
                 bw = w1 - w0
                 rec = torch.zeros((bw, b.TOKENS, recall_size), device=device)
                 kv = None
@@ -563,6 +573,9 @@ def train_xxl_awr(
     beta: float = 2.0,
     max_weight: float = 20.0,
     chunk_len: int = b.TEMPORAL_WINDOW,
+    tail_guard: int = 128,
+    return_gamma: float | None = None,
+    tail_window: int = 64,
     seed: int = 777,
     device: str | None = None,
     log_every: int = 40,
@@ -573,8 +586,9 @@ def train_xxl_awr(
     rng = np.random.default_rng(seed)
     t_start = time.perf_counter()
 
-    print(f"Loading archive ({len(shard_paths)} shards)...", flush=True)
-    archive = ReplayArchive(shard_paths, chunk_len=chunk_len)
+    print(f"Loading archive ({len(shard_paths)} shards, gamma={return_gamma or 'shard-default'}, tail_guard={tail_guard})...", flush=True)
+    archive = ReplayArchive(shard_paths, tail_guard=tail_guard, chunk_len=chunk_len,
+                            return_gamma=return_gamma, tail_window=tail_window)
     print(f"Archive ready: {len(archive.windows)} world-trajectories, "
           f"{archive.total_usable_thoughts:,} usable thoughts ({archive.total_usable_thoughts * b.THOUGHT_EVERY:,} world-ticks).",
           flush=True)

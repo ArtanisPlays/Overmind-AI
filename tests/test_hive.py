@@ -1185,7 +1185,7 @@ def test_human_colony_lifecycle_alarm_and_sack():
     assert s.terrain[cy - 2, cx] == w.LAND and s.terrain[cy + 2, cx] == w.LAND
     assert s.terrain[cy, cx - 2] == w.LAND and s.terrain[cy, cx + 2] == w.LAND
     assert w.count_critters(s, w.CAMP) == 1
-    assert w.count_critters(s, w.SETTLER) == 2 and w.count_critters(s, w.SOLDIER) == 1
+    assert w.count_critters(s, w.SETTLER) == 2 and w.count_critters(s, w.SOLDIER) == 2
 
     # Settlers harvest food and grow the camp economy (stockpile + newly trained humans).
     start_store = float(s.colonies[0, 3])
@@ -1544,7 +1544,7 @@ def test_winter_torpor_and_human_camp_upkeep():
     cy, cx = (40, 40) if not w._near_core(sc, 40, 40, 25) else (120, 120)
     assert w.found_colony_at(sc, cy, cx)
     sc.colonies[0, w.C_STORE] = 0.2
-    for _ in range(2500):
+    for _ in range(6000):
         w._colonies_live(sc)
     assert sc.colonies[0, w.C_ALIVE] == 0.0 and w.count_critters(sc, w.CAMP) == 0
 
@@ -1734,12 +1734,17 @@ def test_warband_crusade_core_siege_and_collapse():
     cy, cx = (hy + 20, hx) if hy + 25 < w.SIZE else (hy - 20, hx)
     genes = np.array([0.9, 0.0, 0.8, 0.0, 0.0], np.float64)
     assert w.found_colony_with_genome(s, cy, cx, genes, 1.0)
-    assert w._spawn_human(s, 0, w.SOLDIER, cy, cx)  # >= 2 soldiers
+    # Tier 0 (0 camps sacked): frontier camp stays defensive and does NOT launch Crusades yet.
     s.colonies[0, w.C_STORE] = 12.0
-    s.clock[w.TICK] = 20  # trigger crusade launch on % 20 == 0
+    s.clock[w.TICK] = 20
+    w._colonies_live(s)
+    assert s.colonies[0, w.C_RAID] == 0.0
+    # Tier 1 (after losing 1 camp): humanity mobilizes and launches Crusades!
+    s.counters[w.CAMPS_SACKED] = w.COLONY_ESCALATE_CAMPS
+    s.colonies[0, w.C_STORE] = 10.0  # below CRUSADE+TANK cost so this tests standard soldier crusade
     w._colonies_live(s)
     assert s.colonies[0, w.C_RAID] == w.COLONY_CRUSADE_TICKS
-    assert s.colonies[0, w.C_STORE] < 12.0 - w.COLONY_CRUSADE_COST + 0.05
+    assert s.colonies[0, w.C_STORE] < 10.0 - w.COLONY_CRUSADE_COST + 0.05
 
     # A soldier breaches right up to the Core, loots food, smashes eggs, and collapses the Core when HP hits 0.
     sol = next(i for i in range(w.MAX_CRITTERS) if s.c_kind[i] == w.SOLDIER)
@@ -1907,20 +1912,31 @@ def test_siege_tank_flat_armor_cleave_and_heavy_crusade():
     assert not s.u_alive[0]  # 1-shot by 0.85 direct shell (0.812 HP)
     assert s.u_hp[2] < w.trait_hp(w.WORKER, 0.08) - 0.40  # splashed by 0.45 cleave
 
-    # 3. Veteran wealthy camp launches a Heavy Crusade and fields 1 Siege Tank.
+    # 3. Escalated camp (after losing a camp) launches a Heavy Crusade with a Siege Tank,
+    #    and newly founded camps after escalation start out with a Siege Tank!
     s2 = empty_field(78)
     s2.terrain[:] = w.LAND
     cy, cx = (60, 60) if not w._near_core(s2, 60, 60, 40) else (180, 180)
     assert w.found_colony_at(s2, cy, cx)
-    assert w._spawn_human(s2, 0, w.SOLDIER, cy, cx)  # ensure >= 2 soldiers
+    assert w.count_critters(s2, w.TANK) == 0  # Tier 0: starts without tanks
+    s2.counters[w.CAMPS_SACKED] = w.COLONY_ESCALATE_CAMPS
     s2.colonies[0, w.C_STORE] = 18.0
-    s2.colonies[0, w.C_AGE] = float(w.COLONY_TANK_MIN_AGE + 10)
     s2.clock[w.TICK] = w.DAY_LENGTH // 4  # daylight, divisible by 20
     s2.clock[w.TICK] -= s2.clock[w.TICK] % 20
     w._colonies_live(s2)
     assert w.count_critters(s2, w.TANK) == 1
     assert s2.colonies[0, w.C_RAID] == pytest.approx(w.COLONY_HEAVY_CRUSADE_TICKS)
     assert s2.colonies[0, w.C_STORE] < 18.0 - (w.COLONY_CRUSADE_COST + w.COLONY_TANK_COST) + 0.1
+
+    # 4. A new camp founded at Tier 1 starts out immediately with a Siege Tank, and sacking drops rich 5x5 spoils!
+    cy2, cx2 = (180, 60) if not w._near_core(s2, 180, 60, 40) else (60, 180)
+    assert w.found_colony_at(s2, cy2, cx2)
+    assert w.count_critters(s2, w.TANK) == 2
+    camp2_id = int(-s2.occ[cy2, cx2] - 1)
+    s2.colonies[1, w.C_STORE] = 12.0
+    s2.meat[:, :] = 0.0
+    w.kill_critter(s2, camp2_id)
+    assert float(s2.meat[cy2 - 2:cy2 + 3, cx2 - 2:cx2 + 3].sum()) > 55.0
 
 
 def test_unified_biomass_overmind_ppo_trains_all_heads():

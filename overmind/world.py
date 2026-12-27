@@ -158,8 +158,8 @@ COMBAT_DECAY = 0.97  # fading combat/kill flash (~23-tick half-life)
 NONE, GRAZER, STALKER, GUARDIAN, BEHEMOTH, SETTLER, SOLDIER, CAMP, TANK = range(9)
 CRITTER_NAMES = ("", "Grazer", "Stalker", "Guardian", "Behemoth", "Settler", "Soldier", "Human camp", "Siege tank")
 CRITTER_SIZE = (0.0, 0.3, 0.6, 1.0, 0.8, 0.45, 0.65, 1.0, 1.0)
-CRITTER_HP = (0.0, 0.6, 1.0, 6.0, 8.0, 1.8, 3.6, 12.0, 9.0)
-CRITTER_MEAT = (0.0, 1.8, 2.5, 7.0, 18.0, 3.5, 5.5, 12.0, 14.0)
+CRITTER_HP = (0.0, 0.6, 1.0, 6.0, 8.0, 2.4, 4.4, 18.0, 9.0)
+CRITTER_MEAT = (0.0, 1.8, 2.5, 7.0, 18.0, 3.5, 5.5, 28.0, 14.0)
 
 # Darwinian human colonies: lean frontier tribes, heritable 5-gene lineages, local fission, and a niche-diverse mainland pool.
 MAX_COLONIES = 8
@@ -180,7 +180,9 @@ COLONY_HEAVY_CRUSADE_TICKS = 600  # slower siege tank spearhead gets extra march
 COLONY_CRUSADE_COOLDOWN = 1200  # 1 full season between crusades (or after Core collapse)
 COLONY_CRUSADE_COST = 4.0  # camp food spent to provision a warband crusade
 COLONY_TANK_COST = 7.0  # extra camp stockpile spent to field a Siege Tank in a Heavy Crusade
-COLONY_TANK_MIN_AGE = 1200  # veteran camps (or hives with 25+ soldier kills) escalate to Siege Tanks
+COLONY_ESCALATE_CAMPS = 1  # losing a camp wakes humanity: unlocks Crusades, Siege Tanks & armored expeditions
+COLONY_TOTAL_WAR_CAMPS = 3  # losing 3+ camps triggers Total War (+1 garrison soldier, faster Crusades)
+COLONY_TANK_MIN_AGE = 1200  # kept for backward reference; escalation is now driven by camp losses
 COLONY_TANK_SOLDIER_KILLS = 25
 COLONY_UPKEEP_TANK = 0.0045
 HUMAN_POOL_SIZE = 16
@@ -199,12 +201,12 @@ COLONY_PATIENCE = 800
 COLONY_DISTANCE = 48
 COLONY_SPACING = 24
 COLONY_DRILL_DISTANCE, COLONY_DRILL_REACH = 14, 28
-COLONY_START_STORE = 3.0
+COLONY_START_STORE = 5.0
 COLONY_STORE_CAP = 20.0
 COLONY_UPKEEP_BASE = 0.0020  # camp maintenance + garrison food upkeep so camps can't sit at 20/20 forever
 COLONY_UPKEEP_SETTLER = 0.0014
 COLONY_UPKEEP_SOLDIER = 0.0024
-COLONY_PLUNDER_SCALE = 2.0  # extra meat/plunder burst per unit of human stockpile on sack
+COLONY_PLUNDER_SCALE = 3.0  # rich 5x5 meat/plunder burst per unit of human stockpile on sack
 COLONY_SETTLER_COST = 2.0
 COLONY_SOLDIER_COST = 3.5
 COLONY_EXPAND_COST = 14.0
@@ -1334,11 +1336,13 @@ def _outposts_live(s):
 
 
 @njit(cache=True)
-def _drop_meat(s, y, x, amount):
-    for yy in range(max(0, y - 1), min(SIZE, y + 2)):
-        for xx in range(max(0, x - 1), min(SIZE, x + 2)):
+def _drop_meat(s, y, x, amount, radius=1):
+    side = 2 * radius + 1
+    per_tile = amount / (side * side)
+    for yy in range(max(0, y - radius), min(SIZE, y + radius + 1)):
+        for xx in range(max(0, x - radius), min(SIZE, x + radius + 1)):
             if s.terrain[yy, xx] == LAND:
-                s.meat[yy, xx] = min(3.0, s.meat[yy, xx] + amount / 9)
+                s.meat[yy, xx] = min(3.0, s.meat[yy, xx] + per_tile)
 
 
 @njit(cache=True)
@@ -1415,7 +1419,9 @@ def kill_critter(s, i):
             _palisade(s, int(s.colonies[c, C_Y]), int(s.colonies[c, C_X]), False)
             s.colonies[c, :] = 0.0
             _orphan_colony(s, c)
-    _drop_meat(s, y, x, drop)
+        _drop_meat(s, y, x, drop, 2)
+    else:
+        _drop_meat(s, y, x, drop, 1)
     s.c_kind[i] = NONE
 
 
@@ -2000,8 +2006,24 @@ def _camp_raid_store(militancy):
 
 
 @njit(cache=True)
+def human_escalation_tier(s):
+    """Human mobilization tier driven by sacked camps (extensible hook for future human tech).
+
+    0: Peaceful frontier settlers (defensive garrison only, no Crusades or Siege Tanks).
+    1: Mechanized mobilization (after 1st camp lost: Heavy Crusades + new camps start with a Siege Tank).
+    2: Total War (after 3+ camps lost: +1 max soldier per camp and 2x faster Crusade mobilization).
+    """
+    lost = s.counters[CAMPS_SACKED]
+    if lost >= COLONY_TOTAL_WAR_CAMPS:
+        return 2
+    if lost >= COLONY_ESCALATE_CAMPS:
+        return 1
+    return 0
+
+
+@njit(cache=True)
 def _camp_max_hp(fortify):
-    return 6.5 + 6.5 * fortify
+    return 12.0 + 10.0 * fortify
 
 
 @njit(cache=True)
@@ -2011,12 +2033,12 @@ def _camp_expand_cost(fortify):
 
 @njit(cache=True)
 def _camp_repair_rate(fortify):
-    return 0.010 + 0.015 * fortify
+    return 0.015 + 0.020 * fortify
 
 
 @njit(cache=True)
 def _camp_soldier_hp(fortify):
-    return 1.8 + 1.2 * fortify
+    return 2.6 + 1.8 * fortify
 
 
 @njit(cache=True)
@@ -2251,7 +2273,11 @@ def found_colony_with_genome(s, cy, cx, genes, gen):
     start_settlers = min(2, _camp_max_settlers(genes[H_MILITANCY]))
     for _ in range(start_settlers):
         _spawn_human(s, slot, SETTLER, cy, cx)
-    _spawn_human(s, slot, SOLDIER, cy, cx)
+    start_soldiers = min(2, _camp_max_soldiers(genes[H_MILITANCY]))
+    for _ in range(start_soldiers):
+        _spawn_human(s, slot, SOLDIER, cy, cx)
+    if human_escalation_tier(s) >= 1:
+        _spawn_human(s, slot, TANK, cy, cx)
     return True
 
 
@@ -2652,7 +2678,7 @@ def _colonies_live(s):
             s.colonies[c, C_STORE] -= upkeep
         else:
             s.colonies[c, C_STORE] = 0.0
-            s.c_hp[ci] -= 0.008
+            s.c_hp[ci] -= 0.004
             if s.c_hp[ci] <= 0:
                 _record_colony_fitness(s, c)
                 _palisade(s, cy, cx, False)
@@ -2662,6 +2688,8 @@ def _colonies_live(s):
                 s.c_kind[ci] = NONE
                 active -= 1
                 continue
+        tier = human_escalation_tier(s)
+        crusade_cd = COLONY_CRUSADE_COOLDOWN // 2 if tier >= 2 else COLONY_CRUSADE_COOLDOWN
         if s.colonies[c, C_ALARM] > 0:
             s.colonies[c, C_ALARM] -= 1.0
         elif settlers[c] > 0 and s.colonies[c, C_STORE] > 0.2 and s.c_hp[ci] < max_hp:
@@ -2669,24 +2697,22 @@ def _colonies_live(s):
         if s.colonies[c, C_RAID] > 0:
             s.colonies[c, C_RAID] -= 1.0
             if s.colonies[c, C_RAID] <= 0.0:
-                s.colonies[c, C_RAID] = -float(COLONY_CRUSADE_COOLDOWN)
+                s.colonies[c, C_RAID] = -float(crusade_cd)
         elif s.colonies[c, C_RAID] < 0:
             s.colonies[c, C_RAID] = min(0.0, s.colonies[c, C_RAID] + 1.0)
         if s.clock[TICK] % 20 == 0:
             max_set = _camp_max_settlers(mil)
-            max_sol = _camp_max_soldiers(mil)
+            max_sol = _camp_max_soldiers(mil) + (1 if tier >= 2 else 0)
             exp_cost = _camp_expand_cost(fort)
             noc = s.colonies[c, C_GENE + H_NOCTURNAL]
-            can_crusade = (not is_night(s)) or (noc >= 0.60)
+            can_crusade = (tier >= 1) and ((not is_night(s)) or (noc >= 0.60))
             if (can_crusade and soldiers[c] >= 2 and s.colonies[c, C_RAID] == 0.0
                     and s.colonies[c, C_ALARM] <= 0
                     and s.colonies[c, C_STORE] >= max(_camp_raid_store(mil), COLONY_CRUSADE_COST)):
                 s.colonies[c, C_STORE] -= COLONY_CRUSADE_COST
-                # Wealthy veteran camps (or camps responding to heavy soldier casualties) roll out a Siege Tank!
+                # Escalated camps (after losing a camp) roll out a Siege Tank to spearhead Heavy Crusades!
                 heavy = (tanks[c] > 0)
-                if (tanks[c] == 0 and s.colonies[c, C_STORE] >= COLONY_TANK_COST
-                        and (s.colonies[c, C_AGE] >= COLONY_TANK_MIN_AGE
-                             or s.counters[KILLED_SOLDIERS] >= COLONY_TANK_SOLDIER_KILLS)):
+                if tanks[c] == 0 and s.colonies[c, C_STORE] >= COLONY_TANK_COST:
                     if _spawn_human(s, c, TANK, cy, cx):
                         s.colonies[c, C_STORE] -= COLONY_TANK_COST
                         tanks[c] += 1
