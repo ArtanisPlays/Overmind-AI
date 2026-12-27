@@ -38,8 +38,8 @@ from . import world as w
 
 torch.set_float32_matmul_precision("high")  # plenty for this, and noticeably faster
 
-SAVE_VERSION = 18  # 1: splitting hive. 2,3: early. 4: smart drones. 5: dim nests. 6: no strains/herds.
-LOADABLE_VERSIONS = (13, 14, 15, 16, 17, SAVE_VERSION)  # 17: Unified Biomass PPO. 18: Multi-caste morph templates.
+SAVE_VERSION = 19  # 1: splitting hive. 2,3: early. 4: smart drones. 5: dim nests. 6: no strains/herds.
+LOADABLE_VERSIONS = (13, 14, 15, 16, 17, 18, SAVE_VERSION)  # 18: Multi-caste morphs. 19: XXL KV-cached temporal memory.
 # 7: 4 identical strains. 8: fixed 4 morphs. 9: continuous egg traits + micro.
 # 10: swarm awareness + human colonies + GRU guardrail. 11: topographic elevation + day/night rhythms.
 # 12: Darwinian human camp lineages + archipelago gene pool. 13: 256x256 continent + Cerebrate tactical sub-brains.
@@ -105,7 +105,15 @@ HEADS = 8
 GEOMETRY = True  # regions know each other by where they lie from one another, not by fixed addresses
 PATTERNS = 32  # ways of looking around that each thought can mix
 RECALL = 128  # numbers each region carries from one thought to the next
-SIZES = {"standard": (WIDTH, RECALL), "large": (384, 192), "xl": (512, 256)}
+SIZES = {"standard": (WIDTH, RECALL), "large": (384, 192), "xl": (512, 256), "xxl": (640, 320)}
+# (spatial_layers, heads, temporal_layers, grad_checkpoint) per size; standard/large/xl stay 100% legacy-identical.
+SIZE_SPECS = {
+    "standard": (LAYERS, HEADS, 0, False),
+    "large": (LAYERS, HEADS, 0, False),
+    "xl": (LAYERS, HEADS, 0, False),
+    "xxl": (3, 10, 2, True),
+}
+TEMPORAL_WINDOW = 64  # thoughts of causal KV-cached executive memory (64 * 8 = 512 ticks)
 KNOWN = w.N_CHANNELS + 1  # the remembered map plus how fresh each memory is
 # Things that fill one tile (or a small carcass). Averaged over a region they would fade to nothing, so they are counted.
 SINGLES = [2, 3, 4, 5, 6, 7, 8, w.EGG_CHANNEL, w.NEST_CHANNEL, w.FIGHTER_CHANNEL, w.FLESH_CHANNEL,
@@ -167,8 +175,9 @@ class Geometry(nn.Module):
     offset means the same everywhere, so what is learned about one home holds for any other.
     """
 
-    def __init__(self, width=WIDTH):
+    def __init__(self, width=WIDTH, heads=HEADS):
         super().__init__()
+        self.heads = heads
         span = 2 * REGIONS - 1
         axis = torch.arange(REGIONS)
         y, x = (t.flatten() for t in torch.meshgrid(axis, axis, indexing="ij"))
@@ -181,15 +190,92 @@ class Geometry(nn.Module):
         far = (step[None, :, None] - aim[:, :1, None]) ** 2 + (step[None, None] - aim[:, 1:, None]) ** 2
         self.patterns = nn.Parameter(torch.exp(-far / (2 * size[:, None, None] ** 2)).flatten(1))
         self.hive, self.regions = nn.Linear(width, 64), nn.Linear(width, 64)
-        self.mix = nn.Linear(64, HEADS * PATTERNS)
+        self.mix = nn.Linear(64, heads * PATTERNS)
         nn.init.zeros_(self.mix.weight)  # a newborn looks everywhere alike
         nn.init.zeros_(self.mix.bias)
 
     def forward(self, x):
         gist = self.hive(x[:, 0]) + self.regions(x[:, 1:]).amax(1)
-        mix = self.mix(F.gelu(gist)).unflatten(1, (HEADS, PATTERNS))
+        mix = self.mix(F.gelu(gist)).unflatten(1, (self.heads, PATTERNS))
         bias = (mix @ self.patterns)[:, :, self.offset]
         return F.pad(bias, (1, 0, 1, 0)).flatten(0, 1)  # the hive's own token sees all alike
+
+
+class TemporalBlock(nn.Module):
+    """Pre-norm causal temporal Transformer block with relative distance bias and sliding KV cache."""
+
+    def __init__(self, width, heads, max_window=TEMPORAL_WINDOW):
+        super().__init__()
+        if width % heads != 0:
+            raise ValueError(f"width {width} must be divisible by heads {heads}")
+        self.heads = heads
+        self.head_dim = width // heads
+        self.max_window = max_window
+        self.norm1 = nn.LayerNorm(width)
+        self.qkv = nn.Linear(width, 3 * width)
+        self.out_proj = nn.Linear(width, width)
+        self.rel_bias = nn.Parameter(torch.zeros(heads, max_window))
+        self.norm2 = nn.LayerNorm(width)
+        self.ff1 = nn.Linear(width, width * 2)
+        self.ff2 = nn.Linear(width * 2, width)
+
+    def forward(self, x, kv=None):
+        """x: (B, T, W). kv: optional (2, B, H, L_past, D) with L_past < max_window."""
+        b, t, width = x.shape
+        heads, dim = self.heads, self.head_dim
+        h = self.norm1(x)
+        q, k, v = self.qkv(h).view(b, t, 3, heads, dim).permute(2, 0, 3, 1, 4).unbind(0)
+        if kv is not None:
+            keep = self.max_window - 1
+            k_past = kv[0][:, :, -keep:] if keep > 0 else kv[0][:, :, :0]
+            v_past = kv[1][:, :, -keep:] if keep > 0 else kv[1][:, :, :0]
+            k_all = torch.cat((k_past.to(k.dtype), k), dim=2)
+            v_all = torch.cat((v_past.to(v.dtype), v), dim=2)
+        else:
+            k_all, v_all = k, v
+        l_all = k_all.shape[2]
+        l_past = l_all - t
+        q_pos = torch.arange(l_past, l_all, device=x.device)[:, None]
+        k_pos = torch.arange(l_all, device=x.device)[None, :]
+        dist = q_pos - k_pos
+        valid = (dist >= 0) & (dist < self.max_window)
+        attn_bias = self.rel_bias[:, dist.clamp(0, self.max_window - 1)].to(q.dtype)
+        attn_bias = attn_bias.masked_fill(~valid[None], float("-inf"))
+        y = F.scaled_dot_product_attention(q, k_all, v_all, attn_mask=attn_bias)
+        x = x + self.out_proj(y.transpose(1, 2).reshape(b, t, width))
+        x = x + self.ff2(F.gelu(self.ff1(self.norm2(x))))
+        keep = self.max_window - 1
+        if keep > 0:
+            k_cache, v_cache = k_all[:, :, -keep:], v_all[:, :, -keep:]
+        else:
+            k_cache, v_cache = k_all[:, :, :0], v_all[:, :, :0]
+        return x, torch.stack((k_cache, v_cache), dim=0)
+
+
+class TemporalMemory(nn.Module):
+    """KV-cached causal Temporal Transformer over the Hive's executive thought stream."""
+
+    def __init__(self, width, heads, layers, max_window=TEMPORAL_WINDOW):
+        super().__init__()
+        self.layers = nn.ModuleList([TemporalBlock(width, heads, max_window) for _ in range(layers)])
+        self.norm_out = nn.LayerNorm(width)
+        self.to_whole = nn.Linear(width, width)
+        self.to_region = nn.Linear(width, width)
+        nn.init.orthogonal_(self.to_whole.weight, 0.02)
+        nn.init.zeros_(self.to_whole.bias)
+        nn.init.orthogonal_(self.to_region.weight, 0.02)
+        nn.init.zeros_(self.to_region.bias)
+
+    def forward(self, seq, kv_cache=None):
+        """seq: (B, T, W). kv_cache: optional (L, 2, B, H, L_past, D)."""
+        h = seq
+        new_kvs = []
+        for idx, layer in enumerate(self.layers):
+            layer_kv = None if kv_cache is None else kv_cache[idx]
+            h, next_kv = layer(h, layer_kv)
+            new_kvs.append(next_kv)
+        out = self.norm_out(h)
+        return self.to_whole(out), self.to_region(out), torch.stack(new_kvs, dim=0)
 
 
 class LoopedThinker(nn.Module):
@@ -205,17 +291,18 @@ class LoopedThinker(nn.Module):
     between regions, which are all that placing and speaking can use, drown in it.
     """
 
-    def __init__(self, width=WIDTH):
+    def __init__(self, width=WIDTH, layers=LAYERS, heads=HEADS, grad_checkpoint=False):
         super().__init__()
+        self.grad_checkpoint = grad_checkpoint
         self.block = nn.ModuleList([
-            nn.TransformerEncoderLayer(width, HEADS, width * 2, dropout=0.0, activation="gelu",
+            nn.TransformerEncoderLayer(width, heads, width * 2, dropout=0.0, activation="gelu",
                                        batch_first=True, norm_first=True)
-            for _ in range(LAYERS)
+            for _ in range(layers)
         ])
         self.key = nn.LayerNorm(width, elementwise_affine=False)
         self.queries = nn.Parameter(torch.zeros(LOOPS + 1, width))  # zero: start as a plain average
         if GEOMETRY:
-            self.geometry = Geometry(width)
+            self.geometry = Geometry(width, heads)
 
     @staticmethod
     def settle(x):
@@ -233,13 +320,20 @@ class LoopedThinker(nn.Module):
             out = out + weights[i].unsqueeze(-1) * past[i]
         return out
 
+    def _run_block(self, h, look):
+        for layer in self.block:
+            h = layer(h, src_mask=look)
+        return h
+
     def forward(self, x):
         past, keys = [x], [self.key(x)]
         look = self.geometry(x).to(x.dtype) if GEOMETRY else None
         for step in range(LOOPS):
             start = h = self.settle(self.gather(step, past, keys))
-            for layer in self.block:
-                h = layer(h, src_mask=look)
+            if self.grad_checkpoint and self.training and torch.is_grad_enabled():
+                h = torch.utils.checkpoint.checkpoint(self._run_block, h, look, use_reentrant=False)
+            else:
+                h = self._run_block(h, look)
             past.append(h - start)
             keys.append(self.key(past[-1]))
         return self.settle(self.gather(LOOPS, past, keys))
@@ -251,6 +345,7 @@ class Overmind(nn.Module):
     def __init__(self, size="standard"):
         super().__init__()
         width, recall_size = SIZES[size]
+        spatial_layers, heads, temporal_layers, grad_ckpt = SIZE_SPECS[size]
         axis = torch.linspace(-1, 1, REGIONS)
         coords = torch.stack(torch.meshgrid(axis, axis, indexing="ij"), dim=-1).view(-1, 2)
         self.register_buffer("coords", coords, persistent=False)
@@ -260,7 +355,8 @@ class Overmind(nn.Module):
             self.place = nn.Parameter(torch.randn(REGIONS**2, width) * 0.02)
         self.recall = nn.GRU(width, recall_size)
         self.recollect = nn.Linear(recall_size, width)
-        self.think = LoopedThinker(width)
+        self.think = LoopedThinker(width, layers=spatial_layers, heads=heads, grad_checkpoint=grad_ckpt)
+        self.temporal = TemporalMemory(width, heads, temporal_layers) if temporal_layers > 0 else None
         self.norm_hive, self.norm_region = nn.LayerNorm(width), nn.LayerNorm(width)
         self.speak = nn.Linear(width, MOODS)
         # Each region can attract or repel drones elsewhere. Give the policy the
@@ -313,11 +409,12 @@ class Overmind(nn.Module):
         with torch.no_grad():
             self.traits_mu.bias.copy_(torch.tensor(TEMPLATE_INIT_BIAS, dtype=self.traits_mu.bias.dtype).flatten())
 
-    def forward(self, views, recall, last=False):
+    def forward(self, views, recall, last=False, *, kv_cache=None, return_kv=False):
         """views: (time, batch, channels, regions, regions). recall: (batch, TOKENS, memory width).
 
-        Returns raw messages, (what, where, worth, strain), and the new recall. With `last`, it only
-        remembers the earlier moments and thinks about the final one.
+        Returns raw messages, (what, where, worth, strain, ...), and the new recall (plus optional
+        updated temporal KV cache when `return_kv=True`). With `last`, it only remembers earlier
+        moments and thinks about the final one.
         """
         time, batch = views.shape[:2]
         seen = views.flatten(3).transpose(2, 3)
@@ -332,11 +429,18 @@ class Overmind(nn.Module):
         if last:
             x, memory = x[-1:], memory[-1:]
         near_use = near[-1:] if last else near
+        n_t = 1 if last else time
         inp = (x + self.recollect(memory)).flatten(0, 1)
         thought = self.think(inp)
         # Preserve direct normalized globals+GRU residual into `whole` so laying & critic never go blind.
         whole = (self.norm_hive(thought[:, 0]) + F.layer_norm(inp[:, 0], (inp.shape[-1],))) * 0.70710678
         thought = self.norm_region(thought[:, 1:])
+        new_kv = None
+        if self.temporal is not None:
+            whole_seq = whole.view(n_t, batch, -1).transpose(0, 1)
+            dw, dr, new_kv = self.temporal(whole_seq, kv_cache=kv_cache)
+            whole = whole + dw.transpose(0, 1).reshape(n_t * batch, -1)
+            thought = thought + dr.transpose(0, 1).reshape(n_t * batch, 1, -1)
 
         # Only explored/frontier passable land can attract or repel: neither mapped ocean (ch0 >= 0.45)
         # nor deep unseen ocean behind the shoreline (fresh == 0) can act as a gravity sink.
@@ -410,7 +514,10 @@ class Overmind(nn.Module):
         trait_std = self.traits_logstd.clamp(-2.0, 0.25).exp()
         laying = (self.what(whole), self.where(thought).transpose(1, 2), self.worth(whole)[:, 0],
                   self.strain(whole), trait_mu, trait_std, self.morph_w(whole), self.morph_f(whole))
-        return raw, laying, recall.view(batch, TOKENS, self.recall.hidden_size)
+        recall_out = recall.view(batch, TOKENS, self.recall.hidden_size)
+        if return_kv:
+            return raw, laying, recall_out, new_kv
+        return raw, laying, recall_out
 
 
 class Seer(nn.Module):
@@ -664,6 +771,7 @@ class Memory:
         slots = worlds * w.MAX_UNITS
         self.views = torch.zeros((THOUGHTS, worlds, OVERMIND_CHANNELS, REGIONS, REGIONS), device=device)
         self.recall = torch.zeros((worlds, TOKENS, recall_size), device=device)  # as the rollout began
+        self.temporal_kv = None  # optional KV cache snapshot at rollout start (XXL)
         self.scatter = torch.zeros((THOUGHTS, worlds, MESSAGES, REGIONS, REGIONS), device=device)  # variations tried
         self.said = torch.zeros_like(self.scatter)  # what was said with them, before squashing
         # Local 4x4 Cerebrate rollout buffers (half precision to keep VRAM tiny).
@@ -764,6 +872,7 @@ class Hive:
         self.c_raw = torch.zeros_like(self.c_moods)
         self.c_scatter = torch.zeros_like(self.c_moods)
         self.recall = torch.zeros(count, TOKENS, recall_size, device=self.device)
+        self.temporal_kv = None
         self.since_thought = THOUGHT_EVERY
 
         # Forecasts, per world and horizon, and the living they are checked against.
@@ -802,13 +911,13 @@ class Hive:
         recall_w = [p for name, p in self.brain.named_parameters()
                     if name.startswith("overmind.recall.weight")]
         think_w = [p for name, p in self.brain.named_parameters()
-                   if name.startswith("overmind.think.block.") and p.ndim >= 2]
+                   if name.startswith(("overmind.think.block.", "overmind.temporal.layers.")) and p.ndim >= 2]
         decay_ids = {id(p) for p in recall_w} | {id(p) for p in think_w}
         mind = [p for name, p in self.brain.named_parameters()
                 if name.startswith(("overmind.", "cerebrate.", "film.")) and id(p) not in decay_ids]
         mind_ids = {id(p) for p in mind} | decay_ids
         drones = [p for p in self.brain.parameters() if id(p) not in mind_ids]
-        mind_rate = XL_LEARNING_RATE if self.size == "xl" else LEARNING_RATE
+        mind_rate = XL_LEARNING_RATE if self.size in ("xl", "xxl") else LEARNING_RATE
         fused = self.device.type == "cuda"
         self.optimizers = [
             torch.optim.Adam(drones, DRONE_LEARNING_RATE, eps=1e-5, fused=fused),
@@ -1003,14 +1112,19 @@ class Hive:
         v[:, KNOWN + 2:KNOWN + 2 + GLOBALS] = torch.from_numpy(situation).to(self.device)[:, :, None, None]
 
         before = self.recall[:n].clone()
+        kv_in = self.temporal_kv
+        if kv_in is not None and kv_in.shape[2] != n:
+            kv_in = kv_in[:, :, :n] if kv_in.shape[2] > n else None
         use_bf16 = torch.get_float32_matmul_precision() != "highest"
         with torch.autocast(self.device.type, torch.bfloat16, enabled=use_bf16):
-            raw, laying, recall = self.brain.overmind(v[None], before)
+            raw, laying, recall, new_kv = self.brain.overmind(v[None], before, kv_cache=kv_in, return_kv=True)
             if self.overmind_on and self.cerebrates_on and aura.any():
                 c_raw = self.brain.cerebrate(fv, aura, raw)
             else:
                 c_raw = torch.zeros_like(self.c_raw[:n])
         self.raw[:n], self.recall[:n], self.c_raw[:n] = raw.float(), recall.float(), c_raw.float()
+        if new_kv is not None:
+            self.temporal_kv = new_kv.float().detach()
         laying = tuple(t.float() for t in laying)
         self.last_hive_value[:n] = laying[2]
         self.info["hive_value"] = float(laying[2][0].item()) * 100.0
@@ -1104,6 +1218,9 @@ class Hive:
 
         starting = self.learning and self.t % THOUGHT_EVERY == 0
         before = self.recall.clone() if self.learning and (self.t == 0 or self.t == ROLLOUT) else self.recall
+        before_kv = (self.temporal_kv.clone()
+                     if self.learning and (self.t == 0 or self.t == ROLLOUT) and self.temporal_kv is not None
+                     else None)
         if starting or self.since_thought >= THOUGHT_EVERY:
             self._think(self._survey())
             self.since_thought = 0
@@ -1164,6 +1281,7 @@ class Hive:
                     m.node_inflow[k, wi] = s.n_inflow
             if t == 0:
                 m.recall = before
+                m.temporal_kv = before_kv
             m.valid[t] = alive
             if len(slots):
                 m.stats[t, slots], m.pos[t, slots], m.choice[t, slots] = senses, here, chosen.T
@@ -1748,7 +1866,8 @@ class Hive:
         has_aura = False
         with torch.autocast(self.device.type, torch.bfloat16):  # about twice as fast
             if with_overmind:
-                raw_moods, laying, _ = self.brain.overmind(m.views[:, group], m.recall[group])
+                kv_g = None if m.temporal_kv is None else m.temporal_kv[:, :, group]
+                raw_moods, laying, _ = self.brain.overmind(m.views[:, group], m.recall[group], kv_cache=kv_g)
                 thought = t // THOUGHT_EVERY * len(group) + torch.searchsorted(group, world)
                 aura = m.aura[:, group].flatten(0, 1).float()
                 has_aura = bool(self.overmind_on and self.cerebrates_on and aura.any())
@@ -1770,11 +1889,12 @@ class Hive:
                             chunks = []
                             for s_i in range(0, n_w, 3):
                                 e_i = min(n_w, s_i + 3)
-                                rm, _, _ = self.brain.overmind(m.views[:, s_i:e_i], m.recall[s_i:e_i])
+                                kv_c = None if m.temporal_kv is None else m.temporal_kv[:, :, s_i:e_i]
+                                rm, _, _ = self.brain.overmind(m.views[:, s_i:e_i], m.recall[s_i:e_i], kv_cache=kv_c)
                                 chunks.append(rm.float().view(THOUGHTS, e_i - s_i, *rm.shape[1:]))
                             settled_macro = torch.cat(chunks, dim=1).flatten(0, 1)
                         else:
-                            settled_macro, _, _ = self.brain.overmind(m.views, m.recall)
+                            settled_macro, _, _ = self.brain.overmind(m.views, m.recall, kv_cache=m.temporal_kv)
                             settled_macro = settled_macro.float()
                         self.settled_moods = self._voice(settled_macro + m.scatter.flatten(0, 1))
                         aura_all = m.aura.flatten(0, 1).float()
@@ -1934,6 +2054,7 @@ class Hive:
                            for s in self.worlds],
                 "known": self.all_known,
                 "recall": self.recall,
+                **({"temporal_kv": self.temporal_kv} if self.temporal_kv is not None else {}),
                 "moods": self.all_moods,
                 "seer": self.seer.state_dict(),
                 "seer_optimizer": self.seer.optimizer.state_dict(),
@@ -1970,6 +2091,7 @@ class Hive:
         self.c_raw.zero_()
         self.c_scatter.zero_()
         self.recall = torch.zeros_like(self.recall)
+        self.temporal_kv = None
         if "worlds" in data:
             n = min(len(self.worlds), len(data["worlds"]))  # fewer or extra dreams are fine
             version = data["version"]
@@ -1989,6 +2111,10 @@ class Hive:
             else:
                 self.all_moods[:n] = data["moods"][:n]
             self.recall[:n] = data["recall"][:n]
+            if self.brain.overmind.temporal is not None and data.get("temporal_kv") is not None:
+                saved_kv = data["temporal_kv"]
+                if saved_kv.shape[2] >= n:
+                    self.temporal_kv = saved_kv[:, :, :n].to(self.device).float()
             if len(self.worlds) == len(data["worlds"]):
                 self.seer.load_state_dict(data["seer"])
             else:

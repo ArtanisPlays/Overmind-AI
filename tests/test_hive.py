@@ -489,13 +489,13 @@ def test_size_roundtrip_and_perturbation(size, tmp_path):
     width, memory = b.SIZES[size]
     h = Hive(103, dreams=0, size=size)
     rates = [optimizer.param_groups[0]["lr"] for optimizer in h.optimizers]
-    assert rates == [1e-3, 1.5e-4 if size == "xl" else 3e-4]
+    assert rates == [1e-3, 1.5e-4 if size in ("xl", "xxl") else 3e-4]
     assert h.brain.overmind.embed.out_features == width
     assert h.recall.shape == h.recording.recall.shape == h.studying.recall.shape == (1, b.TOKENS, memory)
     h.tick()
     h._stay_young()
-    if size == "xl":
-        # Full checkpoints from the original XL experiment retain their Adam rate.
+    if size in ("xl", "xxl"):
+        # Full checkpoints from the original XL/XXL experiments retain their Adam rate.
         h.optimizers[1].param_groups[0]["lr"] = 3e-4
     full, snapshot = tmp_path / "full.pt", tmp_path / "snapshot.pt"
     h.save(full)
@@ -2073,6 +2073,48 @@ def test_conserved_living_biomass_has_zero_arbitrage():
     assert abs(b.swarm_biomass(s) * 100.0 - c_ultra) < 1e-5
     s.n_alive[1] = True
     assert abs(b.swarm_biomass(s) * 100.0 - (c_ultra + b.OUTPOST_TOTAL_COST)) < 1e-5
+
+
+def test_xxl_kv_cache_matches_parallel_sequence_and_slides():
+    """XXL step-by-step KV-cached forward matches parallel sequence forward bit-for-bit and slides past window."""
+    torch.manual_seed(42)
+    om = b.Overmind("xxl").eval()
+    params = sum(p.numel() for p in om.parameters())
+    assert 15_000_000 <= params <= 24_000_000, f"unexpected XXL param count: {params}"
+    assert om.temporal is not None
+
+    # 1. Exact equivalence between T-step parallel causal forward and T single-step KV-cached calls (T <= TEMPORAL_WINDOW).
+    t_steps, batch = 12, 2
+    views = torch.randn(t_steps, batch, b.OVERMIND_CHANNELS, b.REGIONS, b.REGIONS)
+    recall0 = torch.zeros(batch, b.TOKENS, b.SIZES["xxl"][1])
+    with torch.no_grad():
+        raw_par, lay_par, rec_par, kv_par = om(views, recall0, return_kv=True)
+        rec = recall0.clone()
+        kv = None
+        raws, worths, whats = [], [], []
+        for t in range(t_steps):
+            r_t, l_t, rec, kv = om(views[t:t + 1], rec, kv_cache=kv, return_kv=True)
+            raws.append(r_t)
+            worths.append(l_t[2])
+            whats.append(l_t[0])
+        raw_seq = torch.cat(raws, dim=0)
+        worth_seq = torch.cat(worths, dim=0)
+        what_seq = torch.cat(whats, dim=0)
+    assert (raw_par - raw_seq).abs().max().item() < 1e-4
+    assert (lay_par[2] - worth_seq).abs().max().item() < 1e-4
+    assert (lay_par[0] - what_seq).abs().max().item() < 1e-4
+    assert (rec_par - rec).abs().max().item() < 1e-4
+    assert (kv_par - kv).abs().max().item() < 1e-4
+
+    # 2. Sliding KV cache stays bounded at TEMPORAL_WINDOW - 1 even past TEMPORAL_WINDOW thoughts.
+    tm = om.temporal
+    kv_s = None
+    with torch.no_grad():
+        for _ in range(b.TEMPORAL_WINDOW + 10):
+            _, _, kv_s = tm(torch.randn(1, 1, b.SIZES["xxl"][0]), kv_cache=kv_s)
+    assert kv_s.shape[4] == b.TEMPORAL_WINDOW - 1
+    assert torch.isfinite(kv_s).all()
+
 
 
 

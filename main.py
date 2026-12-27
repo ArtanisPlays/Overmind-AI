@@ -20,7 +20,7 @@ def main():
     parser.add_argument("--new", action="store_true")
     parser.add_argument("--seed", type=int, default=None)
     parser.add_argument("--brain", type=Path)
-    parser.add_argument("--size", choices=("standard", "large", "xl"),
+    parser.add_argument("--size", choices=("standard", "large", "xl", "xxl"),
                         help="Overmind size (inferred from --brain, otherwise standard)")
     parser.add_argument("--headless", type=int, metavar="TICKS")
     parser.add_argument("--watch", action="store_true", help="inference-only mode (pauses hidden dreams, ~4x faster)")
