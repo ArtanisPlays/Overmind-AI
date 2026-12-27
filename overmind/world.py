@@ -76,8 +76,8 @@ CORE_REGEN = 0.015  # slow recovery when unattacked
 CORE_LOOT = 0.6  # stored food looted per raid blow on the Hive Core
 OUTPOST_UPKEEP = 0.004  # stored food per tick while rooted; an unpaid Cerebrate withers
 CEREBRATE_MOVE_UPKEEP = 0.012  # 3x upkeep while uprooted & crawling (and HP regen pauses)
-CEREBRATE_SPEED = 0.08  # tiles/tick at full pull (~1 tile every 12-13 ticks)
-CEREBRATE_DEADZONE = 0.25  # pull below this keeps the Cerebrate rooted
+CEREBRATE_SPEED = 0.14  # tiles/tick at full pull (~7 ticks/tile: moves 1+ tile per 8-tick thought, ~8 per rollout)
+CEREBRATE_DEADZONE = 0.60  # pull below this keeps Cerebrate rooted (immune to SCATTER=0.3 noise so Creep harvests cleanly)
 CEREBRATE_MIN_SEP = 18  # minimum tile spacing between migrating nodes
 OUTPOST_SPACING = 32
 OUTPOST_HIVE_SIZE = 32
@@ -1315,7 +1315,7 @@ def _outposts_live(s):
                 _step_cerebrate(s, n, py / mag, px / mag)
         else:
             s.n_moving[n] = False
-            s.n_acc[n] = 0.0
+            s.n_acc[n] *= 0.85
             _creep_harvest(s, n)
             if s.store[0] >= OUTPOST_UPKEEP:
                 s.store[0] -= OUTPOST_UPKEEP

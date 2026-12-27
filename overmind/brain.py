@@ -1585,14 +1585,15 @@ class Hive:
                 n_credits.append(oc)
                 n_groups.append((ok * len(self.worlds) + ow) * CALLS + (DRONE_CALLS + orole - 1))
                 n_coords.append(n_pos_t[ok, ow, oo])
-        # Direct inflow delta so even an unpopulated Cerebrate learns to migrate toward active food drops.
+        # Direct inflow delta over the full remaining rollout (up to 56 ticks) so crawling Cerebrates
+        # are graded AFTER they actually move multiple tiles and root on fresh Creep/drop-offs.
         if THOUGHTS > 1:
             n_inflow_t = torch.from_numpy(m.node_inflow).to(self.device)
-            active_n = (n_role_t[:-1, :, 1:] >= 1) & (n_role_t[1:, :, 1:] >= 1)
+            active_n = (n_role_t[:-1, :, 1:] >= 1) & (n_role_t[-1:, :, 1:] >= 1)
             if active_n.any():
                 nk, nw, nn_idx = active_n.nonzero().unbind(1)
                 node_id = nn_idx + 1
-                delta_in = ((n_inflow_t[nk + 1, nw, node_id] - n_inflow_t[nk, nw, node_id]) * 0.25).clamp(-1.0, 1.0)
+                delta_in = ((n_inflow_t[-1, nw, node_id] - n_inflow_t[nk, nw, node_id]) * 0.25).clamp(-1.0, 1.0)
                 nrole = n_role_t[nk, nw, node_id]
                 n_credits.append(delta_in)
                 n_groups.append((nk * len(self.worlds) + nw) * CALLS + (DRONE_CALLS + nrole - 1))
