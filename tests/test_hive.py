@@ -2116,6 +2116,29 @@ def test_xxl_kv_cache_matches_parallel_sequence_and_slides():
     assert torch.isfinite(kv_s).all()
 
 
+def test_outpost_spacing_respects_incubating_eggs():
+    """Incubating OUTPOST eggs reserve OUTPOST_SPACING so Cerebrates never stack on the same region."""
+    s = w.new_world(31)
+    s.terrain[:, :] = w.LAND
+    s.clock[w.OUTPOSTS_ON] = 1
+    s.store[0] = 50.0
+    seen = np.ones((w.SIZE, w.SIZE), dtype=np.bool_)
+    opts = w.lay_options(s, seen, b.REGION)
+    spots = np.argwhere(opts[w.OUTPOST])
+    assert len(spots) > 0
+    ry, rx = int(spots[0, 0]), int(spots[0, 1])
+    assert w.lay(s, w.OUTPOST, ry, rx, b.REGION, seen, 1, 1) == 1
+    opts_after = w.lay_options(s, seen, b.REGION)
+    # Same region and any neighboring region within OUTPOST_SPACING of the incubating egg must be blocked.
+    assert not opts_after[w.OUTPOST, ry, rx]
+    egg_i = int(np.flatnonzero(s.e_alive & (s.e_kind == w.OUTPOST))[0])
+    ey, ex = int(s.e_y[egg_i]), int(s.e_x[egg_i])
+    for ny, nx in np.argwhere(opts_after[w.OUTPOST]):
+        cy, cx = int(ny) * b.REGION + b.REGION // 2, int(nx) * b.REGION + b.REGION // 2
+        assert np.hypot(ey - cy, ex - cx) >= w.OUTPOST_SPACING - 1e-6
+
+
+
 
 
 

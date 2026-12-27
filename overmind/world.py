@@ -1074,9 +1074,15 @@ def lay_options_for(s, seen, region, costs):
                 continue
             cy, cx = ry * region + region // 2, rx * region + region // 2
             dist = nearest_node(s, cy, cx)[1]
+            outpost_dist = dist
+            for i in range(MAX_EGGS):
+                if s.e_alive[i] and s.e_kind[i] == OUTPOST:
+                    d_egg = np.hypot(s.e_y[i] - cy, s.e_x[i] - cx)
+                    if d_egg < outpost_dist:
+                        outpost_dist = d_egg
             for k in range(N_BROODS):
                 if unlocked[k] and s.store[0] >= costs[k, ry, rx] * (1 + DISTANCE_COST * dist):
-                    out[k, ry, rx] = k != OUTPOST or dist >= OUTPOST_SPACING
+                    out[k, ry, rx] = k != OUTPOST or outpost_dist >= OUTPOST_SPACING
     return out
 
 
