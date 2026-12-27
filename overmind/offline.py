@@ -308,6 +308,7 @@ class ReplayArchive:
         self.shards = []
         self.chunk_len = chunk_len
         self.tail_guard = tail_guard
+        self.global_w_mean = 1.0
         self.windows = []  # (shard_idx, world_idx, max_start)
         total_thoughts = 0
         for si, path in enumerate(shard_paths):
@@ -384,8 +385,9 @@ class ReplayArchive:
 
     @torch.no_grad()
     def calibrate_advantages(self, overmind: b.Overmind, device: torch.device,
-                             chunk_len: int = b.TEMPORAL_WINDOW) -> dict:
-        """Run a fast forward sweep across all shards to compute unbiased V_ref(t) and normalized A_t."""
+                             chunk_len: int = b.TEMPORAL_WINDOW,
+                             beta: float = 2.0, max_weight: float = 20.0) -> dict:
+        """Run a fast forward sweep across all shards to compute unbiased V_ref(t), normalized A_t, and global Z."""
         was_train = overmind.training
         overmind.eval()
         recall_size = overmind.recall.hidden_size
@@ -395,9 +397,9 @@ class ReplayArchive:
             t_len, n_w = d["biomass"].shape
             usable = max(1, t_len - self.tail_guard)
             v_pred = torch.zeros((t_len, n_w), dtype=torch.float32)
-            # Process 2 worlds at a time across full trajectory with live GRU + KV cache carry!
-            for w0 in range(0, n_w, 2):
-                w1 = min(n_w, w0 + 2)
+            # Process 4 worlds at a time under no_grad with live GRU + KV cache carry (~2.2 GB VRAM).
+            for w0 in range(0, n_w, 4):
+                w1 = min(n_w, w0 + 4)
                 bw = w1 - w0
                 rec = torch.zeros((bw, b.TOKENS, recall_size), device=device)
                 kv = None
@@ -428,14 +430,21 @@ class ReplayArchive:
         cat_adv = torch.cat(all_adv)
         mean_a = float(cat_adv.mean().item())
         std_a = max(float(cat_adv.std().item()), 1e-4)
+        all_w = []
         for d in self.shards:
             d["adv"] = (d["adv"] - mean_a) / std_a
             usable = max(1, d["biomass"].shape[0] - self.tail_guard)
+            w_u = torch.exp((beta * d["adv"][:usable]).clamp(-6.0, 6.0)).clamp(0.02, max_weight)
+            all_w.append(w_u.flatten())
             per_shard[d["name"]]["norm_adv"] = round(float(d["adv"][:usable].mean().item()), 3)
             per_shard[d["name"]]["pos_frac"] = round(float((d["adv"][:usable] > 0).float().mean().item()), 3)
+            per_shard[d["name"]]["raw_w"] = float(w_u.mean().item())
+        self.global_w_mean = max(float(torch.cat(all_w).mean().item()), 1e-4)
+        for d in self.shards:
+            per_shard[d["name"]]["mean_w"] = round(per_shard[d["name"]].pop("raw_w") / self.global_w_mean, 3)
         if was_train:
             overmind.train()
-        return {"adv_mean": mean_a, "adv_std": std_a, "shards": per_shard}
+        return {"adv_mean": mean_a, "adv_std": std_a, "global_w_mean": self.global_w_mean, "shards": per_shard}
 
 
 def awr_loss(
@@ -444,6 +453,7 @@ def awr_loss(
     *,
     beta: float = 2.0,
     max_weight: float = 20.0,
+    global_w_mean: float = 1.0,
     use_awr: bool = True,
     policy_scale: float = 1.0,
     value_weight: float = 4.0,
@@ -467,12 +477,12 @@ def awr_loss(
     target_g = batch["returns"].flatten()
     val_loss = (F.smooth_l1_loss(worth, target_g, reduction="none", beta=0.1) * valid).sum() / n_valid
 
-    # 2. Advantage weights for policy heads.
+    # 2. Global advantage weights for policy heads (normalized by archive-wide Z so cross-lineage
+    #    advantage contrasts are strictly preserved even at B=1 world per microbatch!).
     if use_awr:
         adv = batch["adv"].flatten()
         w_raw = torch.exp((beta * adv).clamp(-6.0, 6.0)).clamp(0.02, max_weight)
-        w_valid = w_raw * valid
-        w_norm = w_valid / (w_valid.sum() / n_valid).clamp_min(1e-4)
+        w_norm = (w_raw / max(global_w_mean, 1e-4)) * valid
     else:
         w_norm = valid.float()
 
@@ -481,7 +491,7 @@ def awr_loss(
     voice_err = F.smooth_l1_loss(raw, target_raw, reduction="none", beta=0.5).mean(dim=(1, 2, 3))
     voice_loss = (voice_err * w_norm).sum() / n_valid + b.CALM * raw.square().mean()
 
-    # 4. Laying + morph + trait heads (masked to valid frames where a legal choice existed).
+    # 4. Laying + morph + trait heads (divide by frame counts, NOT wa.sum(), so global AWR weights hold!).
     active = batch["lay_active"].flatten() & valid
     lay_loss = torch.zeros((), device=device)
     if active.any():
@@ -496,31 +506,31 @@ def awr_loss(
         morph = batch["lay_morph"].flatten()[active]
         trait_z = batch["lay_trait_z"].flatten(0, 1)[active]
         wa = w_norm[active]
-        wa_sum = wa.sum().clamp_min(1e-4)
 
         rows = torch.arange(len(kind), device=device)
+        n_act = float(len(kind))
         laid = (kind != b.WAIT).float()
         hatches = (kind < w.OUTPOST).float()
         founded = (kind == w.OUTPOST).float()
         is_f = kind == w.FIGHTER
 
-        l_what = -(wa * what_lp[rows, kind]).sum() / wa_sum
+        l_what = -(wa * what_lp[rows, kind]).sum() / n_act
         place = where_lp[rows, kind.clamp(max=w.N_BROODS - 1)]
-        l_where = -(wa * laid * place[rows, region]).sum() / (wa * laid).sum().clamp_min(1e-4)
+        l_where = -(wa * laid * place[rows, region]).sum() / laid.sum().clamp_min(1.0)
         banner_lp = F.log_softmax(lay_act[3], 1)
-        l_strain = -(wa * founded * banner_lp[rows, strain]).sum() / (wa * founded).sum().clamp_min(1e-4)
+        l_strain = -(wa * founded * banner_lp[rows, strain]).sum() / founded.sum().clamp_min(1.0)
         mw_lp = F.log_softmax(lay_act[6], 1)
         mf_lp = F.log_softmax(lay_act[7], 1)
         w_m = morph.clamp(max=b.WORKER_TEMPLATES - 1)
         f_m = morph.clamp(max=b.FIGHTER_TEMPLATES - 1)
         m_lp = torch.where(is_f, mf_lp[rows, f_m], mw_lp[rows, w_m])
-        l_morph = -(wa * hatches * m_lp).sum() / (wa * hatches).sum().clamp_min(1e-4)
+        l_morph = -(wa * hatches * m_lp).sum() / hatches.sum().clamp_min(1.0)
 
         t_slot = torch.where(is_f, b.WORKER_TEMPLATES + f_m, w_m)
         mu = lay_act[4][rows, region, t_slot]
         std = lay_act[5][t_slot]
         t_nll = (0.5 * ((trait_z - mu) / std).square() + std.log()).sum(-1)
-        l_trait = (wa * hatches * t_nll).sum() / (wa * hatches).sum().clamp_min(1e-4)
+        l_trait = (wa * hatches * t_nll).sum() / hatches.sum().clamp_min(1.0)
 
         # Gentle entropy floor keeps policy exploratory enough for Gen-2 self-bootstrapping.
         ent_what = -(what_lp.exp() * what_lp).sum(1).mean()
@@ -533,6 +543,7 @@ def awr_loss(
         "val": float(val_loss.detach().item()),
         "voice": float(voice_loss.detach().item()),
         "lay": float(lay_loss.detach().item()),
+        "w_mean": float((w_norm.sum() / n_valid).detach().item()),
         "w_max": float(w_norm.max().detach().item()),
     }
     return total, metrics
@@ -544,6 +555,7 @@ def train_xxl_awr(
     out_path: Path,
     *,
     size: str = "xxl",
+    resume_from: Path | None = None,
     phase1_steps: int = 240,
     phase2_steps: int = 960,
     grad_accum: int = 2,
@@ -555,7 +567,7 @@ def train_xxl_awr(
     device: str | None = None,
     log_every: int = 40,
 ) -> dict:
-    """Train a fresh XXL Overmind purely on GPU via 2-phase AWR, inheriting Drone/Cerebrate/Seer from donor."""
+    """Train a fresh (or warm-started) XXL Overmind purely on GPU via 2-phase global AWR."""
     dev = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
     torch.manual_seed(seed)
     rng = np.random.default_rng(seed)
@@ -567,26 +579,34 @@ def train_xxl_awr(
           f"{archive.total_usable_thoughts:,} usable thoughts ({archive.total_usable_thoughts * b.THOUGHT_EVERY:,} world-ticks).",
           flush=True)
 
-    # Build fresh target Brain and copy Drone + Cerebrate + Seer from donor checkpoint.
+    # Build target Brain: either warm-start full brain from `resume_from` or fresh Overmind + donor Drone/Cerebrate.
     donor = b.read_checkpoint(donor_ckpt, "cpu")
     brain = b.Brain(size).to(dev)
-    own_sd = brain.state_dict()
-    copied = 0
-    for k, v in donor["brain"].items():
-        if not k.startswith("overmind.") and k in own_sd and own_sd[k].shape == v.shape:
-            own_sd[k] = v.to(dev)
-            copied += 1
-    brain.load_state_dict(own_sd)
+    res_data = None
+    if resume_from is not None:
+        res_data = b.read_checkpoint(resume_from, "cpu")
+        brain.load_state_dict(res_data["brain"])
+        print(f"Warm-started full {size.upper()} brain from {resume_from}.", flush=True)
+    else:
+        own_sd = brain.state_dict()
+        copied = 0
+        for k, v in donor["brain"].items():
+            if not k.startswith("overmind.") and k in own_sd and own_sd[k].shape == v.shape:
+                own_sd[k] = v.to(dev)
+                copied += 1
+        brain.load_state_dict(own_sd)
+        print(f"Initialized {size.upper()} Overmind + copied {copied} Drone/Cerebrate tensors from {donor_ckpt.name}.",
+              flush=True)
     seer = b.Seer(1)
-    if "seer" in donor:
+    seer_src = res_data if (res_data is not None and "seer" in res_data) else donor
+    if "seer" in seer_src:
         seer.net.load_state_dict({
-            k.removeprefix("net."): v for k, v in donor["seer"].items() if k.startswith("net.")
+            k.removeprefix("net."): v for k, v in seer_src["seer"].items() if k.startswith("net.")
         })
 
     om = brain.overmind
     n_params = sum(p.numel() for p in om.parameters())
-    print(f"Initialized {size.upper()} Overmind ({n_params:,} params) + copied {copied} Drone/Cerebrate tensors from {donor_ckpt.name}.",
-          flush=True)
+    print(f"Target {size.upper()} Overmind: {n_params:,} parameters.", flush=True)
 
     # Separate weight decay for GRU recall and Transformer blocks.
     recall_w = [p for n, p in om.named_parameters() if n.startswith("recall.weight")]
@@ -601,7 +621,7 @@ def train_xxl_awr(
     ], lr=lr, eps=1e-8, fused=(dev.type == "cuda"))
 
     total_steps = phase1_steps + phase2_steps
-    warmup = max(20, total_steps // 20)
+    warmup = max(10, total_steps // 20)
 
     def lr_lambda(step):
         if step < warmup:
@@ -624,52 +644,55 @@ def train_xxl_awr(
     history = []
 
     # --- Phase 1: Critic calibration + uniform BC warmup ---
-    print(f"\n=== Phase 1: Critic Calibration + Warmup ({phase1_steps} steps x {grad_accum}x{chunk_len} thoughts) ===", flush=True)
-    om.train()
-    acc = {"total": 0.0, "val": 0.0, "voice": 0.0, "lay": 0.0}
-    for step in range(1, phase1_steps + 1):
-        opt.zero_grad(set_to_none=True)
-        for _ in range(grad_accum):
-            batch = archive.sample_batch(1, rng, dev)
-            loss, m = awr_loss(om, batch, use_awr=False, policy_scale=0.35)
-            (loss / grad_accum).backward()
-            for k in acc:
-                acc[k] += m[k] / grad_accum
-        nn.utils.clip_grad_norm_(om.parameters(), 1.0)
-        opt.step()
-        sched.step()
-        if step % 16 == 0:
-            stabilize_gru()
-        if step % log_every == 0 or step == phase1_steps:
-            denom = log_every if step % log_every == 0 else (step % log_every)
-            dt = time.perf_counter() - t_start
-            vram = torch.cuda.max_memory_reserved() / 1e9 if dev.type == "cuda" else 0.0
-            row = {k: round(acc[k] / denom, 4) for k in acc}
-            row.update({"phase": 1, "step": step, "lr": round(sched.get_last_lr()[0], 6), "elapsed_s": round(dt, 1)})
-            history.append(row)
-            print(f"  [P1 {step:4d}/{phase1_steps}] total={row['total']:.4f} val={row['val']:.4f} "
-                  f"voice={row['voice']:.4f} lay={row['lay']:.4f} lr={row['lr']:.2e} | {dt:.0f}s vram={vram:.2f}GB",
-                  flush=True)
-            acc = {k: 0.0 for k in acc}
+    if phase1_steps > 0:
+        print(f"\n=== Phase 1: Critic Calibration + Warmup ({phase1_steps} steps x {grad_accum}x{chunk_len} thoughts) ===", flush=True)
+        om.train()
+        acc = {"total": 0.0, "val": 0.0, "voice": 0.0, "lay": 0.0}
+        for step in range(1, phase1_steps + 1):
+            opt.zero_grad(set_to_none=True)
+            for _ in range(grad_accum):
+                batch = archive.sample_batch(1, rng, dev)
+                loss, m = awr_loss(om, batch, use_awr=False, policy_scale=0.35)
+                (loss / grad_accum).backward()
+                for k in acc:
+                    acc[k] += m[k] / grad_accum
+            nn.utils.clip_grad_norm_(om.parameters(), 1.0)
+            opt.step()
+            sched.step()
+            if step % 16 == 0:
+                stabilize_gru()
+            if step % log_every == 0 or step == phase1_steps:
+                denom = log_every if step % log_every == 0 else (step % log_every)
+                dt = time.perf_counter() - t_start
+                vram = torch.cuda.max_memory_reserved() / 1e9 if dev.type == "cuda" else 0.0
+                row = {k: round(acc[k] / denom, 4) for k in acc}
+                row.update({"phase": 1, "step": step, "lr": round(sched.get_last_lr()[0], 6), "elapsed_s": round(dt, 1)})
+                history.append(row)
+                print(f"  [P1 {step:4d}/{phase1_steps}] total={row['total']:.4f} val={row['val']:.4f} "
+                      f"voice={row['voice']:.4f} lay={row['lay']:.4f} lr={row['lr']:.2e} | {dt:.0f}s vram={vram:.2f}GB",
+                      flush=True)
+                acc = {k: 0.0 for k in acc}
 
-    # --- Calibrate Advantage Baseline V_ref(t) across 100% of archive ---
+    # --- Calibrate Global Advantage Baseline V_ref(t) & partition Z across 100% of archive ---
     print("\n=== Computing Unbiased 1-Year Advantages A_t = (G_1yr - V_ref) / std ===", flush=True)
-    cal = archive.calibrate_advantages(om, dev, chunk_len=chunk_len)
-    print(f"  Global adv_mean={cal['adv_mean'] * 100:+.2f}, adv_std={cal['adv_std'] * 100:.2f}", flush=True)
+    cal = archive.calibrate_advantages(om, dev, chunk_len=chunk_len, beta=beta, max_weight=max_weight)
+    print(f"  Global adv_mean={cal['adv_mean'] * 100:+.2f}, adv_std={cal['adv_std'] * 100:.2f}, Z={cal['global_w_mean']:.3f}", flush=True)
     for sname, sinfo in cal["shards"].items():
         print(f"    {sname:32s}: G={sinfo['mean_G']:5.1f} V={sinfo['mean_V']:5.1f} "
-              f"corr={sinfo['corr_GV']:.3f} norm_adv={sinfo['norm_adv']:+.3f} pos={sinfo['pos_frac']*100:4.1f}%",
+              f"corr={sinfo['corr_GV']:.3f} norm_adv={sinfo['norm_adv']:+.3f} "
+              f"pos={sinfo['pos_frac']*100:4.1f}% mean_w={sinfo['mean_w']:5.2f}x",
               flush=True)
 
-    # --- Phase 2: Advantage-Weighted Regression (AWR) ---
-    print(f"\n=== Phase 2: Pure-GPU AWR Training ({phase2_steps} steps, beta={beta}, max_w={max_weight}) ===", flush=True)
+    # --- Phase 2: True Global Advantage-Weighted Regression (AWR) ---
+    print(f"\n=== Phase 2: Pure-GPU Global AWR Training ({phase2_steps} steps x {grad_accum}x{chunk_len}, beta={beta}, max_w={max_weight}) ===", flush=True)
     om.train()
-    acc = {"total": 0.0, "val": 0.0, "voice": 0.0, "lay": 0.0, "w_max": 0.0}
+    acc = {"total": 0.0, "val": 0.0, "voice": 0.0, "lay": 0.0, "w_mean": 0.0, "w_max": 0.0}
     for step in range(1, phase2_steps + 1):
         opt.zero_grad(set_to_none=True)
         for _ in range(grad_accum):
             batch = archive.sample_batch(1, rng, dev)
-            loss, m = awr_loss(om, batch, beta=beta, max_weight=max_weight, use_awr=True, policy_scale=1.0)
+            loss, m = awr_loss(om, batch, beta=beta, max_weight=max_weight,
+                               global_w_mean=archive.global_w_mean, use_awr=True, policy_scale=1.0)
             (loss / grad_accum).backward()
             for k in acc:
                 acc[k] += m[k] / grad_accum
@@ -678,10 +701,10 @@ def train_xxl_awr(
         sched.step()
         if step % 16 == 0:
             stabilize_gru()
-        # Re-calibrate advantages halfway through Phase 2 for even sharper 1-year credit assignment.
-        if phase2_steps >= 200 and step == phase2_steps // 2:
+        # Re-calibrate advantages halfway through Phase 2 if starting from scratch.
+        if phase1_steps > 0 and phase2_steps >= 200 and step == phase2_steps // 2:
             print("  [Mid-Phase-2 Advantage Recalibration]", flush=True)
-            cal = archive.calibrate_advantages(om, dev, chunk_len=chunk_len)
+            cal = archive.calibrate_advantages(om, dev, chunk_len=chunk_len, beta=beta, max_weight=max_weight)
             om.train()
         if step % log_every == 0 or step == phase2_steps:
             denom = log_every if step % log_every == 0 else (step % log_every)
@@ -691,12 +714,12 @@ def train_xxl_awr(
             row.update({"phase": 2, "step": step, "lr": round(sched.get_last_lr()[0], 6), "elapsed_s": round(dt, 1)})
             history.append(row)
             print(f"  [P2 {step:4d}/{phase2_steps}] total={row['total']:.4f} val={row['val']:.4f} "
-                  f"voice={row['voice']:.4f} lay={row['lay']:.4f} wmax={row['w_max']:.1f} "
+                  f"voice={row['voice']:.4f} lay={row['lay']:.4f} w_avg={row['w_mean']:.2f} w_max={row['w_max']:.2f} "
                   f"lr={row['lr']:.2e} | {dt:.0f}s vram={vram:.2f}GB", flush=True)
             acc = {k: 0.0 for k in acc}
 
     # Final critic correlation check
-    final_cal = archive.calibrate_advantages(om, dev, chunk_len=chunk_len)
+    final_cal = archive.calibrate_advantages(om, dev, chunk_len=chunk_len, beta=beta, max_weight=max_weight)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     partial = out_path.with_suffix(".partial")
     torch.save({

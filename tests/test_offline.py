@@ -19,6 +19,37 @@ def test_realized_returns_exact_discount():
     assert float(r_ramp[-1, 0]) > float(r_ramp[0, 0])
 
 
+def test_global_awr_preserves_cross_chunk_advantage_contrast():
+    """High-advantage B=1 chunks must produce strictly larger policy loss scale than low-advantage chunks."""
+    torch.manual_seed(0)
+    om = b.Overmind("standard").eval()
+    T, B = 4, 1
+    legal = torch.ones((T, B, b.w.N_BROODS, b.REGIONS * b.REGIONS), dtype=torch.bool)
+    base_batch = {
+        "near": torch.randn(T, B, b.KNOWN + 2, b.REGIONS, b.REGIONS),
+        "globals": torch.randn(T, B, b.GLOBALS),
+        "raw_voice": torch.randn(T, B, b.MESSAGES, b.REGIONS, b.REGIONS),
+        "lay_active": torch.ones((T, B), dtype=torch.bool),
+        "lay_kind": torch.zeros((T, B), dtype=torch.long),
+        "lay_region": torch.zeros((T, B), dtype=torch.long),
+        "lay_strain": torch.zeros((T, B), dtype=torch.long),
+        "lay_morph": torch.zeros((T, B), dtype=torch.long),
+        "lay_trait_z": torch.zeros((T, B, b.w.N_TRAITS)),
+        "lay_legal": legal,
+        "lay_may_wait": torch.ones((T, B), dtype=torch.bool),
+        "returns": torch.ones((T, B)),
+        "valid": torch.ones((T, B), dtype=torch.bool),
+    }
+    hi = {**base_batch, "adv": torch.full((T, B), 1.5)}
+    lo = {**base_batch, "adv": torch.full((T, B), -1.0)}
+    with torch.no_grad():
+        _, m_hi = off.awr_loss(om, hi, beta=2.0, max_weight=20.0, global_w_mean=2.0, use_awr=True)
+        _, m_lo = off.awr_loss(om, lo, beta=2.0, max_weight=20.0, global_w_mean=2.0, use_awr=True)
+    assert m_hi["w_mean"] > 50.0 * m_lo["w_mean"]
+    assert m_hi["lay"] > 20.0 * m_lo["lay"]
+    assert m_hi["voice"] > 10.0 * m_lo["voice"]
+
+
 def test_record_shard_and_awr_end_to_end(tmp_path):
     # Create a tiny standard teacher save with worlds so both fresh & mature recording are tested.
     teacher = b.Hive(11, dreams=1, size="standard", device="cpu")
