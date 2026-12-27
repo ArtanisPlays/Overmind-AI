@@ -1,0 +1,724 @@
+"""Offline multi-lineage Replay Archive recorder and pure-GPU Advantage-Weighted Regression (AWR) trainer.
+
+Records compact thought-level trajectories from diverse teacher checkpoints across both fresh
+t=0 worlds and mature mid/late-game worlds, computes exact realized 1-year Conserved Living
+Biomass returns G_1yr(t) (GAMMA_HIVE = 0.995), calibrates an unbiased value baseline on 100%
+of the archive, and trains an XXL (18.6M-param, KV-cached Temporal Transformer) Overmind
+purely on GPU via Advantage-Weighted Regression.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import time
+from pathlib import Path
+
+import numpy as np
+import torch
+import torch.nn.functional as F
+from torch import nn
+
+from . import brain as b
+from . import world as w
+
+
+def compute_realized_returns(biomass: torch.Tensor, gamma: float = b.GAMMA_HIVE,
+                             tail_window: int = 32) -> torch.Tensor:
+    """Compute exact realized discounted biomass return G_t for (T, W) biomass trajectories.
+
+    Matches the online unified Biomass Bellman objective:
+        r_t = (1 - gamma) * biomass[t]
+        G_t = r_t + gamma * G_{t+1}
+    with terminal continuation bootstrapped from the steady-state mean of the final `tail_window` thoughts.
+    """
+    t_len, n_w = biomass.shape
+    ret = torch.empty_like(biomass, dtype=torch.float32)
+    tail = biomass[-min(tail_window, t_len):].float().mean(dim=0)
+    running = tail
+    one_minus_g = 1.0 - gamma
+    for t in range(t_len - 1, -1, -1):
+        running = one_minus_g * biomass[t].float() + gamma * running
+        ret[t] = running
+    return ret
+
+
+def reconstruct_views(near: torch.Tensor, glob: torch.Tensor) -> torch.Tensor:
+    """Reconstruct full (T, B, OVERMIND_CHANNELS, REGIONS, REGIONS) views from compact (near, glob)."""
+    t_len, batch, _, h, width = near.shape
+    g_exp = glob.unsqueeze(-1).unsqueeze(-1).expand(t_len, batch, glob.shape[-1], h, width)
+    return torch.cat((near, g_exp), dim=2)
+
+
+class _RecordingHive(b.Hive):
+    """Inference-only Hive subclass that captures exact thought inputs, executed actions, and biomass."""
+
+    def __init__(self, teacher_path: Path, *, mode: str, seeds: list[int] | None,
+                 scatter: float, sample_lay: bool, device: str | None = None):
+        self.teacher_path = Path(teacher_path)
+        self.rec_mode = mode
+        self.rec_scatter = float(scatter)
+        self.rec_sample_lay = bool(sample_lay)
+        size = b.save_size(self.teacher_path)
+        data = b.read_checkpoint(self.teacher_path, "cpu")
+        if mode == "fresh":
+            assert seeds is not None and len(seeds) > 0
+            super().__init__(seeds[0], device=device, size=size, islands=seeds)
+            self.brain.load_state_dict(data["brain"])
+            if "seer" in data:
+                self.seer.net.load_state_dict({
+                    k.removeprefix("net."): v for k, v in data["seer"].items() if k.startswith("net.")
+                })
+        elif mode == "mature":
+            saved_worlds = data.get("worlds")
+            if not saved_worlds:
+                raise ValueError(f"{self.teacher_path} has no saved worlds for mature recording")
+            reg_indices = [i for i, sw in enumerate(saved_worlds) if int(sw["drill"][0].item()) == 0]
+            if not reg_indices:
+                reg_indices = list(range(len(saved_worlds)))
+            if seeds is not None:
+                reg_indices = reg_indices[:len(seeds)]
+            super().__init__(0, device=device, size=size, islands=list(range(len(reg_indices))))
+            self.brain.load_state_dict(data["brain"])
+            if "seer" in data:
+                self.seer.net.load_state_dict({
+                    k.removeprefix("net."): v for k, v in data["seer"].items() if k.startswith("net.")
+                })
+            # Copy exact mature regular world states, known maps, recall, forecast, surprise.
+            for dst_i, src_i in enumerate(reg_indices):
+                sw = saved_worlds[src_i]
+                s = self.worlds[dst_i]
+                for k, v in sw.items():
+                    if hasattr(s, k):
+                        arr = getattr(s, k)
+                        src_np = v.cpu().numpy()
+                        if arr.shape == src_np.shape:
+                            arr[...] = src_np
+                w.sanitize_colonies(s)
+                w.update_weather(s)
+                if "known" in data and data["known"].shape[0] > src_i:
+                    self.all_known[dst_i] = data["known"][src_i].to(self.device)
+                if "recall" in data and data["recall"].shape[0] > src_i:
+                    self.recall[dst_i] = data["recall"][src_i].to(self.device)
+                if "forecast" in data and data["forecast"].shape[0] > src_i:
+                    self.forecast[dst_i] = data["forecast"][src_i].cpu().numpy()
+                if "surprise" in data and data["surprise"].shape[0] > src_i:
+                    self.surprise[dst_i] = data["surprise"][src_i].cpu().numpy()
+                if "last_losses" in data and data["last_losses"].shape[0] > src_i:
+                    self.last_losses[dst_i] = data["last_losses"][src_i].cpu().numpy()
+                if "last_laid" in data and data["last_laid"].shape[0] > src_i:
+                    self.last_laid[dst_i] = int(data["last_laid"][src_i].item())
+                if "broods" in data and len(data["broods"]) > src_i:
+                    self.broods[dst_i] = int(data["broods"][src_i])
+        else:
+            raise ValueError(f"Unknown mode {mode!r}; expected 'fresh' or 'mature'")
+        self.set_learning(False)
+        self.brain.eval()
+        self._last_rec_lay = None
+        self._last_executed_raw = None
+
+    def _lay(self, laying, seen):
+        self._last_rec_lay = None
+        n = len(seen)
+        worlds = self.worlds[:n]
+        for s in worlds:
+            s.reserve[0] = w.BROOD_RESERVE if self.overmind_on else w.RESERVE
+        rows_n = torch.arange(n, device=self.device)
+        mw_logp = F.log_softmax(laying[6], 1)
+        mf_logp = F.log_softmax(laying[7], 1)
+        w_morph = self._sample(mw_logp) if self.rec_sample_lay else mw_logp.argmax(1)
+        f_morph = self._sample(mf_logp) if self.rec_sample_lay else mf_logp.argmax(1)
+        w_slot = w_morph
+        f_slot = b.WORKER_TEMPLATES + f_morph
+        sel_mu = torch.stack((
+            laying[4][rows_n, :, w_slot],
+            laying[4][rows_n, :, f_slot],
+        ), dim=2)
+        costs = self._designed_costs(sel_mu)
+        if n == 1:
+            options = w.lay_options_for(worlds[0], seen[0], b.REGION, costs[0])[None]
+        else:
+            options = np.stack(list(self.pool.map(
+                lambda s, eyes, c: w.lay_options_for(s, eyes, b.REGION, c), worlds, seen, costs)))
+        now = np.array([s.clock[w.TICK] for s in worlds])
+        choosers = np.flatnonzero(options.any((1, 2, 3)))
+        for k in choosers:
+            self.broods[k] = self.broods[k] % (w.LEDGER - 1) + 1
+            worlds[k].ledger[self.broods[k]] = 0
+        if not len(choosers):
+            return
+
+        rich = [s.store[0] >= b.STORE_FULL and tick - laid > b.LONGEST_FAST
+                for s, tick, laid in zip(worlds, now, self.last_laid[:n])]
+        legal = torch.from_numpy(options).to(self.device).flatten(2)
+        may_wait = ~torch.tensor(rich, device=self.device)
+        may_wait = may_wait | ~legal.any(2).any(1)
+        what_logp, where_logp = b.laying_logp(laying, legal, may_wait)
+        kinds = self._sample(what_logp) if self.rec_sample_lay else what_logp.argmax(1)
+        rows = torch.arange(len(kinds), device=self.device)
+        place_logp = where_logp[rows, kinds.clamp(max=w.N_BROODS - 1)]
+        regions = self._sample(place_logp) if self.rec_sample_lay else place_logp.argmax(1)
+        is_f = kinds == w.FIGHTER
+        morphs = torch.where(is_f, f_morph, w_morph)
+        t_slot = torch.where(is_f, f_slot, w_slot)
+        strain_logp = F.log_softmax(laying[3], 1)
+        strains = self._sample(strain_logp) if self.rec_sample_lay else strain_logp.argmax(1)
+        mu, std = laying[4][rows, regions, t_slot], laying[5][t_slot]
+        trait_z = (mu + std * torch.randn_like(mu)) if self.rec_sample_lay else mu
+        traits = trait_z.sigmoid()
+        picks = torch.stack([kinds, regions, strains]).tolist()
+        trait_list = traits.tolist()
+        for k in choosers:
+            kind, region, strain = (pick[k] for pick in picks)
+            if kind == b.WAIT:
+                worlds[k].reserve[0] = w.SAVING_RESERVE
+            else:
+                banner = 1 + strain if kind == w.OUTPOST else 0
+                self._place(k, kind, region // b.REGIONS, region % b.REGIONS, seen[k], banner, trait_list[k])
+                self.last_laid[k] = now[k]
+        active_mask = torch.zeros(n, device=self.device, dtype=torch.bool)
+        active_mask[torch.as_tensor(choosers, device=self.device, dtype=torch.long)] = True
+        self._last_rec_lay = (active_mask, kinds, regions, strains, morphs, trait_z, legal, may_wait)
+
+    def _think(self, maps):
+        super()._think(maps)
+        n = maps.shape[0]
+        if self.rec_scatter > 0.0 and self.overmind_on:
+            noise = torch.randn_like(self.raw[:n]) * self.rec_scatter
+            self._last_executed_raw = self.raw[:n] + noise
+            self.heard[:n] = self._voice(self._last_executed_raw)
+            self._steer_cerebrates(n)
+        else:
+            self._last_executed_raw = self.raw[:n]
+
+
+@torch.no_grad()
+def record_shard(
+    teacher_path: Path,
+    out_path: Path,
+    *,
+    mode: str = "fresh",
+    seeds: list[int] | None = None,
+    thoughts: int = 768,
+    scatter: float = 0.0,
+    sample_lay: bool = True,
+    device: str | None = None,
+    log_every: int = 128,
+) -> dict:
+    """Roll out a teacher checkpoint in parallel worlds and save a compact offline replay shard."""
+    t0 = time.perf_counter()
+    hive = _RecordingHive(teacher_path, mode=mode, seeds=seeds, scatter=scatter,
+                          sample_lay=sample_lay, device=device)
+    n_w = len(hive.worlds)
+    near_c = b.KNOWN + 2
+    buf_near = torch.empty((thoughts, n_w, near_c, b.REGIONS, b.REGIONS), dtype=torch.float16)
+    buf_glob = torch.empty((thoughts, n_w, b.GLOBALS), dtype=torch.float16)
+    buf_raw = torch.empty((thoughts, n_w, b.MESSAGES, b.REGIONS, b.REGIONS), dtype=torch.float16)
+    buf_lay_active = torch.zeros((thoughts, n_w), dtype=torch.bool)
+    buf_lay_kind = torch.zeros((thoughts, n_w), dtype=torch.int8)
+    buf_lay_region = torch.zeros((thoughts, n_w), dtype=torch.int16)
+    buf_lay_strain = torch.zeros((thoughts, n_w), dtype=torch.int8)
+    buf_lay_morph = torch.zeros((thoughts, n_w), dtype=torch.int8)
+    buf_lay_trait_z = torch.zeros((thoughts, n_w, w.N_TRAITS), dtype=torch.float16)
+    buf_lay_legal = torch.zeros((thoughts, n_w, w.N_BROODS, b.REGIONS * b.REGIONS), dtype=torch.bool)
+    buf_lay_may_wait = torch.zeros((thoughts, n_w), dtype=torch.bool)
+    buf_biomass = torch.zeros((thoughts, n_w), dtype=torch.float32)
+    buf_pop = torch.zeros((thoughts, n_w), dtype=torch.int16)
+    buf_cer = torch.zeros((thoughts, n_w), dtype=torch.int8)
+
+    try:
+        for th in range(thoughts):
+            # Each thought drives THOUGHT_EVERY (8) ticks; tick 0 inside the block triggers _think().
+            for sub in range(b.THOUGHT_EVERY):
+                hive.tick()
+                if sub == 0:
+                    buf_near[th].copy_(hive.view[:, :near_c].half().cpu())
+                    buf_glob[th].copy_(hive.view[:, near_c:, 0, 0].half().cpu())
+                    buf_raw[th].copy_(hive._last_executed_raw.half().cpu())
+                    if hive._last_rec_lay is not None:
+                        act, knd, reg, stn, mph, tz, leg, mw = hive._last_rec_lay
+                        buf_lay_active[th].copy_(act.cpu())
+                        buf_lay_kind[th].copy_(knd.to(torch.int8).cpu())
+                        buf_lay_region[th].copy_(reg.to(torch.int16).cpu())
+                        buf_lay_strain[th].copy_(stn.to(torch.int8).cpu())
+                        buf_lay_morph[th].copy_(mph.to(torch.int8).cpu())
+                        buf_lay_trait_z[th].copy_(tz.half().cpu())
+                        buf_lay_legal[th].copy_(leg.cpu())
+                        buf_lay_may_wait[th].copy_(mw.cpu())
+            for wi, s in enumerate(hive.worlds):
+                buf_biomass[th, wi] = b.swarm_biomass(s)
+                buf_pop[th, wi] = int(s.u_alive.sum())
+                buf_cer[th, wi] = int(s.n_alive[1:].sum())
+            if log_every and ((th + 1) % log_every == 0 or th + 1 == thoughts):
+                dt = time.perf_counter() - t0
+                tps = (th + 1) * b.THOUGHT_EVERY / max(dt, 1e-6)
+                print(f"  [{out_path.stem}] th {th + 1:4d}/{thoughts} ({(th + 1) * b.THOUGHT_EVERY:5d}t) "
+                      f"pop={buf_pop[th].float().mean():.1f} bio={buf_biomass[th].mean() * 100:.1f} "
+                      f"cer={buf_cer[th].float().mean():.2f} | {tps:.1f} t/s ({tps * n_w:.0f} wt/s)", flush=True)
+    finally:
+        hive.pool.shutdown()
+
+    returns = compute_realized_returns(buf_biomass, b.GAMMA_HIVE)
+    meta = {
+        "teacher": str(teacher_path),
+        "mode": mode,
+        "seeds": list(seeds) if seeds is not None else [],
+        "n_worlds": n_w,
+        "thoughts": thoughts,
+        "scatter": scatter,
+        "sample_lay": sample_lay,
+        "mean_pop": float(buf_pop.float().mean().item()),
+        "end_pop": float(buf_pop[-32:].float().mean().item()),
+        "mean_biomass": float(buf_biomass.mean().item() * 100.0),
+        "mean_return": float(returns[:-128].mean().item() * 100.0) if thoughts > 128 else float(returns.mean().item() * 100.0),
+        "max_return": float(returns.max().item() * 100.0),
+        "mean_cer": float(buf_cer.float().mean().item()),
+        "elapsed_s": round(time.perf_counter() - t0, 1),
+    }
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    partial = out_path.with_suffix(".partial")
+    torch.save({
+        "near": buf_near,
+        "globals": buf_glob,
+        "raw_voice": buf_raw,
+        "lay_active": buf_lay_active,
+        "lay_kind": buf_lay_kind,
+        "lay_region": buf_lay_region,
+        "lay_strain": buf_lay_strain,
+        "lay_morph": buf_lay_morph,
+        "lay_trait_z": buf_lay_trait_z,
+        "lay_legal": buf_lay_legal,
+        "lay_may_wait": buf_lay_may_wait,
+        "biomass": buf_biomass,
+        "returns": returns,
+        "pop": buf_pop,
+        "cer": buf_cer,
+        "meta": meta,
+    }, partial)
+    partial.replace(out_path)
+    return meta
+
+
+# --- Pure-GPU Advantage-Weighted Regression (AWR) Trainer -------------------
+
+class ReplayArchive:
+    """In-RAM multi-lineage replay archive serving causal sequence chunks to the GPU."""
+
+    def __init__(self, shard_paths: list[Path], *, tail_guard: int = 128, chunk_len: int = b.TEMPORAL_WINDOW):
+        self.shards = []
+        self.chunk_len = chunk_len
+        self.tail_guard = tail_guard
+        self.windows = []  # (shard_idx, world_idx, max_start)
+        total_thoughts = 0
+        for si, path in enumerate(shard_paths):
+            d = torch.load(path, map_location="cpu", weights_only=False)
+            t_len, n_w = d["biomass"].shape
+            usable = max(chunk_len, t_len - tail_guard)
+            max_start = max(0, usable - chunk_len)
+            d["name"] = path.stem
+            d["v_ref"] = torch.zeros_like(d["returns"])
+            d["adv"] = torch.zeros_like(d["returns"])
+            self.shards.append(d)
+            for wi in range(n_w):
+                self.windows.append((si, wi, max_start))
+            total_thoughts += usable * n_w
+        self.total_usable_thoughts = total_thoughts
+
+    def sample_batch(self, batch_size: int, rng: np.random.Generator, device: torch.device,
+                     cold_start_prob: float = 0.25):
+        """Sample (T=chunk_len, B=batch_size) causal chunks from random lineages, worlds, and eras."""
+        t_len = self.chunk_len
+        picks = rng.integers(0, len(self.windows), size=batch_size)
+        nears, globs, raws = [], [], []
+        act_l, knd_l, reg_l, stn_l, mph_l, tz_l, leg_l, mw_l = [], [], [], [], [], [], [], []
+        rets, advs, masks = [], [], []
+        for idx in picks:
+            si, wi, max_start = self.windows[int(idx)]
+            d = self.shards[si]
+            if max_start == 0 or rng.random() < cold_start_prob:
+                start = 0
+            else:
+                start = int(rng.integers(0, max_start + 1))
+            sl = slice(start, start + t_len)
+            nears.append(d["near"][sl, wi])
+            globs.append(d["globals"][sl, wi])
+            raws.append(d["raw_voice"][sl, wi])
+            act_l.append(d["lay_active"][sl, wi])
+            knd_l.append(d["lay_kind"][sl, wi])
+            reg_l.append(d["lay_region"][sl, wi])
+            stn_l.append(d["lay_strain"][sl, wi])
+            mph_l.append(d["lay_morph"][sl, wi])
+            tz_l.append(d["lay_trait_z"][sl, wi])
+            leg_l.append(d["lay_legal"][sl, wi])
+            mw_l.append(d["lay_may_wait"][sl, wi])
+            rets.append(d["returns"][sl, wi])
+            advs.append(d["adv"][sl, wi])
+            # R2D2 burn-in: mask first 12 thoughts when starting mid-trajectory so GRU + KV cache warm up.
+            m = torch.ones(t_len, dtype=torch.bool)
+            if start > 0 and t_len > 16:
+                m[:12] = False
+            masks.append(m)
+
+        def _stack(lst, dtype=None):
+            t = torch.stack(lst, dim=1)  # (T, B, ...)
+            if dtype is not None:
+                t = t.to(dtype)
+            return t.to(device, non_blocking=True)
+
+        return {
+            "near": _stack(nears, torch.float32),
+            "globals": _stack(globs, torch.float32),
+            "raw_voice": _stack(raws, torch.float32),
+            "lay_active": _stack(act_l),
+            "lay_kind": _stack(knd_l, torch.long),
+            "lay_region": _stack(reg_l, torch.long),
+            "lay_strain": _stack(stn_l, torch.long),
+            "lay_morph": _stack(mph_l, torch.long),
+            "lay_trait_z": _stack(tz_l, torch.float32),
+            "lay_legal": _stack(leg_l),
+            "lay_may_wait": _stack(mw_l),
+            "returns": _stack(rets, torch.float32),
+            "adv": _stack(advs, torch.float32),
+            "valid": _stack(masks),
+        }
+
+    @torch.no_grad()
+    def calibrate_advantages(self, overmind: b.Overmind, device: torch.device,
+                             chunk_len: int = b.TEMPORAL_WINDOW) -> dict:
+        """Run a fast forward sweep across all shards to compute unbiased V_ref(t) and normalized A_t."""
+        was_train = overmind.training
+        overmind.eval()
+        recall_size = overmind.recall.hidden_size
+        all_adv = []
+        per_shard = {}
+        for d in self.shards:
+            t_len, n_w = d["biomass"].shape
+            usable = max(1, t_len - self.tail_guard)
+            v_pred = torch.zeros((t_len, n_w), dtype=torch.float32)
+            # Process 2 worlds at a time across full trajectory with live GRU + KV cache carry!
+            for w0 in range(0, n_w, 2):
+                w1 = min(n_w, w0 + 2)
+                bw = w1 - w0
+                rec = torch.zeros((bw, b.TOKENS, recall_size), device=device)
+                kv = None
+                for t0 in range(0, t_len, chunk_len):
+                    t1 = min(t_len, t0 + chunk_len)
+                    near = d["near"][t0:t1, w0:w1].float().to(device)
+                    glob = d["globals"][t0:t1, w0:w1].float().to(device)
+                    views = reconstruct_views(near, glob)
+                    with torch.autocast(device.type, torch.bfloat16, enabled=device.type == "cuda"):
+                        _, lay, rec, kv = overmind(views, rec, kv_cache=kv, return_kv=True)
+                    v_pred[t0:t1, w0:w1] = lay[2].float().view(t1 - t0, bw).cpu()
+                    rec = rec.float()
+                    if kv is not None:
+                        kv = kv.float()
+            d["v_ref"] = v_pred
+            raw_adv = d["returns"] - v_pred
+            d["adv"] = raw_adv
+            all_adv.append(raw_adv[:usable].flatten())
+            ret_u = d["returns"][:usable].flatten()
+            vp_u = v_pred[:usable].flatten()
+            corr = float(torch.corrcoef(torch.stack((ret_u, vp_u)))[0, 1].item()) if ret_u.numel() > 1 and ret_u.std() > 1e-6 else 0.0
+            per_shard[d["name"]] = {
+                "mean_G": round(float(ret_u.mean().item() * 100.0), 1),
+                "mean_V": round(float(vp_u.mean().item() * 100.0), 1),
+                "mean_adv": round(float(raw_adv[:usable].mean().item() * 100.0), 2),
+                "corr_GV": round(corr, 3),
+            }
+        cat_adv = torch.cat(all_adv)
+        mean_a = float(cat_adv.mean().item())
+        std_a = max(float(cat_adv.std().item()), 1e-4)
+        for d in self.shards:
+            d["adv"] = (d["adv"] - mean_a) / std_a
+            usable = max(1, d["biomass"].shape[0] - self.tail_guard)
+            per_shard[d["name"]]["norm_adv"] = round(float(d["adv"][:usable].mean().item()), 3)
+            per_shard[d["name"]]["pos_frac"] = round(float((d["adv"][:usable] > 0).float().mean().item()), 3)
+        if was_train:
+            overmind.train()
+        return {"adv_mean": mean_a, "adv_std": std_a, "shards": per_shard}
+
+
+def awr_loss(
+    overmind: b.Overmind,
+    batch: dict[str, torch.Tensor],
+    *,
+    beta: float = 2.0,
+    max_weight: float = 20.0,
+    use_awr: bool = True,
+    policy_scale: float = 1.0,
+    value_weight: float = 4.0,
+    voice_weight: float = 2.0,
+) -> tuple[torch.Tensor, dict[str, float]]:
+    """Compute unified AWR loss across worth(s), voice/micro/node calls, and all laying/morph/trait heads."""
+    views = reconstruct_views(batch["near"], batch["globals"])
+    t_len, b_sz = views.shape[:2]
+    device = views.device
+    recall0 = torch.zeros((b_sz, b.TOKENS, overmind.recall.hidden_size), device=device)
+
+    with torch.autocast(device.type, torch.bfloat16, enabled=device.type == "cuda"):
+        raw, laying, _ = overmind(views, recall0)
+
+    raw = raw.float()
+    worth = laying[2].float()
+    valid = batch["valid"].flatten()
+    n_valid = valid.sum().clamp_min(1)
+
+    # 1. Value head: ALWAYS trained unweighted on 100% of valid frames (winners & losers!).
+    target_g = batch["returns"].flatten()
+    val_loss = (F.smooth_l1_loss(worth, target_g, reduction="none", beta=0.1) * valid).sum() / n_valid
+
+    # 2. Advantage weights for policy heads.
+    if use_awr:
+        adv = batch["adv"].flatten()
+        w_raw = torch.exp((beta * adv).clamp(-6.0, 6.0)).clamp(0.02, max_weight)
+        w_valid = w_raw * valid
+        w_norm = w_valid / (w_valid.sum() / n_valid).clamp_min(1e-4)
+    else:
+        w_norm = valid.float()
+
+    # 3. Voice / micro / Cerebrate migration field (all 27 channels x 16x16).
+    target_raw = batch["raw_voice"].flatten(0, 1)
+    voice_err = F.smooth_l1_loss(raw, target_raw, reduction="none", beta=0.5).mean(dim=(1, 2, 3))
+    voice_loss = (voice_err * w_norm).sum() / n_valid + b.CALM * raw.square().mean()
+
+    # 4. Laying + morph + trait heads (masked to valid frames where a legal choice existed).
+    active = batch["lay_active"].flatten() & valid
+    lay_loss = torch.zeros((), device=device)
+    if active.any():
+        lay_act = (*[t.float()[active] for t in laying[:5]], laying[5].float(),
+                   laying[6].float()[active], laying[7].float()[active])
+        legal = batch["lay_legal"].flatten(0, 1)[active]
+        may_wait = batch["lay_may_wait"].flatten()[active]
+        what_lp, where_lp = b.laying_logp(lay_act, legal, may_wait)
+        kind = batch["lay_kind"].flatten()[active]
+        region = batch["lay_region"].flatten()[active]
+        strain = batch["lay_strain"].flatten()[active]
+        morph = batch["lay_morph"].flatten()[active]
+        trait_z = batch["lay_trait_z"].flatten(0, 1)[active]
+        wa = w_norm[active]
+        wa_sum = wa.sum().clamp_min(1e-4)
+
+        rows = torch.arange(len(kind), device=device)
+        laid = (kind != b.WAIT).float()
+        hatches = (kind < w.OUTPOST).float()
+        founded = (kind == w.OUTPOST).float()
+        is_f = kind == w.FIGHTER
+
+        l_what = -(wa * what_lp[rows, kind]).sum() / wa_sum
+        place = where_lp[rows, kind.clamp(max=w.N_BROODS - 1)]
+        l_where = -(wa * laid * place[rows, region]).sum() / (wa * laid).sum().clamp_min(1e-4)
+        banner_lp = F.log_softmax(lay_act[3], 1)
+        l_strain = -(wa * founded * banner_lp[rows, strain]).sum() / (wa * founded).sum().clamp_min(1e-4)
+        mw_lp = F.log_softmax(lay_act[6], 1)
+        mf_lp = F.log_softmax(lay_act[7], 1)
+        w_m = morph.clamp(max=b.WORKER_TEMPLATES - 1)
+        f_m = morph.clamp(max=b.FIGHTER_TEMPLATES - 1)
+        m_lp = torch.where(is_f, mf_lp[rows, f_m], mw_lp[rows, w_m])
+        l_morph = -(wa * hatches * m_lp).sum() / (wa * hatches).sum().clamp_min(1e-4)
+
+        t_slot = torch.where(is_f, b.WORKER_TEMPLATES + f_m, w_m)
+        mu = lay_act[4][rows, region, t_slot]
+        std = lay_act[5][t_slot]
+        t_nll = (0.5 * ((trait_z - mu) / std).square() + std.log()).sum(-1)
+        l_trait = (wa * hatches * t_nll).sum() / (wa * hatches).sum().clamp_min(1e-4)
+
+        # Gentle entropy floor keeps policy exploratory enough for Gen-2 self-bootstrapping.
+        ent_what = -(what_lp.exp() * what_lp).sum(1).mean()
+        ent_morph = (torch.where(is_f, -(mf_lp.exp() * mf_lp).sum(1), -(mw_lp.exp() * mw_lp).sum(1)) * hatches).sum() / hatches.sum().clamp_min(1.0)
+        lay_loss = l_what + 0.5 * l_where + 0.25 * l_strain + 0.5 * l_morph + 0.25 * l_trait - 0.005 * ent_what - 0.005 * ent_morph
+
+    total = value_weight * val_loss + policy_scale * (voice_weight * voice_loss + lay_loss)
+    metrics = {
+        "total": float(total.detach().item()),
+        "val": float(val_loss.detach().item()),
+        "voice": float(voice_loss.detach().item()),
+        "lay": float(lay_loss.detach().item()),
+        "w_max": float(w_norm.max().detach().item()),
+    }
+    return total, metrics
+
+
+def train_xxl_awr(
+    shard_paths: list[Path],
+    donor_ckpt: Path,
+    out_path: Path,
+    *,
+    size: str = "xxl",
+    phase1_steps: int = 240,
+    phase2_steps: int = 960,
+    grad_accum: int = 2,
+    lr: float = 2.5e-4,
+    beta: float = 2.0,
+    max_weight: float = 20.0,
+    chunk_len: int = b.TEMPORAL_WINDOW,
+    seed: int = 777,
+    device: str | None = None,
+    log_every: int = 40,
+) -> dict:
+    """Train a fresh XXL Overmind purely on GPU via 2-phase AWR, inheriting Drone/Cerebrate/Seer from donor."""
+    dev = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
+    torch.manual_seed(seed)
+    rng = np.random.default_rng(seed)
+    t_start = time.perf_counter()
+
+    print(f"Loading archive ({len(shard_paths)} shards)...", flush=True)
+    archive = ReplayArchive(shard_paths, chunk_len=chunk_len)
+    print(f"Archive ready: {len(archive.windows)} world-trajectories, "
+          f"{archive.total_usable_thoughts:,} usable thoughts ({archive.total_usable_thoughts * b.THOUGHT_EVERY:,} world-ticks).",
+          flush=True)
+
+    # Build fresh target Brain and copy Drone + Cerebrate + Seer from donor checkpoint.
+    donor = b.read_checkpoint(donor_ckpt, "cpu")
+    brain = b.Brain(size).to(dev)
+    own_sd = brain.state_dict()
+    copied = 0
+    for k, v in donor["brain"].items():
+        if not k.startswith("overmind.") and k in own_sd and own_sd[k].shape == v.shape:
+            own_sd[k] = v.to(dev)
+            copied += 1
+    brain.load_state_dict(own_sd)
+    seer = b.Seer(1)
+    if "seer" in donor:
+        seer.net.load_state_dict({
+            k.removeprefix("net."): v for k, v in donor["seer"].items() if k.startswith("net.")
+        })
+
+    om = brain.overmind
+    n_params = sum(p.numel() for p in om.parameters())
+    print(f"Initialized {size.upper()} Overmind ({n_params:,} params) + copied {copied} Drone/Cerebrate tensors from {donor_ckpt.name}.",
+          flush=True)
+
+    # Separate weight decay for GRU recall and Transformer blocks.
+    recall_w = [p for n, p in om.named_parameters() if n.startswith("recall.weight")]
+    think_w = [p for n, p in om.named_parameters()
+               if n.startswith(("think.block.", "temporal.layers.")) and p.ndim >= 2]
+    decay_ids = {id(p) for p in recall_w} | {id(p) for p in think_w}
+    other = [p for p in om.parameters() if id(p) not in decay_ids]
+    opt = torch.optim.AdamW([
+        {"params": other, "weight_decay": 0.0},
+        {"params": recall_w, "weight_decay": b.RECALL_WEIGHT_DECAY},
+        {"params": think_w, "weight_decay": b.THINK_WEIGHT_DECAY},
+    ], lr=lr, eps=1e-8, fused=(dev.type == "cuda"))
+
+    total_steps = phase1_steps + phase2_steps
+    warmup = max(20, total_steps // 20)
+
+    def lr_lambda(step):
+        if step < warmup:
+            return (step + 1) / warmup
+        prog = (step - warmup) / max(1, total_steps - warmup)
+        return 0.1 + 0.9 * 0.5 * (1.0 + math.cos(math.pi * prog))
+
+    sched = torch.optim.lr_scheduler.LambdaLR(opt, lr_lambda)
+
+    @torch.no_grad()
+    def stabilize_gru():
+        whh = om.recall.weight_hh_l0
+        h = whh.shape[1]
+        for idx, cap in ((0, b.RECALL_GATE_CAP), (1, b.RECALL_GATE_CAP), (2, b.RECALL_N_CAP)):
+            block = whh[idx * h:(idx + 1) * h]
+            s1 = float(torch.linalg.matrix_norm(block.float(), 2))
+            if s1 > cap:
+                block.mul_(cap / s1)
+
+    history = []
+
+    # --- Phase 1: Critic calibration + uniform BC warmup ---
+    print(f"\n=== Phase 1: Critic Calibration + Warmup ({phase1_steps} steps x {grad_accum}x{chunk_len} thoughts) ===", flush=True)
+    om.train()
+    acc = {"total": 0.0, "val": 0.0, "voice": 0.0, "lay": 0.0}
+    for step in range(1, phase1_steps + 1):
+        opt.zero_grad(set_to_none=True)
+        for _ in range(grad_accum):
+            batch = archive.sample_batch(1, rng, dev)
+            loss, m = awr_loss(om, batch, use_awr=False, policy_scale=0.35)
+            (loss / grad_accum).backward()
+            for k in acc:
+                acc[k] += m[k] / grad_accum
+        nn.utils.clip_grad_norm_(om.parameters(), 1.0)
+        opt.step()
+        sched.step()
+        if step % 16 == 0:
+            stabilize_gru()
+        if step % log_every == 0 or step == phase1_steps:
+            denom = log_every if step % log_every == 0 else (step % log_every)
+            dt = time.perf_counter() - t_start
+            vram = torch.cuda.max_memory_reserved() / 1e9 if dev.type == "cuda" else 0.0
+            row = {k: round(acc[k] / denom, 4) for k in acc}
+            row.update({"phase": 1, "step": step, "lr": round(sched.get_last_lr()[0], 6), "elapsed_s": round(dt, 1)})
+            history.append(row)
+            print(f"  [P1 {step:4d}/{phase1_steps}] total={row['total']:.4f} val={row['val']:.4f} "
+                  f"voice={row['voice']:.4f} lay={row['lay']:.4f} lr={row['lr']:.2e} | {dt:.0f}s vram={vram:.2f}GB",
+                  flush=True)
+            acc = {k: 0.0 for k in acc}
+
+    # --- Calibrate Advantage Baseline V_ref(t) across 100% of archive ---
+    print("\n=== Computing Unbiased 1-Year Advantages A_t = (G_1yr - V_ref) / std ===", flush=True)
+    cal = archive.calibrate_advantages(om, dev, chunk_len=chunk_len)
+    print(f"  Global adv_mean={cal['adv_mean'] * 100:+.2f}, adv_std={cal['adv_std'] * 100:.2f}", flush=True)
+    for sname, sinfo in cal["shards"].items():
+        print(f"    {sname:32s}: G={sinfo['mean_G']:5.1f} V={sinfo['mean_V']:5.1f} "
+              f"corr={sinfo['corr_GV']:.3f} norm_adv={sinfo['norm_adv']:+.3f} pos={sinfo['pos_frac']*100:4.1f}%",
+              flush=True)
+
+    # --- Phase 2: Advantage-Weighted Regression (AWR) ---
+    print(f"\n=== Phase 2: Pure-GPU AWR Training ({phase2_steps} steps, beta={beta}, max_w={max_weight}) ===", flush=True)
+    om.train()
+    acc = {"total": 0.0, "val": 0.0, "voice": 0.0, "lay": 0.0, "w_max": 0.0}
+    for step in range(1, phase2_steps + 1):
+        opt.zero_grad(set_to_none=True)
+        for _ in range(grad_accum):
+            batch = archive.sample_batch(1, rng, dev)
+            loss, m = awr_loss(om, batch, beta=beta, max_weight=max_weight, use_awr=True, policy_scale=1.0)
+            (loss / grad_accum).backward()
+            for k in acc:
+                acc[k] += m[k] / grad_accum
+        nn.utils.clip_grad_norm_(om.parameters(), 1.0)
+        opt.step()
+        sched.step()
+        if step % 16 == 0:
+            stabilize_gru()
+        # Re-calibrate advantages halfway through Phase 2 for even sharper 1-year credit assignment.
+        if phase2_steps >= 200 and step == phase2_steps // 2:
+            print("  [Mid-Phase-2 Advantage Recalibration]", flush=True)
+            cal = archive.calibrate_advantages(om, dev, chunk_len=chunk_len)
+            om.train()
+        if step % log_every == 0 or step == phase2_steps:
+            denom = log_every if step % log_every == 0 else (step % log_every)
+            dt = time.perf_counter() - t_start
+            vram = torch.cuda.max_memory_reserved() / 1e9 if dev.type == "cuda" else 0.0
+            row = {k: round(acc[k] / denom, 4) for k in acc}
+            row.update({"phase": 2, "step": step, "lr": round(sched.get_last_lr()[0], 6), "elapsed_s": round(dt, 1)})
+            history.append(row)
+            print(f"  [P2 {step:4d}/{phase2_steps}] total={row['total']:.4f} val={row['val']:.4f} "
+                  f"voice={row['voice']:.4f} lay={row['lay']:.4f} wmax={row['w_max']:.1f} "
+                  f"lr={row['lr']:.2e} | {dt:.0f}s vram={vram:.2f}GB", flush=True)
+            acc = {k: 0.0 for k in acc}
+
+    # Final critic correlation check
+    final_cal = archive.calibrate_advantages(om, dev, chunk_len=chunk_len)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    partial = out_path.with_suffix(".partial")
+    torch.save({
+        "version": b.SAVE_VERSION,
+        "brain": brain.state_dict(),
+        "seer": seer.state_dict(),
+        "rounds": donor.get("rounds", 0),
+        "awr_meta": {
+            "size": size,
+            "donor": str(donor_ckpt),
+            "shards": [str(p) for p in shard_paths],
+            "phase1_steps": phase1_steps,
+            "phase2_steps": phase2_steps,
+            "grad_accum": grad_accum,
+            "beta": beta,
+            "max_weight": max_weight,
+            "final_cal": final_cal,
+            "elapsed_s": round(time.perf_counter() - t_start, 1),
+        },
+    }, partial)
+    partial.replace(out_path)
+    hist_path = out_path.with_suffix(".history.json")
+    hist_path.write_text(json.dumps({"history": history, "final_cal": final_cal}, indent=2))
+    print(f"\nSaved {size.upper()} AWR checkpoint -> {out_path} ({time.perf_counter() - t_start:.1f}s)", flush=True)
+    return {"out_path": str(out_path), "final_cal": final_cal, "elapsed_s": round(time.perf_counter() - t_start, 1)}
