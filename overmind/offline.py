@@ -312,15 +312,17 @@ class ReplayArchive:
     """In-RAM multi-lineage replay archive serving causal sequence chunks to the GPU."""
 
     def __init__(self, shard_paths: list[Path], *, tail_guard: int = 128, chunk_len: int = b.TEMPORAL_WINDOW,
-                 return_gamma: float | None = None, tail_window: int = 64):
+                 return_gamma: float | None = None, tail_window: int = 64, mmap: bool | None = None):
         self.shards = []
         self.chunk_len = chunk_len
         self.tail_guard = tail_guard
         self.global_w_mean = 1.0
         self.windows = []  # (shard_idx, world_idx, max_start)
+        total_bytes = sum(Path(p).stat().st_size for p in shard_paths)
+        use_mmap = (total_bytes > 6_000_000_000) if mmap is None else bool(mmap)
         total_thoughts = 0
         for si, path in enumerate(shard_paths):
-            d = torch.load(path, map_location="cpu", weights_only=False)
+            d = torch.load(path, map_location="cpu", weights_only=False, mmap=use_mmap)
             if return_gamma is not None:
                 d["returns"] = compute_realized_returns(d["biomass"], gamma=return_gamma, tail_window=tail_window)
             t_len, n_w = d["biomass"].shape
@@ -415,8 +417,8 @@ class ReplayArchive:
                 kv = None
                 for t0 in range(0, t_len, chunk_len):
                     t1 = min(t_len, t0 + chunk_len)
-                    near = d["near"][t0:t1, w0:w1].float().to(device)
-                    glob = d["globals"][t0:t1, w0:w1].float().to(device)
+                    near = d["near"][t0:t1, w0:w1].to(device, non_blocking=True).float()
+                    glob = d["globals"][t0:t1, w0:w1].to(device, non_blocking=True).float()
                     views = reconstruct_views(near, glob)
                     with torch.autocast(device.type, torch.bfloat16, enabled=device.type == "cuda"):
                         _, lay, rec, kv = overmind(views, rec, kv_cache=kv, return_kv=True)
@@ -572,6 +574,8 @@ def train_xxl_awr(
     tail_guard: int = 128,
     return_gamma: float | None = None,
     tail_window: int = 64,
+    mmap: bool | None = None,
+    recalibrate_mid: bool = True,
     seed: int = 777,
     device: str | None = None,
     log_every: int = 40,
@@ -584,7 +588,7 @@ def train_xxl_awr(
 
     print(f"Loading archive ({len(shard_paths)} shards, gamma={return_gamma or 'shard-default'}, tail_guard={tail_guard})...", flush=True)
     archive = ReplayArchive(shard_paths, tail_guard=tail_guard, chunk_len=chunk_len,
-                            return_gamma=return_gamma, tail_window=tail_window)
+                            return_gamma=return_gamma, tail_window=tail_window, mmap=mmap)
     print(f"Archive ready: {len(archive.windows)} world-trajectories, "
           f"{archive.total_usable_thoughts:,} usable thoughts ({archive.total_usable_thoughts * b.THOUGHT_EVERY:,} world-ticks).",
           flush=True)
@@ -712,7 +716,7 @@ def train_xxl_awr(
         if step % 16 == 0:
             stabilize_gru()
         # Re-calibrate advantages halfway through Phase 2 if starting from scratch.
-        if phase1_steps > 0 and phase2_steps >= 200 and step == phase2_steps // 2:
+        if recalibrate_mid and phase1_steps > 0 and phase2_steps >= 200 and step == phase2_steps // 2:
             print("  [Mid-Phase-2 Advantage Recalibration]", flush=True)
             cal = archive.calibrate_advantages(om, dev, chunk_len=chunk_len, beta=beta, max_weight=max_weight)
             om.train()
