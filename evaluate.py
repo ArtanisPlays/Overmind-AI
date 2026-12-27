@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 
 import numpy as np
+from numba import njit
 import torch
 
 from overmind import world as w
@@ -14,11 +15,26 @@ from overmind.brain import Hive, read_checkpoint, save_size
 ISLANDS = (*range(1500, 1505), *range(2500, 2505))
 
 
-def _step_island(seed, world, actions, signals, reward, done):
+@njit(cache=True)
+def _count_exposure(alive, kind, strain, brood, owner, squad_ticks, designed_ticks):
+    """Tally each living drone once, before deaths and hatches change the population."""
+    feral = 0
+    for i in range(len(alive)):
+        if alive[i]:
+            squad = kind[i] * w.STRAINS + strain[i]
+            squad_ticks[squad] += 1
+            if brood[i] != 0:
+                designed_ticks[squad] += 1
+            if owner[i] < 0:
+                feral += 1
+    return feral
+
+
+def _step_island(seed, world, cache, actions, signals, reward, done):
     # Numba's RNG is thread-local. Give each island its own stream independent
     # of which thread happens to run it and how much randomness its peers use.
     w.seed_rng((seed * 1000003 + int(world.clock[w.TICK])) % 2**32)
-    w.step(world, actions, signals, reward, done)
+    w.step_cached(world, cache, actions, signals, reward, done)
 
 
 class Trial(Hive):
@@ -57,14 +73,10 @@ class Trial(Hive):
         return (self.recall[:, 1:].abs() > 0.95).float().mean().item()
 
     def _step(self):
-        # Count exposure before deaths and hatches so a large squad doesn't look inherently risky.
         for k, s in enumerate(self.worlds):
-            squad = s.u_kind[s.u_alive] * w.STRAINS + s.u_strain[s.u_alive]
-            self.squad_ticks[k] += np.bincount(squad, minlength=2 * w.STRAINS)
-            designed = s.u_brood[s.u_alive] != 0
-            self.designed_ticks[k] += np.bincount(squad[designed], minlength=2 * w.STRAINS)
-            self.feral_ticks[k] += int(np.count_nonzero(s.u_alive & (s.u_owner < 0)))
-        list(self.pool.map(_step_island, self.islands, self.worlds, self.all_actions,
+            self.feral_ticks[k] += _count_exposure(
+                s.u_alive, s.u_kind, s.u_strain, s.u_brood, s.u_owner, self.squad_ticks[k], self.designed_ticks[k])
+        list(self.pool.map(_step_island, self.islands, self.worlds, self.caches, self.all_actions,
                            self.all_signals, self.reward, self.done))
 
     def _lay(self, laying, seen):

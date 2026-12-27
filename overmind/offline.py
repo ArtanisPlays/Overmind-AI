@@ -96,6 +96,7 @@ class _RecordingHive(b.Hive):
                             arr[...] = src_np
                 w.sanitize_colonies(s)
                 w.update_weather(s)
+                w.invalidate_cache(self.caches[dst_i])
                 if "known" in data and data["known"].shape[0] > src_i:
                     self.all_known[dst_i] = data["known"][src_i].to(self.device)
                 if "recall" in data and data["recall"].shape[0] > src_i:
@@ -135,11 +136,10 @@ class _RecordingHive(b.Hive):
             laying[4][rows_n, :, f_slot],
         ), dim=2)
         costs = self._designed_costs(sel_mu)
-        if n == 1:
-            options = w.lay_options_for(worlds[0], seen[0], b.REGION, costs[0])[None]
-        else:
-            options = np.stack(list(self.pool.map(
-                lambda s, eyes, c: w.lay_options_for(s, eyes, b.REGION, c), worlds, seen, costs)))
+        options = np.stack([
+            w.lay_options_for_cached(worlds[k], self.caches[k], seen[k], b.REGION, costs[k])
+            for k in range(n)
+        ])
         now = np.array([s.clock[w.TICK] for s in worlds])
         choosers = np.flatnonzero(options.any((1, 2, 3)))
         for k in choosers:
@@ -372,9 +372,9 @@ class ReplayArchive:
 
         def _stack(lst, dtype=None):
             t = torch.stack(lst, dim=1)  # (T, B, ...)
-            if dtype is not None:
-                t = t.to(dtype)
-            return t.to(device, non_blocking=True)
+            # Transfer compact archive values before expanding to the training dtype.
+            t = t.to(device, non_blocking=True)
+            return t if dtype is None else t.to(dtype)
 
         return {
             "near": _stack(nears, torch.float32),
@@ -502,9 +502,10 @@ def awr_loss(
     voice_loss = (voice_err * w_norm).sum() / n_valid + b.CALM * raw.square().mean()
 
     # 4. Laying + morph + trait heads (divide by frame counts, NOT wa.sum(), so global AWR weights hold!).
-    active = batch["lay_active"].flatten() & valid
+    # Reuse integer indices for all policy heads, avoiding a CUDA sync per boolean gather.
+    active = (batch["lay_active"].flatten() & valid).nonzero().flatten()
     lay_loss = torch.zeros((), device=device)
-    if active.any():
+    if len(active):
         lay_act = (*[t.float()[active] for t in laying[:5]], laying[5].float(),
                    laying[6].float()[active], laying[7].float()[active])
         legal = batch["lay_legal"].flatten(0, 1)[active]
@@ -548,14 +549,9 @@ def awr_loss(
         lay_loss = l_what + 0.5 * l_where + 0.25 * l_strain + 0.5 * l_morph + 0.25 * l_trait - 0.005 * ent_what - 0.005 * ent_morph
 
     total = value_weight * val_loss + policy_scale * (voice_weight * voice_loss + lay_loss)
-    metrics = {
-        "total": float(total.detach().item()),
-        "val": float(val_loss.detach().item()),
-        "voice": float(voice_loss.detach().item()),
-        "lay": float(lay_loss.detach().item()),
-        "w_mean": float((w_norm.sum() / n_valid).detach().item()),
-        "w_max": float(w_norm.max().detach().item()),
-    }
+    values = torch.stack((total.detach(), val_loss.detach(), voice_loss.detach(), lay_loss.detach(),
+                          w_norm.sum() / n_valid, w_norm.max()))
+    metrics = dict(zip(("total", "val", "voice", "lay", "w_mean", "w_max"), values.tolist()))
     return total, metrics
 
 
