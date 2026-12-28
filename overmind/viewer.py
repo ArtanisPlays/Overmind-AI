@@ -102,7 +102,8 @@ class Viewer:
         self.title = pygame.font.SysFont("segoeui", 17, bold=True)
         self.history = deque(maxlen=1500)
         self.speed, self.paused, self.tool, self.overlay = 1, False, 0, 0
-        self.zoom, self.cam = 1.0, [w.SIZE / 2, w.SIZE / 2]
+        ws = int(hive.world.terrain.shape[0])
+        self.zoom, self.cam = 1.0, [ws / 2, ws / 2]
         self.buttons, self.sprites = [], {}
         self.owed, self.tps = 0.0, 0.0
         self.message, self.message_until = "", 0.0
@@ -204,7 +205,7 @@ class Viewer:
         self.painting = False
         points = np.array([p for p in self.path if p is not None])
         lo, hi = points.min(0), points.max(0)
-        self.zoom = min(5.0, w.SIZE / (max(hi - lo) + 6))
+        self.zoom = min(5.0, self.world_size / (max(hi - lo) + 6))
         self.center(*((lo + hi) / 2))
 
     def end_clip(self):
@@ -308,8 +309,9 @@ class Viewer:
         elif e.type == pygame.MOUSEBUTTONDOWN and e.button == 1:
             if self.mini.collidepoint(e.pos):
                 self.watch = 0
-                self.center((e.pos[1] - self.mini.y) * w.SIZE / self.mini.h,
-                            (e.pos[0] - self.mini.x) * w.SIZE / self.mini.w)
+                ws = self.world_size
+                self.center((e.pos[1] - self.mini.y) * ws / self.mini.h,
+                            (e.pos[0] - self.mini.x) * ws / self.mini.w)
                 return
             for rect, action in self.buttons:
                 if rect.collidepoint(e.pos):
@@ -342,7 +344,8 @@ class Viewer:
                 self.say("A drone needs open land and a free drone slot")
         elif 9 <= k <= 11:
             r = self.radii[k]
-            yy, xx = np.ogrid[:w.SIZE, :w.SIZE]
+            ws = self.world_size
+            yy, xx = np.ogrid[:ws, :ws]
             s.pher[k - 9, (yy - y)**2 + (xx - x)**2 <= r*r] = 1
         elif k == 12:
             if w.found_colony_at(s, y, x):
@@ -361,25 +364,31 @@ class Viewer:
     # --- camera --------------------------------------------------------------
 
     @property
+    def world_size(self):
+        return int(self.hive.world.terrain.shape[0])
+
+    @property
     def map_size(self):
         return max(100, min(self.screen.get_width() - PANEL, self.screen.get_height()))
 
     @property
     def scale(self):
-        return self.map_size / w.SIZE * self.zoom
+        return self.map_size / self.world_size * self.zoom
 
     def on_map(self, p):
         return 0 <= p[0] < self.map_size and 0 <= p[1] < self.map_size
 
     def tile_at(self, p):
-        half = w.SIZE / self.zoom / 2
+        ws = self.world_size
+        half = ws / self.zoom / 2
         y = self.cam[0] - half + p[1] / self.scale
         x = self.cam[1] - half + p[0] / self.scale
-        return max(0, min(w.SIZE - 1e-6, y)), max(0, min(w.SIZE - 1e-6, x))
+        return max(0, min(ws - 1e-6, y)), max(0, min(ws - 1e-6, x))
 
     def clamp_camera(self):
-        half = w.SIZE / self.zoom / 2
-        self.cam = [max(half, min(w.SIZE - half, c)) for c in self.cam]
+        ws = self.world_size
+        half = ws / self.zoom / 2
+        self.cam = [max(half, min(ws - half, c)) for c in self.cam]
 
     # --- drawing ---------------------------------------------------------------
 
@@ -415,16 +424,19 @@ class Viewer:
         else:
             frame, events = self.frame, self.effects
         self.ground = frame.ground.copy()
+        ws = self.world_size
+        cer_r = int(w._cerebrate_radius(ws))
+        creep_r = int(w._creep_radius(ws))
         if not self.clip:
             rooted = np.flatnonzero(s.n_alive[1:] & ~s.n_moving[1:]) + 1
             if rooted.size:
-                r = float(w.CREEP_RADIUS)
+                r = float(creep_r)
                 r2 = r * r
-                min_d2 = np.full((w.SIZE, w.SIZE), 1e9, dtype=np.float32)
+                min_d2 = np.full((ws, ws), 1e9, dtype=np.float32)
                 for node in rooted:
                     cy, cx = int(s.n_y[node]), int(s.n_x[node])
-                    y_a, y_b = max(0, cy - w.CREEP_RADIUS), min(w.SIZE, cy + w.CREEP_RADIUS + 1)
-                    x_a, x_b = max(0, cx - w.CREEP_RADIUS), min(w.SIZE, cx + w.CREEP_RADIUS + 1)
+                    y_a, y_b = max(0, cy - creep_r), min(ws, cy + creep_r + 1)
+                    x_a, x_b = max(0, cx - creep_r), min(ws, cx + creep_r + 1)
                     yy, xx = np.ogrid[y_a:y_b, x_a:x_b]
                     d2 = ((yy - cy) ** 2 + (xx - cx) ** 2).astype(np.float32)
                     np.minimum(min_d2[y_a:y_b, x_a:x_b], d2, out=min_d2[y_a:y_b, x_a:x_b])
@@ -445,11 +457,11 @@ class Viewer:
             self.apply_overlay()
 
         size, scale = self.map_size, self.scale
-        half = w.SIZE / self.zoom / 2
+        half = ws / self.zoom / 2
         top, left = self.cam[0] - half, self.cam[1] - half
         y0, x0 = int(top), int(left)
-        span = min(w.SIZE, int(2 * half) + 2)
-        y1, x1 = min(w.SIZE, y0 + span), min(w.SIZE, x0 + span)
+        span = min(ws, int(2 * half) + 2)
+        y1, x1 = min(ws, y0 + span), min(ws, x0 + span)
         view = pygame.Rect(0, 0, size, size)
         self.screen.set_clip(view)
 
@@ -480,7 +492,7 @@ class Viewer:
             if not is_core and self.hive.cerebrates_on and self.hive.overmind_on:
                 cx_px = round((nx + 0.5 - left) * scale)
                 cy_px = round((ny + 0.5 - top) * scale)
-                pygame.draw.circle(self.screen, MINT, (cx_px, cy_px), max(6, round(w.CEREBRATE_RADIUS * scale)), 1)
+                pygame.draw.circle(self.screen, MINT, (cx_px, cy_px), max(6, round(cer_r * scale)), 1)
         if not self.clip:
             for node in np.flatnonzero(s.n_alive[1:] & s.n_moving[1:]) + 1:
                 ny, nx = float(s.n_y[node]), float(s.n_x[node])
@@ -565,14 +577,14 @@ class Viewer:
                 self.card(self.inspect(y, x), mouse[0] + 14, mouse[1] + 14, MINT)
         self.mini = pygame.Rect(0, 0, 0, 0)
         if self.zoom > 1.2 and not self.clip and size > 380:
-            side = min(w.SIZE, size // 5)
+            side = min(ws, size // 5)
             self.mini = pygame.Rect(size - side - 14, size - side - 14, side, side)
             overview = frame.ground.copy()
             for name, (ys, xs) in frame.bodies.items():
                 overview[xs, ys] = SPRITES[name][0]
             pygame.draw.rect(self.screen, PANEL_BG, self.mini.inflate(8, 8), border_radius=4)
             self.screen.blit(pygame.transform.scale(pygame.surfarray.make_surface(overview), self.mini.size), self.mini)
-            pygame.draw.rect(self.screen, INK, (self.mini.x + left * side / w.SIZE, self.mini.y + top * side / w.SIZE,
+            pygame.draw.rect(self.screen, INK, (self.mini.x + left * side / ws, self.mini.y + top * side / ws,
                                                 side / self.zoom, side / self.zoom), 1)
         if time.perf_counter() < self.message_until and not self.clip:
             self.card([self.message], 12, size - (166 if self.overlay == IMPACT else 54), GOLD)
@@ -585,7 +597,8 @@ class Viewer:
             p = np.clip(self.hive.world.pher.transpose(2, 1, 0), 0, 1)
             g[:] = np.minimum(255, g * 0.35 + 255 * np.sqrt(p) * 0.8).astype(np.uint8)
         elif self.overlay == CALLS:
-            mood = F.interpolate(self.hive.tactical_moods[:, :3], size=(w.SIZE, w.SIZE), mode="bilinear", align_corners=False)
+            ws = self.world_size
+            mood = F.interpolate(self.hive.tactical_moods[:, :3], size=(ws, ws), mode="bilinear", align_corners=False)
             rgb = np.clip((mood[0].permute(2, 1, 0).cpu().numpy() + 1) / 2, 0, 1)
             g[:] = (g * 0.35 + rgb * 255 * 0.6).astype(np.uint8)
         elif self.overlay == 3:
@@ -597,19 +610,21 @@ class Viewer:
             g[:] = (np.clip(memory, 0, 255) * (0.18 + 0.82 * fresh)).astype(np.uint8)
         elif self.overlay == BROOD:
             # Where the Overmind would lay each kind right now, brightest at its favourite spot.
+            ws = self.world_size
             wish = self.hive.wishes
             wish = (wish / wish.amax((1, 2), keepdim=True).clamp_min(1e-6)).cpu().numpy()
             glow = np.einsum("kyx,kc->xyc", wish**1.5, BROOD_COLORS)
-            glow = glow.repeat(w.SIZE // len(wish[0]), 0).repeat(w.SIZE // len(wish[0]), 1)
+            glow = glow.repeat(ws // len(wish[0]), 0).repeat(ws // len(wish[0]), 1)
             g[:] = np.minimum(255, g * 0.35 + glow * 0.7).astype(np.uint8)
         elif self.overlay == IMPACT:
             g[:] = (g * 0.55).astype(np.uint8)
 
     def draw_calls(self, point):
         """Where the Overmind is pulling its drones from every region."""
+        ws = self.world_size
         calls, s, k = self.hive.moods[0, 3:].cpu().numpy(), self.hive.world, self.strain
         n = calls.shape[-1]
-        side = w.SIZE / n
+        side = ws / n
         calls = calls.reshape(-1, 2, n, n)
         empty, fighter = calls[1:1 + w.STRAINS], calls[1 + w.STRAINS:1 + 2 * w.STRAINS]
         shown = (empty.mean(0), calls[0], fighter.mean(0)) if k == 0 else (empty[k - 1], calls[0], fighter[k - 1])
@@ -632,7 +647,7 @@ class Viewer:
         if self.hive.overmind_on and self.hive.cerebrates_on and self.hive.aura[0].any():
             fcalls = self.hive.tactical_moods[0, 3:].cpu().numpy()
             fn = fcalls.shape[-1]
-            fside = w.SIZE / fn
+            fside = ws / fn
             fcalls = fcalls.reshape(-1, 2, fn, fn)
             fempty, ffighter = fcalls[1:1 + w.STRAINS], fcalls[1 + w.STRAINS:1 + 2 * w.STRAINS]
             fshown = (fempty.mean(0), fcalls[0], ffighter.mean(0)) if k == 0 else (fempty[k - 1], fcalls[0], ffighter[k - 1])
@@ -788,7 +803,7 @@ class Viewer:
                 return [
                     f"Cerebrate #{n}   /   {banner}",
                     f"Brood {brood_pop} drones    Health {s.n_hp[n] / w.OUTPOST_HP:.0%}    Age {s.n_age[n]:,}t",
-                    f"{'Crawling' if crawling else 'Rooted'} ({upkeep:.3f}/t)    Aura/Creep {w.CEREBRATE_RADIUS}t    "
+                    f"{'Crawling' if crawling else 'Rooted'} ({upkeep:.3f}/t)    Aura/Creep {int(w._cerebrate_radius(self.world_size))}t    "
                     f"{'Active' if self.hive.cerebrates_on else 'Muted'}",
                     f"Recent deposits {s.n_inflow[n]:.1f}",
                 ]
@@ -998,7 +1013,7 @@ class Viewer:
         y += 18
         if hive.last_clutch:
             tick, kind, count, ry, rx, strain, traits = hive.last_clutch
-            region = w.SIZE // len(hive.wishes[0])
+            region = self.world_size // len(hive.wishes[0])
             away = region * np.hypot(ry + 0.5 - s.core[0] / region, rx + 0.5 - s.core[1] / region)
             g = (f" ({w.BROOD_LABELS[strain]})" if kind == w.OUTPOST and 0 <= strain < w.STRAINS
                  else f" (B{traits[0]:.1f} S{traits[1]:.1f} H{traits[2]:.1f} V{traits[3]:.1f})" if kind != w.OUTPOST else "")
@@ -1014,13 +1029,15 @@ class Viewer:
         self.text(f"F B{ft[0]:.1f} S{ft[1]:.1f} H{ft[2]:.1f} V{ft[3]:.1f}", (x + 150, y), self.small, FIGHTER)
         self.text(f"Meat {meat:.0%}", (x + 298, y), self.small, DIM)
         y += 22
-        season, year = hive.outlook
+        outlook = hive.outlook
+        season, year = float(outlook[0]), float(outlook[1])
+        five_yr = float(outlook[2]) if len(outlook) > 2 else year
         self.text("DREAD", (x, y), self.small, MINT)
         dread = hive.dread
         color = tuple(int(a + (b - a) * dread) for a, b in zip(HIVE, STALKER))
         pygame.draw.rect(self.screen, FAINT, (x + 72, y + 6, width - 72, 7), border_radius=3)
         pygame.draw.rect(self.screen, color, (x + 72, y + 6, int((width - 72) * dread), 7), border_radius=3)
-        self.text(f"Expects   {season:.0f} drones this season   /   {year:.0f} over the year", (x, y + 18), self.small, DIM)
+        self.text(f"Expects {season:.0f} bio/season  /  {year:.0f}/yr  /  {five_yr:.0f}/5yr", (x, y + 18), self.small, DIM)
         return y + 43
 
     def draw_graph(self, rect):

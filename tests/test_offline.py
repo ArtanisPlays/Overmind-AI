@@ -1,4 +1,4 @@
-"""Smoke and math tests for offline multi-lineage archive recording and AWR training."""
+"""Smoke and math tests for v20 variable-size episodic offline archive recording and AWR training."""
 
 import torch
 
@@ -6,29 +6,29 @@ from overmind import brain as b
 from overmind import offline as off
 
 
-def test_realized_returns_exact_discount():
-    # Constant biomass B=2.0 -> discounted return G_t must equal exactly 2.0 everywhere!
+def test_realized_returns_exact_finite_horizon():
+    # Constant biomass B=2.0 -> zero net biomass gained over the finite episode!
     bio = torch.full((64, 3), 2.0)
-    ret = off.compute_realized_returns(bio, gamma=0.995)
-    assert torch.allclose(ret, torch.full_like(ret, 2.0), atol=1e-5)
+    ret = off.compute_realized_returns(bio, gamma=1.0)
+    assert torch.allclose(ret, torch.zeros_like(ret), atol=1e-5)
 
-    # Higher future biomass must produce strictly higher early return.
+    # Ramp from 0.5 -> 2.5 -> exact remaining gain at t=0 is +2.0, at end is 0.0!
     ramp = torch.linspace(0.5, 2.5, 100)[:, None]
-    r_ramp = off.compute_realized_returns(ramp, gamma=0.99)
-    assert float(r_ramp[0, 0]) > 0.5
-    assert float(r_ramp[-1, 0]) > float(r_ramp[0, 0])
+    r_ramp = off.compute_realized_returns(ramp, gamma=1.0)
+    assert abs(float(r_ramp[0, 0]) - 2.0) < 1e-4
+    assert abs(float(r_ramp[-1, 0]) - 0.0) < 1e-6
 
 
 def test_global_awr_preserves_cross_chunk_advantage_contrast():
     """High-advantage B=1 chunks must produce strictly larger policy loss scale than low-advantage chunks."""
     torch.manual_seed(0)
     om = b.Overmind("standard").eval()
-    T, B = 4, 1
-    legal = torch.ones((T, B, b.w.N_BROODS, b.REGIONS * b.REGIONS), dtype=torch.bool)
+    T, B, R = 4, 1, 4  # test on 64x64 curriculum grid (4x4 regions)
+    legal = torch.ones((T, B, b.w.N_BROODS, R * R), dtype=torch.bool)
     base_batch = {
-        "near": torch.randn(T, B, b.KNOWN + 2, b.REGIONS, b.REGIONS),
+        "near": torch.randn(T, B, b.KNOWN + 2, R, R),
         "globals": torch.randn(T, B, b.GLOBALS),
-        "raw_voice": torch.randn(T, B, b.MESSAGES, b.REGIONS, b.REGIONS),
+        "raw_voice": torch.randn(T, B, b.MESSAGES, R, R),
         "lay_active": torch.ones((T, B), dtype=torch.bool),
         "lay_kind": torch.zeros((T, B), dtype=torch.long),
         "lay_region": torch.zeros((T, B), dtype=torch.long),
@@ -38,6 +38,8 @@ def test_global_awr_preserves_cross_chunk_advantage_contrast():
         "lay_legal": legal,
         "lay_may_wait": torch.ones((T, B), dtype=torch.bool),
         "returns": torch.ones((T, B)),
+        "reg_returns": torch.zeros((T, B, R, R)),
+        "horizon_targets": torch.ones((T, B, len(b.HORIZONS))),
         "valid": torch.ones((T, B), dtype=torch.bool),
     }
     hi = {**base_batch, "adv": torch.full((T, B), 1.5)}
@@ -50,30 +52,23 @@ def test_global_awr_preserves_cross_chunk_advantage_contrast():
     assert m_hi["voice"] > 10.0 * m_lo["voice"]
 
 
-def test_record_shard_and_awr_end_to_end(tmp_path):
-    # Create a tiny standard teacher save with worlds so both fresh & mature recording are tested.
-    teacher = b.Hive(11, dreams=1, size="standard", device="cpu")
-    try:
-        for _ in range(16):
-            teacher.tick()
-        ckpt = tmp_path / "teacher.pt"
-        teacher.save(ckpt)
-    finally:
-        teacher.pool.shutdown()
+def test_record_shard_and_awr_end_to_end_curriculum(tmp_path):
+    # Record 64x64 small-island and 96x96 medium-island shards from scratch and train jointly!
+    shard_64 = tmp_path / "small64.pt"
+    shard_96 = tmp_path / "med96.pt"
+    m1 = off.record_shard(None, shard_64, mode="fresh", seeds=[201, 202], thoughts=20,
+                          scatter=0.15, sample_lay=True, map_size=64, size="standard",
+                          device="cpu", log_every=0)
+    m2 = off.record_shard(None, shard_96, mode="fresh", seeds=[301], thoughts=20,
+                          scatter=0.10, sample_lay=True, map_size=96, size="standard",
+                          device="cpu", log_every=0)
+    assert m1["map_size"] == 64 and m1["n_worlds"] == 2 and m1["thoughts"] == 20
+    assert m2["map_size"] == 96 and m2["n_worlds"] == 1 and m2["thoughts"] == 20
 
-    shard_fresh = tmp_path / "fresh.pt"
-    shard_mature = tmp_path / "mature.pt"
-    m1 = off.record_shard(ckpt, shard_fresh, mode="fresh", seeds=[201, 202], thoughts=20,
-                          scatter=0.1, sample_lay=True, device="cpu", log_every=0)
-    m2 = off.record_shard(ckpt, shard_mature, mode="mature", seeds=[0], thoughts=20,
-                          scatter=0.0, sample_lay=False, device="cpu", log_every=0)
-    assert m1["n_worlds"] == 2 and m1["thoughts"] == 20
-    assert m2["n_worlds"] == 1 and m2["thoughts"] == 20
-
-    out_ckpt = tmp_path / "awr_out.pt"
-    res = off.train_xxl_awr(
-        [shard_fresh, shard_mature],
-        donor_ckpt=ckpt,
+    out_ckpt = tmp_path / "awr_v20.pt"
+    off.train_xxl_awr(
+        [shard_64, shard_96],
+        donor_ckpt=None,
         out_path=out_ckpt,
         size="standard",
         phase1_steps=2,
@@ -85,7 +80,8 @@ def test_record_shard_and_awr_end_to_end(tmp_path):
     )
     assert out_ckpt.exists()
     assert b.save_size(out_ckpt) == "standard"
-    loaded = b.Hive(99, dreams=0, size="standard", device="cpu")
+    # Verify zero-shot loading onto a full 256x256 continent!
+    loaded = b.Hive(99, dreams=0, size="standard", map_size=256, device="cpu")
     try:
         loaded.load(out_ckpt)
         loaded.tick()

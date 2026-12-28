@@ -22,6 +22,10 @@ def main():
     parser.add_argument("--brain", type=Path)
     parser.add_argument("--size", choices=("standard", "large", "xl", "xxl"),
                         help="Overmind size (inferred from --brain, otherwise standard)")
+    parser.add_argument("--map-size", type=int, default=256, choices=(64, 96, 128, 160, 192, 256),
+                        help="Curriculum island size in tiles (64..256, multiple of 16)")
+    parser.add_argument("--episode-ticks", type=int, default=20000,
+                        help="Episode length in ticks (default 20,000 = 5 years; 0 disables auto-reset)")
     parser.add_argument("--headless", type=int, metavar="TICKS")
     parser.add_argument("--watch", action="store_true", help="inference-only mode (pauses hidden dreams, ~4x faster)")
     args = parser.parse_args()
@@ -40,7 +44,7 @@ def main():
     save_dir = SAVES if size == "standard" else SAVES / size
     latest = save_dir / "latest.pt"
     seed = args.seed if args.seed is not None else int(time.time()) % 100_000
-    hive = Hive(seed, size=size)
+    hive = Hive(seed, size=size, map_size=args.map_size, episode_ticks=args.episode_ticks)
     params = sum(p.numel() for p in hive.brain.overmind.parameters())
     print(f"Overmind {size} ({params:,} parameters) · saves in {save_dir}")
     version = save_version(latest) if latest.exists() else None

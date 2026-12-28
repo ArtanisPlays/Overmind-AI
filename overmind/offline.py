@@ -1,10 +1,11 @@
 """Offline multi-lineage Replay Archive recorder and pure-GPU Advantage-Weighted Regression (AWR) trainer.
 
-Records compact thought-level trajectories from diverse teacher checkpoints across both fresh
-t=0 worlds and mature mid/late-game worlds, computes exact realized 1-year Conserved Living
-Biomass returns G_1yr(t) (GAMMA_HIVE = 0.995), calibrates an unbiased value baseline on 100%
-of the archive, and trains an XXL (18.6M-param, KV-cached Temporal Transformer) Overmind
-purely on GPU via Advantage-Weighted Regression.
+Rebuilt for v20:
+  * Supports variable-sized curriculum worlds (64x64, 96x96, 128x128, 192x192, 256x256).
+  * Optimizes exact finite-horizon 5-year total biomass gained (M(T_end) - M(t), zero tail bootstrap)
+    plus exact spatial per-region conserved biomass deltas and absorbed multi-horizon Seer targets.
+  * Fixes laying affordability/timer consistency (only records executed placements).
+  * Zero separate Seer network; supports training completely from scratch or warm-starting.
 """
 
 from __future__ import annotations
@@ -23,68 +24,93 @@ from . import brain as b
 from . import world as w
 
 
-def compute_realized_returns(biomass: torch.Tensor, gamma: float = b.GAMMA_HIVE,
-                             tail_window: int = 32) -> torch.Tensor:
-    """Compute exact realized discounted biomass return G_t for (T, W) biomass trajectories.
+def compute_realized_returns(biomass: torch.Tensor, gamma: float = 1.0,
+                             tail_window: int = 0) -> torch.Tensor:
+    """Compute exact remaining biomass gain G_t from thought t to episode end T_end.
 
-    Matches the online unified Biomass Bellman objective:
-        r_t = (1 - gamma) * biomass[t]
-        G_t = r_t + gamma * G_{t+1}
-    with terminal continuation bootstrapped from the steady-state mean of the final `tail_window` thoughts.
+    For finite-horizon 5-year episodes (gamma=1.0, tail_window=0):
+        delta_t = biomass[t + 1] - biomass[t]  (terminal delta = 0)
+        G_t = sum_{k=t}^{T-1} gamma^(k-t) * delta_k
+    At gamma=1.0 this telescopes identically to `biomass[-1] - biomass[t]`.
     """
     t_len, n_w = biomass.shape
-    ret = torch.empty_like(biomass, dtype=torch.float32)
-    tail = biomass[-min(tail_window, t_len):].float().mean(dim=0)
-    running = tail
-    one_minus_g = 1.0 - gamma
-    for t in range(t_len - 1, -1, -1):
-        running = one_minus_g * biomass[t].float() + gamma * running
+    ret = torch.zeros((t_len, n_w), dtype=torch.float32)
+    if t_len <= 1:
+        return ret
+    deltas = biomass[1:].float() - biomass[:-1].float()
+    running = torch.zeros(n_w, dtype=torch.float32)
+    for t in range(t_len - 2, -1, -1):
+        running = deltas[t] + gamma * running
         ret[t] = running
     return ret
 
 
+def compute_regional_returns(bio_delta: torch.Tensor, gamma: float = 1.0) -> torch.Tensor:
+    """Compute exact remaining per-region conserved biomass return for (T, W, R, R) deltas (in /100 units)."""
+    t_len = bio_delta.shape[0]
+    ret = torch.zeros_like(bio_delta, dtype=torch.float32)
+    running = torch.zeros_like(bio_delta[0], dtype=torch.float32)
+    for t in range(t_len - 1, -1, -1):
+        running = bio_delta[t].float() + gamma * running
+        ret[t] = running
+    return ret
+
+
+def compute_horizon_targets(biomass: torch.Tensor) -> torch.Tensor:
+    """Compute exact absorbed multi-horizon Seer targets (T, W, len(HORIZONS)) for finite episodes."""
+    t_len, n_w = biomass.shape
+    patience = torch.tensor(1.0 - b.THOUGHT_EVERY / np.array(b.HORIZONS, dtype=np.float64), dtype=torch.float32)
+    out = torch.empty((t_len, n_w, len(b.HORIZONS)), dtype=torch.float32)
+    ahead = biomass[-1].float().unsqueeze(-1).expand(n_w, len(b.HORIZONS)).clone()
+    for t in range(t_len - 1, -1, -1):
+        bio_t = biomass[t].float().unsqueeze(-1)
+        ahead = (1.0 - patience) * bio_t + patience * ahead
+        out[t] = ahead
+    return out
+
+
 def reconstruct_views(near: torch.Tensor, glob: torch.Tensor) -> torch.Tensor:
-    """Reconstruct full (T, B, OVERMIND_CHANNELS, REGIONS, REGIONS) views from compact (near, glob)."""
+    """Reconstruct full (T, B, OVERMIND_CHANNELS, R, R) views from compact (near, glob)."""
     t_len, batch, _, h, width = near.shape
     g_exp = glob.unsqueeze(-1).unsqueeze(-1).expand(t_len, batch, glob.shape[-1], h, width)
     return torch.cat((near, g_exp), dim=2)
 
 
 class _RecordingHive(b.Hive):
-    """Inference-only Hive subclass that captures exact thought inputs, executed actions, and biomass."""
+    """Inference-only Hive subclass capturing exact thought inputs, executed actions, and conserved biomass."""
 
-    def __init__(self, teacher_path: Path, *, mode: str, seeds: list[int] | None,
-                 scatter: float, sample_lay: bool, device: str | None = None):
-        self.teacher_path = Path(teacher_path)
+    def __init__(self, teacher_path: Path | None, *, mode: str, seeds: list[int] | None,
+                 scatter: float, sample_lay: bool, map_size: int = w.SIZE,
+                 size: str = "standard", episode_ticks: int = b.EPISODE_TICKS,
+                 device: str | None = None):
+        self.teacher_path = Path(teacher_path) if teacher_path is not None else None
         self.rec_mode = mode
         self.rec_scatter = float(scatter)
         self.rec_sample_lay = bool(sample_lay)
-        size = b.save_size(self.teacher_path)
-        data = b.read_checkpoint(self.teacher_path, "cpu")
+        if self.teacher_path is not None:
+            size = b.save_size(self.teacher_path)
+            data = b.read_checkpoint(self.teacher_path, "cpu")
+        else:
+            data = None
         if mode == "fresh":
             assert seeds is not None and len(seeds) > 0
-            super().__init__(seeds[0], device=device, size=size, islands=seeds)
-            self.brain.load_state_dict(data["brain"])
-            if "seer" in data:
-                self.seer.net.load_state_dict({
-                    k.removeprefix("net."): v for k, v in data["seer"].items() if k.startswith("net.")
-                })
+            super().__init__(seeds[0], device=device, size=size, islands=seeds,
+                             map_size=map_size, episode_ticks=episode_ticks)
+            if data is not None:
+                self.brain.load_state_dict(data["brain"])
         elif mode == "mature":
-            saved_worlds = data.get("worlds")
-            if not saved_worlds:
+            if data is None or not data.get("worlds"):
                 raise ValueError(f"{self.teacher_path} has no saved worlds for mature recording")
+            saved_worlds = data["worlds"]
+            saved_ms = int(data.get("map_size", w.SIZE))
             reg_indices = [i for i, sw in enumerate(saved_worlds) if int(sw["drill"][0].item()) == 0]
             if not reg_indices:
                 reg_indices = list(range(len(saved_worlds)))
             if seeds is not None:
                 reg_indices = reg_indices[:len(seeds)]
-            super().__init__(0, device=device, size=size, islands=list(range(len(reg_indices))))
+            super().__init__(0, device=device, size=size, islands=list(range(len(reg_indices))),
+                             map_size=saved_ms, episode_ticks=episode_ticks)
             self.brain.load_state_dict(data["brain"])
-            if "seer" in data:
-                self.seer.net.load_state_dict({
-                    k.removeprefix("net."): v for k, v in data["seer"].items() if k.startswith("net.")
-                })
-            # Copy exact mature regular world states, known maps, recall, forecast, surprise.
             for dst_i, src_i in enumerate(reg_indices):
                 sw = saved_worlds[src_i]
                 s = self.worlds[dst_i]
@@ -97,14 +123,18 @@ class _RecordingHive(b.Hive):
                 w.sanitize_colonies(s)
                 w.update_weather(s)
                 w.invalidate_cache(self.caches[dst_i])
-                if "known" in data and data["known"].shape[0] > src_i:
+                if "known" in data and data["known"].shape[0] > src_i and data["known"].shape[2] == saved_ms:
                     self.all_known[dst_i] = data["known"][src_i].to(self.device)
-                if "recall" in data and data["recall"].shape[0] > src_i:
+                if "recall" in data and data["recall"].shape[0] > src_i and data["recall"].shape[1] == self.n_tokens:
                     self.recall[dst_i] = data["recall"][src_i].to(self.device)
                 if "forecast" in data and data["forecast"].shape[0] > src_i:
-                    self.forecast[dst_i] = data["forecast"][src_i].cpu().numpy()
+                    fc = data["forecast"][src_i].cpu().numpy()
+                    k_fc = min(len(fc), self.forecast.shape[1])
+                    self.forecast[dst_i, :k_fc] = fc[:k_fc]
                 if "surprise" in data and data["surprise"].shape[0] > src_i:
-                    self.surprise[dst_i] = data["surprise"][src_i].cpu().numpy()
+                    sp = data["surprise"][src_i].cpu().numpy()
+                    k_sp = min(len(sp), self.surprise.shape[1])
+                    self.surprise[dst_i, :k_sp] = sp[:k_sp]
                 if "last_losses" in data and data["last_losses"].shape[0] > src_i:
                     self.last_losses[dst_i] = data["last_losses"][src_i].cpu().numpy()
                 if "last_laid" in data and data["last_laid"].shape[0] > src_i:
@@ -121,6 +151,7 @@ class _RecordingHive(b.Hive):
     def _lay(self, laying, seen):
         self._last_rec_lay = None
         n = len(seen)
+        n_reg = self.n_regions
         worlds = self.worlds[:n]
         for s in worlds:
             s.reserve[0] = w.BROOD_RESERVE if self.overmind_on else w.RESERVE
@@ -168,17 +199,22 @@ class _RecordingHive(b.Hive):
         traits = trait_z.sigmoid()
         picks = torch.stack([kinds, regions, strains]).tolist()
         trait_list = traits.tolist()
+        executed = []
         for k in choosers:
             kind, region, strain = (pick[k] for pick in picks)
             if kind == b.WAIT:
                 worlds[k].reserve[0] = w.SAVING_RESERVE
+                executed.append(k)
             else:
                 banner = 1 + strain if kind == w.OUTPOST else 0
-                self._place(k, kind, region // b.REGIONS, region % b.REGIONS, seen[k], banner, trait_list[k])
-                self.last_laid[k] = now[k]
-        active_mask = torch.zeros(n, device=self.device, dtype=torch.bool)
-        active_mask[torch.as_tensor(choosers, device=self.device, dtype=torch.long)] = True
-        self._last_rec_lay = (active_mask, kinds, regions, strains, morphs, trait_z, legal, may_wait)
+                laid = self._place(k, kind, region // n_reg, region % n_reg, seen[k], banner, trait_list[k])
+                if laid > 0:
+                    self.last_laid[k] = now[k]
+                    executed.append(k)
+        if executed:
+            active_mask = torch.zeros(n, device=self.device, dtype=torch.bool)
+            active_mask[torch.as_tensor(executed, device=self.device, dtype=torch.long)] = True
+            self._last_rec_lay = (active_mask, kinds, regions, strains, morphs, trait_z, legal, may_wait)
 
     def _think(self, maps):
         super()._think(maps)
@@ -194,43 +230,51 @@ class _RecordingHive(b.Hive):
 
 @torch.no_grad()
 def record_shard(
-    teacher_path: Path,
+    teacher_path: Path | None,
     out_path: Path,
     *,
     mode: str = "fresh",
     seeds: list[int] | None = None,
-    thoughts: int = 768,
+    thoughts: int = b.EPISODE_THOUGHTS,
     scatter: float = 0.0,
     sample_lay: bool = True,
-    gamma: float = b.GAMMA_HIVE,
-    tail_window: int = 32,
+    gamma: float = 1.0,
+    tail_window: int = 0,
+    map_size: int = w.SIZE,
+    size: str = "standard",
     device: str | None = None,
-    log_every: int = 128,
+    log_every: int = 250,
 ) -> dict:
-    """Roll out a teacher checkpoint in parallel worlds and save a compact offline replay shard."""
+    """Roll out a teacher (or fresh brain) over 5-year curriculum episodes and save a v20 replay shard."""
     t0 = time.perf_counter()
+    ep_ticks = thoughts * b.THOUGHT_EVERY
     hive = _RecordingHive(teacher_path, mode=mode, seeds=seeds, scatter=scatter,
-                          sample_lay=sample_lay, device=device)
+                          sample_lay=sample_lay, map_size=map_size, size=size,
+                          episode_ticks=ep_ticks, device=device)
     n_w = len(hive.worlds)
+    n_reg = hive.n_regions
     near_c = b.KNOWN + 2
-    buf_near = torch.empty((thoughts, n_w, near_c, b.REGIONS, b.REGIONS), dtype=torch.float16)
+    buf_near = torch.empty((thoughts, n_w, near_c, n_reg, n_reg), dtype=torch.float16)
     buf_glob = torch.empty((thoughts, n_w, b.GLOBALS), dtype=torch.float16)
-    buf_raw = torch.empty((thoughts, n_w, b.MESSAGES, b.REGIONS, b.REGIONS), dtype=torch.float16)
+    buf_raw = torch.empty((thoughts, n_w, b.MESSAGES, n_reg, n_reg), dtype=torch.float16)
     buf_lay_active = torch.zeros((thoughts, n_w), dtype=torch.bool)
     buf_lay_kind = torch.zeros((thoughts, n_w), dtype=torch.int8)
     buf_lay_region = torch.zeros((thoughts, n_w), dtype=torch.int16)
     buf_lay_strain = torch.zeros((thoughts, n_w), dtype=torch.int8)
     buf_lay_morph = torch.zeros((thoughts, n_w), dtype=torch.int8)
     buf_lay_trait_z = torch.zeros((thoughts, n_w, w.N_TRAITS), dtype=torch.float16)
-    buf_lay_legal = torch.zeros((thoughts, n_w, w.N_BROODS, b.REGIONS * b.REGIONS), dtype=torch.bool)
+    buf_lay_legal = torch.zeros((thoughts, n_w, w.N_BROODS, n_reg * n_reg), dtype=torch.bool)
     buf_lay_may_wait = torch.zeros((thoughts, n_w), dtype=torch.bool)
     buf_biomass = torch.zeros((thoughts, n_w), dtype=torch.float32)
+    buf_bio_delta = torch.zeros((thoughts, n_w, n_reg, n_reg), dtype=torch.float16)
     buf_pop = torch.zeros((thoughts, n_w), dtype=torch.int16)
     buf_cer = torch.zeros((thoughts, n_w), dtype=torch.int8)
+    start_biomass = torch.tensor([b.swarm_biomass(s) for s in hive.worlds], dtype=torch.float32)
 
     try:
         for th in range(thoughts):
-            # Each thought drives THOUGHT_EVERY (8) ticks; tick 0 inside the block triggers _think().
+            for wi, s in enumerate(hive.worlds):
+                buf_biomass[th, wi] = b.swarm_biomass(s)
             for sub in range(b.THOUGHT_EVERY):
                 hive.tick()
                 if sub == 0:
@@ -248,23 +292,31 @@ def record_shard(
                         buf_lay_legal[th].copy_(leg.cpu())
                         buf_lay_may_wait[th].copy_(mw.cpu())
             for wi, s in enumerate(hive.worlds):
-                buf_biomass[th, wi] = b.swarm_biomass(s)
+                buf_bio_delta[th, wi].copy_(torch.from_numpy(s.bio_delta / 100.0).half())
                 buf_pop[th, wi] = int(s.u_alive.sum())
                 buf_cer[th, wi] = int(s.n_alive[1:].sum())
             if log_every and ((th + 1) % log_every == 0 or th + 1 == thoughts):
                 dt = time.perf_counter() - t0
                 tps = (th + 1) * b.THOUGHT_EVERY / max(dt, 1e-6)
+                end_b = np.mean([b.swarm_biomass(s) for s in hive.worlds]) * 100.0
                 print(f"  [{out_path.stem}] th {th + 1:4d}/{thoughts} ({(th + 1) * b.THOUGHT_EVERY:5d}t) "
-                      f"pop={buf_pop[th].float().mean():.1f} bio={buf_biomass[th].mean() * 100:.1f} "
+                      f"pop={buf_pop[th].float().mean():.1f} bio={end_b:.1f} "
                       f"cer={buf_cer[th].float().mean():.2f} | {tps:.1f} t/s ({tps * n_w:.0f} wt/s)", flush=True)
     finally:
         hive.pool.shutdown()
 
-    returns = compute_realized_returns(buf_biomass, gamma, tail_window=tail_window)
+    end_biomass = torch.tensor([b.swarm_biomass(s) for s in hive.worlds], dtype=torch.float32)
+    # Exact remaining biomass gained until simulation ends (reconciling final thought's delta via bio_delta).
+    reg_returns = compute_regional_returns(buf_bio_delta, gamma=gamma)
+    returns = reg_returns.sum(dim=(2, 3))
+    horizon_targets = compute_horizon_targets(buf_biomass)
+    ep_gain = (end_biomass - start_biomass) * 100.0
     camps_total = int(sum(int(s.counters[w.CAMPS_SACKED]) for s in hive.worlds))
     tanks_total = int(sum(int(s.counters[w.KILLED_TANKS]) for s in hive.worlds))
     meta = {
-        "teacher": str(teacher_path),
+        "version": b.SAVE_VERSION,
+        "map_size": hive.map_size,
+        "teacher": str(teacher_path) if teacher_path is not None else "scratch",
         "mode": mode,
         "seeds": list(seeds) if seeds is not None else [],
         "n_worlds": n_w,
@@ -275,7 +327,10 @@ def record_shard(
         "mean_pop": float(buf_pop.float().mean().item()),
         "end_pop": float(buf_pop[-32:].float().mean().item()),
         "mean_biomass": float(buf_biomass.mean().item() * 100.0),
-        "mean_return": float(returns[:-128].mean().item() * 100.0) if thoughts > 128 else float(returns.mean().item() * 100.0),
+        "end_biomass": float(end_biomass.mean().item() * 100.0),
+        "mean_ep_gain": float(ep_gain.mean().item()),
+        "max_ep_gain": float(ep_gain.max().item()),
+        "mean_return": float(returns.mean().item() * 100.0),
         "max_return": float(returns.max().item() * 100.0),
         "mean_cer": float(buf_cer.float().mean().item()),
         "camps_sacked_per_world": round(camps_total / max(1, n_w), 2),
@@ -285,6 +340,8 @@ def record_shard(
     out_path.parent.mkdir(parents=True, exist_ok=True)
     partial = out_path.with_suffix(".partial")
     torch.save({
+        "version": b.SAVE_VERSION,
+        "map_size": hive.map_size,
         "near": buf_near,
         "globals": buf_glob,
         "raw_voice": buf_raw,
@@ -297,7 +354,10 @@ def record_shard(
         "lay_legal": buf_lay_legal,
         "lay_may_wait": buf_lay_may_wait,
         "biomass": buf_biomass,
+        "bio_delta": buf_bio_delta,
         "returns": returns,
+        "reg_returns": reg_returns,
+        "horizon_targets": horizon_targets,
         "pop": buf_pop,
         "cer": buf_cer,
         "meta": meta,
@@ -309,10 +369,10 @@ def record_shard(
 # --- Pure-GPU Advantage-Weighted Regression (AWR) Trainer -------------------
 
 class ReplayArchive:
-    """In-RAM multi-lineage replay archive serving causal sequence chunks to the GPU."""
+    """Variable-size multi-lineage replay archive serving causal 5-year sequence chunks to the GPU."""
 
-    def __init__(self, shard_paths: list[Path], *, tail_guard: int = 128, chunk_len: int = b.TEMPORAL_WINDOW,
-                 return_gamma: float | None = None, tail_window: int = 64, mmap: bool | None = None):
+    def __init__(self, shard_paths: list[Path], *, tail_guard: int = 0, chunk_len: int = b.TEMPORAL_WINDOW,
+                 return_gamma: float | None = None, tail_window: int = 0, mmap: bool | None = None):
         self.shards = []
         self.chunk_len = chunk_len
         self.tail_guard = tail_guard
@@ -323,8 +383,18 @@ class ReplayArchive:
         total_thoughts = 0
         for si, path in enumerate(shard_paths):
             d = torch.load(path, map_location="cpu", weights_only=False, mmap=use_mmap)
-            if return_gamma is not None:
-                d["returns"] = compute_realized_returns(d["biomass"], gamma=return_gamma, tail_window=tail_window)
+            n_reg = int(d["near"].shape[-1])
+            d["n_reg"] = n_reg
+            if "bio_delta" in d:
+                if return_gamma is not None:
+                    d["reg_returns"] = compute_regional_returns(d["bio_delta"], gamma=return_gamma)
+                    d["returns"] = d["reg_returns"].sum(dim=(2, 3))
+            else:
+                if return_gamma is not None:
+                    d["returns"] = compute_realized_returns(d["biomass"], gamma=return_gamma, tail_window=tail_window)
+                d["reg_returns"] = torch.zeros((*d["biomass"].shape, n_reg, n_reg), dtype=torch.float32)
+            if "horizon_targets" not in d:
+                d["horizon_targets"] = compute_horizon_targets(d["biomass"])
             t_len, n_w = d["biomass"].shape
             usable = max(chunk_len, t_len - tail_guard)
             max_start = max(0, usable - chunk_len)
@@ -339,12 +409,19 @@ class ReplayArchive:
 
     def sample_batch(self, batch_size: int, rng: np.random.Generator, device: torch.device,
                      cold_start_prob: float = 0.25):
-        """Sample (T=chunk_len, B=batch_size) causal chunks from random lineages, worlds, and eras."""
+        """Sample (T=chunk_len, B=batch_size) causal chunks (same map_size within a microbatch)."""
         t_len = self.chunk_len
-        picks = rng.integers(0, len(self.windows), size=batch_size)
+        first_idx = int(rng.integers(0, len(self.windows)))
+        target_reg = self.shards[self.windows[first_idx][0]]["n_reg"]
+        if batch_size == 1:
+            picks = [first_idx]
+        else:
+            same = [i for i, (si, _, _) in enumerate(self.windows) if self.shards[si]["n_reg"] == target_reg]
+            picks = [first_idx] + [same[int(rng.integers(0, len(same)))] for _ in range(batch_size - 1)]
+
         nears, globs, raws = [], [], []
         act_l, knd_l, reg_l, stn_l, mph_l, tz_l, leg_l, mw_l = [], [], [], [], [], [], [], []
-        rets, advs, masks = [], [], []
+        rets, reg_rets, h_targs, advs, masks = [], [], [], [], []
         for idx in picks:
             si, wi, max_start = self.windows[int(idx)]
             d = self.shards[si]
@@ -365,16 +442,16 @@ class ReplayArchive:
             leg_l.append(d["lay_legal"][sl, wi])
             mw_l.append(d["lay_may_wait"][sl, wi])
             rets.append(d["returns"][sl, wi])
+            reg_rets.append(d["reg_returns"][sl, wi])
+            h_targs.append(d["horizon_targets"][sl, wi])
             advs.append(d["adv"][sl, wi])
-            # R2D2 burn-in: mask first 12 thoughts when starting mid-trajectory so GRU + KV cache warm up.
             m = torch.ones(t_len, dtype=torch.bool)
             if start > 0 and t_len > 16:
                 m[:12] = False
             masks.append(m)
 
         def _stack(lst, dtype=None):
-            t = torch.stack(lst, dim=1)  # (T, B, ...)
-            # Transfer compact archive values before expanding to the training dtype.
+            t = torch.stack(lst, dim=1)
             t = t.to(device, non_blocking=True)
             return t if dtype is None else t.to(dtype)
 
@@ -391,6 +468,8 @@ class ReplayArchive:
             "lay_legal": _stack(leg_l),
             "lay_may_wait": _stack(mw_l),
             "returns": _stack(rets, torch.float32),
+            "reg_returns": _stack(reg_rets, torch.float32),
+            "horizon_targets": _stack(h_targs, torch.float32),
             "adv": _stack(advs, torch.float32),
             "valid": _stack(masks),
         }
@@ -399,7 +478,7 @@ class ReplayArchive:
     def calibrate_advantages(self, overmind: b.Overmind, device: torch.device,
                              chunk_len: int = b.TEMPORAL_WINDOW,
                              beta: float = 2.0, max_weight: float = 20.0) -> dict:
-        """Run a fast forward sweep across all shards to compute unbiased V_ref(t), normalized A_t, and global Z."""
+        """Compute unbiased V_ref(t), normalized A_t, and global partition Z across all curriculum shards."""
         was_train = overmind.training
         overmind.eval()
         recall_size = overmind.recall.hidden_size
@@ -407,13 +486,16 @@ class ReplayArchive:
         per_shard = {}
         for d in self.shards:
             t_len, n_w = d["biomass"].shape
+            n_reg = d["n_reg"]
+            n_tok = 1 + n_reg * n_reg
             usable = max(1, t_len - self.tail_guard)
             v_pred = torch.zeros((t_len, n_w), dtype=torch.float32)
-            # Process 2 worlds at a time under no_grad to stay strictly below the 4.5 GB WDDM wall.
-            for w0 in range(0, n_w, 2):
-                w1 = min(n_w, w0 + 2)
+            # Smaller maps fit more worlds per pass cleanly within VRAM.
+            step_w = 8 if n_reg <= 4 else (4 if n_reg <= 8 else 2)
+            for w0 in range(0, n_w, step_w):
+                w1 = min(n_w, w0 + step_w)
                 bw = w1 - w0
-                rec = torch.zeros((bw, b.TOKENS, recall_size), device=device)
+                rec = torch.zeros((bw, n_tok, recall_size), device=device)
                 kv = None
                 for t0 in range(0, t_len, chunk_len):
                     t1 = min(t_len, t0 + chunk_len)
@@ -434,6 +516,7 @@ class ReplayArchive:
             vp_u = v_pred[:usable].flatten()
             corr = float(torch.corrcoef(torch.stack((ret_u, vp_u)))[0, 1].item()) if ret_u.numel() > 1 and ret_u.std() > 1e-6 else 0.0
             per_shard[d["name"]] = {
+                "map_size": n_reg * b.REGION,
                 "mean_G": round(float(ret_u.mean().item() * 100.0), 1),
                 "mean_V": round(float(vp_u.mean().item() * 100.0), 1),
                 "mean_adv": round(float(raw_adv[:usable].mean().item() * 100.0), 2),
@@ -469,28 +552,41 @@ def awr_loss(
     use_awr: bool = True,
     policy_scale: float = 1.0,
     value_weight: float = 4.0,
+    reg_value_weight: float = 2.0,
+    forecast_weight: float = 1.0,
     voice_weight: float = 2.0,
 ) -> tuple[torch.Tensor, dict[str, float]]:
-    """Compute unified AWR loss across worth(s), voice/micro/node calls, and all laying/morph/trait heads."""
+    """Compute unified v20 AWR loss across worth, region_worth, absorbed forecast_head, voice, and laying."""
     views = reconstruct_views(batch["near"], batch["globals"])
     t_len, b_sz = views.shape[:2]
+    n_reg = views.shape[-1]
+    n_tok = 1 + n_reg * n_reg
     device = views.device
-    recall0 = torch.zeros((b_sz, b.TOKENS, overmind.recall.hidden_size), device=device)
+    recall0 = torch.zeros((b_sz, n_tok, overmind.recall.hidden_size), device=device)
 
     with torch.autocast(device.type, torch.bfloat16, enabled=device.type == "cuda"):
         raw, laying, _ = overmind(views, recall0)
 
     raw = raw.float()
     worth = laying[2].float()
+    reg_worth = laying[8].float()
+    fc_pred = laying[9].float()
     valid = batch["valid"].flatten()
     n_valid = valid.sum().clamp_min(1)
 
-    # 1. Value head: ALWAYS trained unweighted on 100% of valid frames (winners & losers!).
+    # 1. Critics + absorbed Seer head: ALWAYS trained unweighted on 100% of valid frames.
     target_g = batch["returns"].flatten()
     val_loss = (F.smooth_l1_loss(worth, target_g, reduction="none", beta=0.1) * valid).sum() / n_valid
 
-    # 2. Global advantage weights for policy heads (normalized by archive-wide Z so cross-lineage
-    #    advantage contrasts are strictly preserved even at B=1 world per microbatch!).
+    target_r = batch["reg_returns"].flatten(0, 1)
+    reg_err = F.smooth_l1_loss(reg_worth, target_r, reduction="none", beta=0.05).mean(dim=(1, 2))
+    reg_loss = (reg_err * valid).sum() / n_valid
+
+    target_fc = batch["horizon_targets"].flatten(0, 1)
+    fc_err = F.smooth_l1_loss(fc_pred, target_fc, reduction="none", beta=0.1).mean(dim=1)
+    fc_loss = (fc_err * valid).sum() / n_valid
+
+    # 2. Global advantage weights for policy heads.
     if use_awr:
         adv = batch["adv"].flatten()
         w_raw = torch.exp((beta * adv).clamp(-6.0, 6.0)).clamp(0.02, max_weight)
@@ -498,13 +594,12 @@ def awr_loss(
     else:
         w_norm = valid.float()
 
-    # 3. Voice / micro / Cerebrate migration field (all 27 channels x 16x16).
+    # 3. Voice / micro / Cerebrate migration field.
     target_raw = batch["raw_voice"].flatten(0, 1)
     voice_err = F.smooth_l1_loss(raw, target_raw, reduction="none", beta=0.5).mean(dim=(1, 2, 3))
     voice_loss = (voice_err * w_norm).sum() / n_valid + b.CALM * raw.square().mean()
 
-    # 4. Laying + morph + trait heads (divide by frame counts, NOT wa.sum(), so global AWR weights hold!).
-    # Reuse integer indices for all policy heads, avoiding a CUDA sync per boolean gather.
+    # 4. Laying + morph + trait heads.
     active = (batch["lay_active"].flatten() & valid).nonzero().flatten()
     lay_loss = torch.zeros((), device=device)
     if len(active):
@@ -545,21 +640,21 @@ def awr_loss(
         t_nll = (0.5 * ((trait_z - mu) / std).square() + std.log()).sum(-1)
         l_trait = (wa * hatches * t_nll).sum() / hatches.sum().clamp_min(1.0)
 
-        # Gentle entropy floor keeps policy exploratory enough for Gen-2 self-bootstrapping.
         ent_what = -(what_lp.exp() * what_lp).sum(1).mean()
         ent_morph = (torch.where(is_f, -(mf_lp.exp() * mf_lp).sum(1), -(mw_lp.exp() * mw_lp).sum(1)) * hatches).sum() / hatches.sum().clamp_min(1.0)
         lay_loss = l_what + 0.5 * l_where + 0.25 * l_strain + 0.5 * l_morph + 0.25 * l_trait - 0.005 * ent_what - 0.005 * ent_morph
 
-    total = value_weight * val_loss + policy_scale * (voice_weight * voice_loss + lay_loss)
-    values = torch.stack((total.detach(), val_loss.detach(), voice_loss.detach(), lay_loss.detach(),
-                          w_norm.sum() / n_valid, w_norm.max()))
-    metrics = dict(zip(("total", "val", "voice", "lay", "w_mean", "w_max"), values.tolist()))
+    critic_total = value_weight * val_loss + reg_value_weight * reg_loss + forecast_weight * fc_loss
+    total = critic_total + policy_scale * (voice_weight * voice_loss + lay_loss)
+    values = torch.stack((total.detach(), val_loss.detach(), reg_loss.detach(), fc_loss.detach(),
+                          voice_loss.detach(), lay_loss.detach(), w_norm.sum() / n_valid, w_norm.max()))
+    metrics = dict(zip(("total", "val", "reg_val", "fc", "voice", "lay", "w_mean", "w_max"), values.tolist()))
     return total, metrics
 
 
 def train_xxl_awr(
     shard_paths: list[Path],
-    donor_ckpt: Path,
+    donor_ckpt: Path | None,
     out_path: Path,
     *,
     size: str = "xxl",
@@ -571,16 +666,16 @@ def train_xxl_awr(
     beta: float = 2.0,
     max_weight: float = 20.0,
     chunk_len: int = b.TEMPORAL_WINDOW,
-    tail_guard: int = 128,
+    tail_guard: int = 0,
     return_gamma: float | None = None,
-    tail_window: int = 64,
+    tail_window: int = 0,
     mmap: bool | None = None,
     recalibrate_mid: bool = True,
     seed: int = 777,
     device: str | None = None,
     log_every: int = 40,
 ) -> dict:
-    """Train a fresh (or warm-started) XXL Overmind purely on GPU via 2-phase global AWR."""
+    """Train a fresh (or warm-started) Overmind purely on GPU via 2-phase global 5-year AWR."""
     dev = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
     torch.manual_seed(seed)
     rng = np.random.default_rng(seed)
@@ -593,15 +688,16 @@ def train_xxl_awr(
           f"{archive.total_usable_thoughts:,} usable thoughts ({archive.total_usable_thoughts * b.THOUGHT_EVERY:,} world-ticks).",
           flush=True)
 
-    # Build target Brain: either warm-start full brain from `resume_from` or fresh Overmind + donor Drone/Cerebrate.
-    donor = b.read_checkpoint(donor_ckpt, "cpu")
     brain = b.Brain(size).to(dev)
-    res_data = None
+    rounds_base = 0
     if resume_from is not None:
         res_data = b.read_checkpoint(resume_from, "cpu")
         brain.load_state_dict(res_data["brain"])
+        rounds_base = int(res_data.get("rounds", 0))
         print(f"Warm-started full {size.upper()} brain from {resume_from}.", flush=True)
-    else:
+    elif donor_ckpt is not None:
+        donor = b.read_checkpoint(donor_ckpt, "cpu")
+        rounds_base = int(donor.get("rounds", 0))
         own_sd = brain.state_dict()
         copied = 0
         for k, v in donor["brain"].items():
@@ -611,18 +707,13 @@ def train_xxl_awr(
         brain.load_state_dict(own_sd)
         print(f"Initialized {size.upper()} Overmind + copied {copied} Drone/Cerebrate tensors from {donor_ckpt.name}.",
               flush=True)
-    seer = b.Seer(1)
-    seer_src = res_data if (res_data is not None and "seer" in res_data) else donor
-    if "seer" in seer_src:
-        seer.net.load_state_dict({
-            k.removeprefix("net."): v for k, v in seer_src["seer"].items() if k.startswith("net.")
-        })
+    else:
+        print(f"Initialized completely fresh {size.upper()} Brain from scratch.", flush=True)
 
     om = brain.overmind
     n_params = sum(p.numel() for p in om.parameters())
     print(f"Target {size.upper()} Overmind: {n_params:,} parameters.", flush=True)
 
-    # Separate weight decay for GRU recall and Transformer blocks.
     recall_w = [p for n, p in om.named_parameters() if n.startswith("recall.weight")]
     think_w = [p for n, p in om.named_parameters()
                if n.startswith(("think.block.", "temporal.layers.")) and p.ndim >= 2]
@@ -657,11 +748,10 @@ def train_xxl_awr(
 
     history = []
 
-    # --- Phase 1: Critic calibration + uniform BC warmup ---
     if phase1_steps > 0:
         print(f"\n=== Phase 1: Critic Calibration + Warmup ({phase1_steps} steps x {grad_accum}x{chunk_len} thoughts) ===", flush=True)
         om.train()
-        acc = {"total": 0.0, "val": 0.0, "voice": 0.0, "lay": 0.0}
+        acc = {"total": 0.0, "val": 0.0, "reg_val": 0.0, "fc": 0.0, "voice": 0.0, "lay": 0.0}
         for step in range(1, phase1_steps + 1):
             opt.zero_grad(set_to_none=True)
             for _ in range(grad_accum):
@@ -683,24 +773,21 @@ def train_xxl_awr(
                 row.update({"phase": 1, "step": step, "lr": round(sched.get_last_lr()[0], 6), "elapsed_s": round(dt, 1)})
                 history.append(row)
                 print(f"  [P1 {step:4d}/{phase1_steps}] total={row['total']:.4f} val={row['val']:.4f} "
-                      f"voice={row['voice']:.4f} lay={row['lay']:.4f} lr={row['lr']:.2e} | {dt:.0f}s vram={vram:.2f}GB",
-                      flush=True)
+                      f"reg={row['reg_val']:.4f} fc={row['fc']:.4f} voice={row['voice']:.4f} lay={row['lay']:.4f} "
+                      f"lr={row['lr']:.2e} | {dt:.0f}s vram={vram:.2f}GB", flush=True)
                 acc = {k: 0.0 for k in acc}
 
-    # --- Calibrate Global Advantage Baseline V_ref(t) & partition Z across 100% of archive ---
-    print("\n=== Computing Unbiased 1-Year Advantages A_t = (G_1yr - V_ref) / std ===", flush=True)
+    print("\n=== Computing Unbiased 5-Year Episodic Advantages A_t = (G_5yr - V_ref) / std ===", flush=True)
     cal = archive.calibrate_advantages(om, dev, chunk_len=chunk_len, beta=beta, max_weight=max_weight)
     print(f"  Global adv_mean={cal['adv_mean'] * 100:+.2f}, adv_std={cal['adv_std'] * 100:.2f}, Z={cal['global_w_mean']:.3f}", flush=True)
     for sname, sinfo in cal["shards"].items():
-        print(f"    {sname:32s}: G={sinfo['mean_G']:5.1f} V={sinfo['mean_V']:5.1f} "
+        print(f"    {sname:32s} ({sinfo['map_size']:3d}): G={sinfo['mean_G']:5.1f} V={sinfo['mean_V']:5.1f} "
               f"corr={sinfo['corr_GV']:.3f} norm_adv={sinfo['norm_adv']:+.3f} "
-              f"pos={sinfo['pos_frac']*100:4.1f}% mean_w={sinfo['mean_w']:5.2f}x",
-              flush=True)
+              f"pos={sinfo['pos_frac']*100:4.1f}% mean_w={sinfo['mean_w']:5.2f}x", flush=True)
 
-    # --- Phase 2: True Global Advantage-Weighted Regression (AWR) ---
     print(f"\n=== Phase 2: Pure-GPU Global AWR Training ({phase2_steps} steps x {grad_accum}x{chunk_len}, beta={beta}, max_w={max_weight}) ===", flush=True)
     om.train()
-    acc = {"total": 0.0, "val": 0.0, "voice": 0.0, "lay": 0.0, "w_mean": 0.0, "w_max": 0.0}
+    acc = {"total": 0.0, "val": 0.0, "reg_val": 0.0, "fc": 0.0, "voice": 0.0, "lay": 0.0, "w_mean": 0.0, "w_max": 0.0}
     for step in range(1, phase2_steps + 1):
         opt.zero_grad(set_to_none=True)
         for _ in range(grad_accum):
@@ -715,7 +802,6 @@ def train_xxl_awr(
         sched.step()
         if step % 16 == 0:
             stabilize_gru()
-        # Re-calibrate advantages halfway through Phase 2 if starting from scratch.
         if recalibrate_mid and phase1_steps > 0 and phase2_steps >= 200 and step == phase2_steps // 2:
             print("  [Mid-Phase-2 Advantage Recalibration]", flush=True)
             cal = archive.calibrate_advantages(om, dev, chunk_len=chunk_len, beta=beta, max_weight=max_weight)
@@ -728,22 +814,21 @@ def train_xxl_awr(
             row.update({"phase": 2, "step": step, "lr": round(sched.get_last_lr()[0], 6), "elapsed_s": round(dt, 1)})
             history.append(row)
             print(f"  [P2 {step:4d}/{phase2_steps}] total={row['total']:.4f} val={row['val']:.4f} "
-                  f"voice={row['voice']:.4f} lay={row['lay']:.4f} w_avg={row['w_mean']:.2f} w_max={row['w_max']:.2f} "
-                  f"lr={row['lr']:.2e} | {dt:.0f}s vram={vram:.2f}GB", flush=True)
+                  f"reg={row['reg_val']:.4f} fc={row['fc']:.4f} voice={row['voice']:.4f} lay={row['lay']:.4f} "
+                  f"w_avg={row['w_mean']:.2f} w_max={row['w_max']:.2f} lr={row['lr']:.2e} | {dt:.0f}s vram={vram:.2f}GB",
+                  flush=True)
             acc = {k: 0.0 for k in acc}
 
-    # Final critic correlation check
     final_cal = archive.calibrate_advantages(om, dev, chunk_len=chunk_len, beta=beta, max_weight=max_weight)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     partial = out_path.with_suffix(".partial")
     torch.save({
         "version": b.SAVE_VERSION,
         "brain": brain.state_dict(),
-        "seer": seer.state_dict(),
-        "rounds": donor.get("rounds", 0),
+        "rounds": rounds_base,
         "awr_meta": {
             "size": size,
-            "donor": str(donor_ckpt),
+            "donor": str(donor_ckpt) if donor_ckpt is not None else None,
             "shards": [str(p) for p in shard_paths],
             "phase1_steps": phase1_steps,
             "phase2_steps": phase2_steps,

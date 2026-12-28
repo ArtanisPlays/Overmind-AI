@@ -11,6 +11,7 @@ from numba import njit
 
 # --- sizes -----------------------------------------------------------------
 SIZE = 256
+REGION_SIZE = 16  # tiles per Overmind macro region (map_size must be a multiple of REGION_SIZE in [64, 256])
 MAX_UNITS = 1024
 MAX_CRITTERS = 512
 VIEW = 5  # base vision radius for the Overmind through each drone
@@ -63,6 +64,7 @@ MAX_EGGS = 160
 BASE_EGG_COST = (0.70, 0.95, 2.50)  # worker base, fighter base, high-stakes territorial Cerebrate
 OUTPOST_FEED = 0.015  # an outpost egg also eats this much per tick while it grows (7.00 total biomass)
 EGG_TICKS = (150.0, 200.0, 300.0)
+OUTPOST_TOTAL_COST = BASE_EGG_COST[OUTPOST] + EGG_TICKS[OUTPOST] * OUTPOST_FEED
 CLUTCH = 4  # eggs per laying decision; outposts come one at a time
 DISTANCE_COST = 1 / 55  # an egg 55 tiles from the nearest nest costs twice as much
 CROWD_RADIUS = 2
@@ -390,6 +392,7 @@ class State(NamedTuple):
     e_strain: np.ndarray
     e_owner: np.ndarray  # owning node slot: 0 = Core, 1..MAX_NODES-1 = Cerebrate, -1 = Feral
     e_traits: np.ndarray  # (MAX_EGGS, N_TRAITS)
+    e_mass: np.ndarray  # exact conserved food mass invested in each incubating egg (0 for free spores)
     egg: np.ndarray  # 0 empty, i+1 egg i; eggs lie on the ground and block nothing
     n_alive: np.ndarray
     n_y: np.ndarray
@@ -418,11 +421,111 @@ class State(NamedTuple):
     events: np.ndarray
     challenge: np.ndarray
     weather: np.ndarray  # local rain and storm intensity for the upcoming tick
+    bio_delta: np.ndarray  # (R, R) exact per-region conserved biomass delta since last Overmind thought
 
 
-BLOCK_SHIFT = 3  # 8x8 tile spatial blocks -> 32x32 coarse grid
+BLOCK_SHIFT = 3  # 8x8 tile spatial blocks -> (map_size // 8) coarse grid
 N_BLOCKS = SIZE // (1 << BLOCK_SHIFT)
 SPARSE_CAP = MAX_UNITS + MAX_CRITTERS + MAX_EGGS + MAX_NODES + 16
+
+
+@njit(cache=True)
+def _outpost_spacing(sz):
+    return OUTPOST_SPACING if sz >= 128 else max(18, sz // 4)
+
+
+@njit(cache=True)
+def _outpost_hive_size(sz):
+    return max(10, min(OUTPOST_HIVE_SIZE, (OUTPOST_HIVE_SIZE * sz + 128) // 256))
+
+
+@njit(cache=True)
+def _creep_radius(sz):
+    return min(CREEP_RADIUS, max(16, sz // 4))
+
+
+@njit(cache=True)
+def _cerebrate_radius(sz):
+    return min(CEREBRATE_RADIUS, max(16, sz // 4))
+
+
+@njit(cache=True)
+def _colony_distance(sz):
+    return min(COLONY_DISTANCE, max(16, sz // 3))
+
+
+@njit(cache=True)
+def _colony_spacing(sz):
+    return min(COLONY_SPACING, max(14, sz // 4))
+
+
+@njit(cache=True)
+def _colony_cap(sz):
+    return max(1, min(ACTIVE_COLONIES_CAP, (ACTIVE_COLONIES_CAP * sz + 128) // 256))
+
+
+@njit(cache=True)
+def _colony_min_active(sz):
+    return min(COLONY_MIN_ACTIVE, _colony_cap(sz))
+
+
+@njit(cache=True)
+def _colony_hive_size(sz):
+    return max(12, min(COLONY_HIVE_SIZE, (COLONY_HIVE_SIZE * sz + 128) // 256))
+
+
+@njit(cache=True)
+def _colony_deliveries(sz):
+    return max(40, min(COLONY_DELIVERIES, (COLONY_DELIVERIES * sz + 128) // 256))
+
+
+@njit(cache=True)
+def _stalker_hive_size(sz):
+    return max(10, min(STALKER_HIVE_SIZE, (STALKER_HIVE_SIZE * sz + 128) // 256))
+
+
+@njit(cache=True)
+def _stalker_deliveries(sz):
+    return max(12, min(STALKER_DELIVERIES, (STALKER_DELIVERIES * sz + 128) // 256))
+
+
+@njit(cache=True)
+def _spore_floor(sz):
+    return max(6, min(SPORE_FLOOR, (SPORE_FLOOR * sz + 128) // 256))
+
+
+@njit(cache=True)
+def _add_bio_delta(s, y, x, delta):
+    if delta == 0.0:
+        return
+    ry = y >> 4
+    rx = x >> 4
+    nr = s.bio_delta.shape[0]
+    if 0 <= ry < nr and 0 <= rx < nr:
+        s.bio_delta[ry, rx] += np.float32(delta)
+
+
+def earned_biomass(s) -> float:
+    """Exact conserved living earned biomass in food units (excludes free emergency spores)."""
+    mass = 0.0
+    paid_u = s.u_alive & (s.u_brood > 0)
+    if paid_u.any():
+        k = s.u_kind[paid_u]
+        t = s.u_traits[paid_u]
+        base = np.where(k == FIGHTER, BASE_EGG_COST[FIGHTER], BASE_EGG_COST[WORKER])
+        load = (np.power(t, 1.6) * np.array((0.55, 0.50, 0.45, 0.10), dtype=np.float32)).sum(-1)
+        synergy = 0.12 * np.square(t[:, :3].sum(-1))
+        mass += float((base + load + synergy).sum())
+    paid_e = s.e_alive & (s.e_brood > 0)
+    if paid_e.any():
+        mass += float(s.e_mass[paid_e].sum())
+    mass += float(s.n_alive[1:].sum()) * OUTPOST_TOTAL_COST
+    return mass
+
+
+def total_biomass(s) -> float:
+    """Total conserved hive biomass (earned living biomass + stored food), scaled by /100."""
+    return (earned_biomass(s) + float(s.store[0])) / 100.0
 
 
 class WorldCache(NamedTuple):
@@ -466,14 +569,15 @@ class WorldCache(NamedTuple):
     prev_n: np.ndarray
 
 
-def new_cache() -> WorldCache:
+def new_cache(map_size: int = SIZE) -> WorldCache:
+    nb = map_size // (1 << BLOCK_SHIFT)
     return WorldCache(
         node_snap_alive=np.zeros(MAX_NODES, np.bool_),
         node_snap_y=np.full(MAX_NODES, -1, np.int64),
         node_snap_x=np.full(MAX_NODES, -1, np.int64),
-        node_id=np.zeros((SIZE, SIZE), np.int8),
-        node_dist=np.full((SIZE, SIZE), 1e9, np.float32),
-        at_nest=np.zeros((SIZE, SIZE), np.bool_),
+        node_id=np.zeros((map_size, map_size), np.int8),
+        node_dist=np.full((map_size, map_size), 1e9, np.float32),
+        at_nest=np.zeros((map_size, map_size), np.bool_),
         u_snap_kind=np.full(MAX_UNITS, -1, np.int8),
         u_snap_traits=np.full((MAX_UNITS, N_TRAITS), -1.0, np.float32),
         u_max_hp=np.zeros(MAX_UNITS, np.float32),
@@ -486,15 +590,15 @@ def new_cache() -> WorldCache:
         u_pack_weight=np.zeros(MAX_UNITS, np.int8),
         acted=np.zeros(MAX_UNITS, np.bool_),
         alive_order=np.zeros(MAX_UNITS, np.int32),
-        reward_sum=np.zeros((SIZE + 1, SIZE + 1), np.float32),
-        reward_cnt=np.zeros((SIZE + 1, SIZE + 1), np.float32),
-        pher_buf=np.zeros((SIZE, SIZE), np.float32),
-        pher_row_active=np.zeros(SIZE, np.bool_),
-        blk_units=np.zeros((N_BLOCKS, N_BLOCKS), np.int16),
-        blk_hunters=np.zeros((N_BLOCKS, N_BLOCKS), np.int16),
-        blk_grazers=np.zeros((N_BLOCKS, N_BLOCKS), np.int16),
-        blk_eggs=np.zeros((N_BLOCKS, N_BLOCKS), np.int16),
-        pack_grid=np.zeros((SIZE, SIZE), np.int16),
+        reward_sum=np.zeros((map_size + 1, map_size + 1), np.float32),
+        reward_cnt=np.zeros((map_size + 1, map_size + 1), np.float32),
+        pher_buf=np.zeros((map_size, map_size), np.float32),
+        pher_row_active=np.zeros(map_size, np.bool_),
+        blk_units=np.zeros((nb, nb), np.int16),
+        blk_hunters=np.zeros((nb, nb), np.int16),
+        blk_grazers=np.zeros((nb, nb), np.int16),
+        blk_eggs=np.zeros((nb, nb), np.int16),
+        pack_grid=np.zeros((map_size, map_size), np.int16),
         flee_ty=np.zeros(512, np.int16),
         flee_tx=np.zeros(512, np.int16),
         survey_init=np.zeros(1, np.bool_),
@@ -542,23 +646,24 @@ def _sync_node_cache(n_alive, n_y, n_x, snap_alive, snap_y, snap_x, node_id, nod
         node_dist[:, :] = np.float32(1e9)
         at_nest[:, :] = False
         return
+    sz = node_id.shape[0]
     if cnt == 1:
         nid = ids[0]
         ny0 = ys[0]
         nx0 = xs[0]
-        for y in range(SIZE):
+        for y in range(sz):
             dy = y - ny0
             ady = dy if dy >= 0 else -dy
             dy2 = dy * dy
-            for x in range(SIZE):
+            for x in range(sz):
                 dx = x - nx0
                 adx = dx if dx >= 0 else -dx
                 node_id[y, x] = nid
                 node_dist[y, x] = np.float32(np.sqrt(float(dy2 + dx * dx)))
                 at_nest[y, x] = (ady if ady > adx else adx) <= DROP_RADIUS
         return
-    for y in range(SIZE):
-        for x in range(SIZE):
+    for y in range(sz):
+        for x in range(sz):
             best_id = ids[0]
             dy0 = ys[0] - y
             dx0 = xs[0] - x
@@ -618,11 +723,11 @@ def _sync_trait_cache(u_alive, u_kind, u_traits, snap_kind, snap_traits,
 # ---------------------------------------------------------------------------
 
 
-def _noise(rng, octaves=(4, 8, 16, 32), falloff=0.55):
+def _noise(rng, octaves=(4, 8, 16, 32), falloff=0.55, map_size=SIZE):
     """Smooth 0..1 value noise."""
-    out = np.zeros((SIZE, SIZE))
+    out = np.zeros((map_size, map_size))
     amp = 1.0
-    t = np.arange(SIZE) / SIZE
+    t = np.arange(map_size) / map_size
     for cells in octaves:
         grid = rng.random((cells + 1, cells + 1))
         p = t * cells
@@ -634,10 +739,12 @@ def _noise(rng, octaves=(4, 8, 16, 32), falloff=0.55):
         c, d = grid[np.ix_(i + 1, i)], grid[np.ix_(i + 1, i + 1)]
         out += amp * ((a * (1 - fx) + b * fx) * (1 - fy) + (c * (1 - fx) + d * fx) * fy)
         amp *= falloff
-    return (out - out.min()) / (out.max() - out.min())
+    span = out.max() - out.min()
+    return (out - out.min()) / (span if span > 1e-9 else 1.0)
 
 
 def _largest_landmass(land):
+    sz = land.shape[0]
     seen = np.zeros_like(land)
     best = np.zeros_like(land)
     for sy, sx in np.argwhere(land):
@@ -650,7 +757,7 @@ def _largest_landmass(land):
             y, x = stack.pop()
             mask[y, x] = True
             for ny, nx in ((y - 1, x), (y + 1, x), (y, x - 1), (y, x + 1)):
-                if 0 <= ny < SIZE and 0 <= nx < SIZE and land[ny, nx] and not seen[ny, nx]:
+                if 0 <= ny < sz and 0 <= nx < sz and land[ny, nx] and not seen[ny, nx]:
                     seen[ny, nx] = True
                     stack.append((ny, nx))
         if mask.sum() > best.sum():
@@ -658,16 +765,18 @@ def _largest_landmass(land):
     return best
 
 
-def new_world(seed=0):
+def new_world(seed=0, map_size=SIZE):
+    if map_size < 64 or map_size > SIZE or map_size % REGION_SIZE != 0:
+        raise ValueError(f"map_size must be a multiple of {REGION_SIZE} in [64, {SIZE}], got {map_size}")
     rng = np.random.default_rng(seed)
-    axis = np.linspace(-1, 1, SIZE)
+    axis = np.linspace(-1, 1, map_size)
     edge = np.maximum(np.abs(axis[:, None]), np.abs(axis[None, :]))
-    raw_h = _noise(rng, (3, 6, 12, 24)) - 0.72 * np.clip(edge - 0.72, 0, 1) / 0.28
+    raw_h = _noise(rng, (3, 6, 12, 24), map_size=map_size) - 0.72 * np.clip(edge - 0.72, 0, 1) / 0.28
     # Carve meandering river valleys so islands naturally form basins, rolling plains, and highlands.
-    valley = np.abs(_noise(rng, (3, 6)) - 0.5) * 2.0
+    valley = np.abs(_noise(rng, (3, 6), map_size=map_size) - 0.5) * 2.0
     height = raw_h - 0.16 * np.clip(1.0 - valley * 3.2, 0, 1)
     terrain = np.where(height < 0.33, WATER, LAND).astype(np.uint8)
-    elevation = np.zeros((SIZE, SIZE), np.float32)
+    elevation = np.zeros((map_size, map_size), np.float32)
     land_mask = terrain == LAND
     if land_mask.any():
         lo, hi = float(height[land_mask].min()), float(height[land_mask].max())
@@ -682,7 +791,7 @@ def new_world(seed=0):
             cliffs = ridge & (slope >= max(cutoff, 0.035))
             terrain[cliffs] = WALL
     main = _largest_landmass(terrain == LAND)
-    base_fert = np.clip(_noise(rng, (6, 12, 24)) * 1.35 - 0.15, 0.10, 1.0)
+    base_fert = np.clip(_noise(rng, (6, 12, 24), map_size=map_size) * 1.35 - 0.15, 0.10, 1.0)
     # Lush lowlands vs. sparse highlands: workers must farm valleys while fighters contest ridges.
     elev_factor = np.clip(1.25 - 0.95 * elevation, 0.18, 1.25)
     fertility = np.clip(base_fert * elev_factor, 0.05, 1.0).astype(np.float32)
@@ -690,9 +799,10 @@ def new_world(seed=0):
 
     # The core settles anywhere on the mainland with food and room around it. If it were always
     # in the same area, the Overmind could learn where home is without ever looking.
+    elbow = min(ELBOW_ROOM, max(4, map_size // 16))
     total = np.pad(np.where(main, fertility, 0), ((1, 0), (1, 0))).cumsum(0).cumsum(1)
     land = np.pad(main.astype(float), ((1, 0), (1, 0))).cumsum(0).cumsum(1)
-    side, inside = 2 * ELBOW_ROOM + 1, slice(ELBOW_ROOM, SIZE - ELBOW_ROOM)
+    side, inside = 2 * elbow + 1, slice(elbow, map_size - elbow)
 
     def around(t):
         return (t[side:, side:] - t[:-side, side:] - t[side:, :-side] + t[:-side, :-side]) / side**2
@@ -701,7 +811,7 @@ def new_world(seed=0):
     good[inside, inside] = main[inside, inside] & (around(land) > 0.75)
     if not good.any():
         good = main
-    plenty = np.zeros((SIZE, SIZE))
+    plenty = np.zeros((map_size, map_size))
     plenty[inside, inside] = around(total)
     good = good & (plenty >= np.median(plenty[good]))
     core = np.argwhere(good)[rng.integers(good.sum())].astype(np.int64)
@@ -718,15 +828,22 @@ def new_world(seed=0):
     def nodes(dtype):
         return np.zeros(MAX_NODES, dtype)
 
+    area_scale = (map_size / float(SIZE)) ** 2
+    n_blooms = max(1, min(N_BLOOMS, int(round(N_BLOOMS * area_scale))))
+    n_herds = max(1, min(HERDS, int(round(HERDS * area_scale))))
+    n_grazers = max(8, min(START_GRAZERS, int(round(START_GRAZERS * area_scale))))
+    n_drones = max(12, min(START_DRONES, int(round(START_DRONES * (map_size / float(SIZE))))))
+    n_regions = map_size // REGION_SIZE
+
     s = State(
         terrain=terrain,
         elevation=elevation,
         fertility=fertility,
         mainland=main,
         food=(fertility * 0.7).astype(np.float32),
-        meat=np.zeros((SIZE, SIZE), np.float32),
-        pher=np.zeros((PHEROMONES, SIZE, SIZE), np.float32),
-        occ=np.zeros((SIZE, SIZE), np.int32),
+        meat=np.zeros((map_size, map_size), np.float32),
+        pher=np.zeros((PHEROMONES, map_size, map_size), np.float32),
+        occ=np.zeros((map_size, map_size), np.int32),
         core=core,
         clock=np.zeros(10, np.int64),
         counters=np.zeros(len(COUNTER_NAMES), np.int64),
@@ -764,7 +881,8 @@ def new_world(seed=0):
         e_strain=eggs(np.int64),
         e_owner=eggs(np.int64),
         e_traits=np.full((MAX_EGGS, N_TRAITS), DEFAULT_TRAIT, np.float32),
-        egg=np.zeros((SIZE, SIZE), np.int32),
+        e_mass=eggs(np.float32),
+        egg=np.zeros((map_size, map_size), np.int32),
         n_alive=nodes(np.bool_),
         n_y=nodes(np.int64),
         n_x=nodes(np.int64),
@@ -781,19 +899,20 @@ def new_world(seed=0):
         delivered=np.zeros(1, np.float64),
         losses=np.zeros((2 * STRAINS, 3), np.int64),
         ledger=np.zeros((LEDGER, 2), np.float64),
-        blooms=np.zeros((N_BLOOMS, 6), np.float64),
-        herds=np.zeros((HERDS, 5), np.float64),
+        blooms=np.zeros((n_blooms, 6), np.float64),
+        herds=np.zeros((n_herds, 5), np.float64),
         colonies=np.zeros((MAX_COLONIES, COLONY_COLS), np.float64),
         human_pool=np.zeros((HUMAN_POOL_SIZE, POOL_COLS), np.float64),
-        casualties=np.zeros((SIZE, SIZE), np.float32),
-        combat=np.zeros((SIZE, SIZE), np.float32),
+        casualties=np.zeros((map_size, map_size), np.float32),
+        combat=np.zeros((map_size, map_size), np.float32),
         gathered=np.zeros(2, np.float64),
         drill=np.zeros(1, np.int64),
         # At most one action and one death per drone, plus critter actions,
         # starvation, eggs and outposts. Row zero holds the write cursor.
         events=np.zeros((1 + 2 * MAX_UNITS + 2 * MAX_CRITTERS + 3 * MAX_EGGS, 8), np.int32),
         challenge=np.array([MIGRATION], np.int64),
-        weather=np.zeros((2, SIZE, SIZE), np.float32),
+        weather=np.zeros((2, map_size, map_size), np.float32),
+        bio_delta=np.zeros((n_regions, n_regions), np.float32),
     )
     s.n_alive[0], s.n_hp[0] = True, CORE_HP
     s.n_y[0], s.n_x[0] = core
@@ -807,15 +926,16 @@ def new_world(seed=0):
         s.human_pool[p, POOL_GEN] = 0.0
         s.human_pool[p, POOL_USED] = 1.0
     seed_rng(seed)
-    for i in range(N_BLOOMS):
+    for i in range(n_blooms):
         _new_bloom(s, i)
         s.blooms[i, 4] = rng.uniform(200, 900)  # don't let them all fade together
     update_weather(s)
-    immigrate(s, GRAZER, START_GRAZERS)
-    for h in range(HERDS):
+    immigrate(s, GRAZER, n_grazers)
+    for h in range(n_herds):
         _found_herd(s, h)
-    _scatter_drones(s, START_DRONES)
+    _scatter_drones(s, n_drones)
     s.counters[:] = 0
+    s.bio_delta[:] = 0.0
     s.events[0, 0] = 0
     return s
 
@@ -841,13 +961,14 @@ def _event(s, kind, actor, target, y, x, ty, tx, killed=0):
 
 
 @njit(cache=True)
-def _inside(y, x):
-    return 0 <= y < SIZE and 0 <= x < SIZE
+def _inside(s, y, x):
+    sz = s.terrain.shape[0]
+    return 0 <= y < sz and 0 <= x < sz
 
 
 @njit(cache=True)
 def _free(s, y, x):
-    return _inside(y, x) and s.terrain[y, x] == LAND and s.occ[y, x] == 0
+    return _inside(s, y, x) and s.terrain[y, x] == LAND and s.occ[y, x] == 0
 
 
 @njit(cache=True)
@@ -920,9 +1041,10 @@ def trait_egg_cost(kind, bite, shell, haul, sight):
 @njit(cache=True)
 def _pack_count(s, y, x):
     """How intimidating the drones around this tile are."""
+    sz = s.terrain.shape[0]
     n = 0
-    for yy in range(max(0, y - PACK_RADIUS), min(SIZE, y + PACK_RADIUS + 1)):
-        for xx in range(max(0, x - PACK_RADIUS), min(SIZE, x + PACK_RADIUS + 1)):
+    for yy in range(max(0, y - PACK_RADIUS), min(sz, y + PACK_RADIUS + 1)):
+        for xx in range(max(0, x - PACK_RADIUS), min(sz, x + PACK_RADIUS + 1)):
             o = s.occ[yy, xx]
             if o > 0:
                 j = o - 1
@@ -1000,10 +1122,13 @@ def pressure(s):
 @njit(cache=True)
 def _new_bloom(s, i):
     """Somewhere on land, not on top of the Overmind, for a random while."""
+    sz = s.terrain.shape[0]
+    pad = min(8, sz // 8)
     y, x = s.core[0], s.core[1]
+    guard_r = min(24, sz // 4) if i < GUARDED_BLOOMS else min(14, sz // 6)
     for _ in range(300):
-        yy, xx = np.random.randint(8, SIZE - 8), np.random.randint(8, SIZE - 8)
-        if s.terrain[yy, xx] == LAND and not _near_core(s, yy, xx, 24 if i < GUARDED_BLOOMS else 14):
+        yy, xx = np.random.randint(pad, sz - pad), np.random.randint(pad, sz - pad)
+        if s.terrain[yy, xx] == LAND and not _near_core(s, yy, xx, guard_r):
             y, x = yy, xx
             break
     angle = np.random.random() * 2 * np.pi
@@ -1017,7 +1142,9 @@ def _new_bloom(s, i):
 def _blooms_drift(s):
     if pressure(s) == 0:
         return
-    for i in range(N_BLOOMS):
+    sz = s.terrain.shape[0]
+    n_blooms = s.blooms.shape[0]
+    for i in range(n_blooms):
         b = s.blooms[i]
         b[4] += 1
         if b[4] >= b[5]:
@@ -1032,8 +1159,8 @@ def _blooms_drift(s):
         for k in range(2):
             b[2 + k] = min(0.03, max(-0.03, b[2 + k] + np.random.normal(0, 0.0008)))
             b[k] += b[2 + k]
-            if b[k] < 6 or b[k] > SIZE - 7:
-                b[k] = min(SIZE - 7.0, max(6.0, b[k]))
+            if b[k] < 6 or b[k] > sz - 7:
+                b[k] = min(sz - 7.0, max(6.0, b[k]))
                 b[2 + k] *= -1
 
 
@@ -1050,6 +1177,7 @@ def _settle_guardian(s, i):
 @njit(cache=True)
 def update_weather(s):
     """Paint the clouds where they are now. Moves nothing and rolls no dice."""
+    sz = s.terrain.shape[0]
     weather = s.weather
     ch = s.challenge[0]
     strength = 0.0 if ch == CLASSIC else min(1.0, max(0.0, (s.clock[TICK] - 600) / 1000.0))
@@ -1057,16 +1185,17 @@ def update_weather(s):
     w1 = weather[1]
     w0[:, :] = np.float32(0.0)
     if ch != TEMPEST:
-        for y in range(SIZE):
+        for y in range(sz):
             if w1[y, 0] != np.float32(0.0):
                 w1[:, :] = np.float32(0.0)
                 break
     if strength == 0.0:
         return
     blooms = s.blooms
+    n_blooms = blooms.shape[0]
     r2_f = np.float32(BLOOM_RADIUS * BLOOM_RADIUS)
     inv_r = np.float32(1.4 / BLOOM_RADIUS)
-    for i in range(N_BLOOMS):
+    for i in range(n_blooms):
         cy = np.float32(blooms[i, 0])
         cx = np.float32(blooms[i, 1])
         age = blooms[i, 4]
@@ -1077,7 +1206,7 @@ def update_weather(s):
         if peak <= np.float32(0.0):
             continue
         y0 = max(0, int(cy) - BLOOM_RADIUS)
-        y1 = min(SIZE, int(cy) + BLOOM_RADIUS + 2)
+        y1 = min(sz, int(cy) + BLOOM_RADIUS + 2)
         for y in range(y0, y1):
             dy = np.float32(y) - cy
             dy2 = dy * dy
@@ -1085,7 +1214,7 @@ def update_weather(s):
                 continue
             span = int(np.sqrt(r2_f - dy2)) + 1
             x0 = max(0, int(cx) - span)
-            x1 = min(SIZE, int(cx) + span + 2)
+            x1 = min(sz, int(cx) + span + 2)
             for x in range(x0, x1):
                 dx = np.float32(x) - cx
                 d2 = dy2 + dx * dx
@@ -1097,10 +1226,10 @@ def update_weather(s):
                     if rain > w0[y, x]:
                         w0[y, x] = rain
     if ch == TEMPEST:
-        storm_y = np.float32((s.clock[TICK] % 800) / 800.0 * (SIZE + 24) - 12.0)
+        storm_y = np.float32((s.clock[TICK] % 800) / 800.0 * (sz + 24) - 12.0)
         str32 = np.float32(strength)
         inv12 = np.float32(1.0 / 12.0)
-        for y in range(SIZE):
+        for y in range(sz):
             v = str32 * max(np.float32(0.0), np.float32(1.0) - abs(np.float32(y) - storm_y) * inv12)
             w1[y, :] = v
 
@@ -1165,12 +1294,14 @@ def place_wild_critter(s, kind, y, x):
 
 @njit(cache=True)
 def immigrate(s, kind, count):
+    sz = s.terrain.shape[0]
+    min_r = min(10, sz // 6) if kind == GRAZER else min(30, sz // 3)
     placed = 0
     for _ in range(count * 200):
         if placed >= count:
             break
-        y, x = np.random.randint(0, SIZE), np.random.randint(0, SIZE)
-        if _near_core(s, y, x, 10 if kind == GRAZER else 30):
+        y, x = np.random.randint(0, sz), np.random.randint(0, sz)
+        if _near_core(s, y, x, min_r):
             continue
         if place_wild_critter(s, kind, y, x):
             placed += 1
@@ -1245,12 +1376,12 @@ def egg_cost(s, kind, y, x, bite=DEFAULT_TRAIT, shell=DEFAULT_TRAIT, haul=DEFAUL
 
 @njit(cache=True)
 def _open_for_egg(s, y, x):
-    return _inside(y, x) and s.terrain[y, x] == LAND and s.egg[y, x] == 0
+    return _inside(s, y, x) and s.terrain[y, x] == LAND and s.egg[y, x] == 0
 
 
 @njit(cache=True)
 def _add_egg(s, kind, y, x, left, brood, strain=0, bite=DEFAULT_TRAIT, shell=DEFAULT_TRAIT,
-             haul=DEFAULT_TRAIT, sight=DEFAULT_TRAIT, owner=0):
+             haul=DEFAULT_TRAIT, sight=DEFAULT_TRAIT, owner=0, mass=0.0):
     for i in range(MAX_EGGS):
         if not s.e_alive[i]:
             s.e_alive[i] = True
@@ -1261,6 +1392,7 @@ def _add_egg(s, kind, y, x, left, brood, strain=0, bite=DEFAULT_TRAIT, shell=DEF
             s.e_traits[i, T_SHELL] = shell
             s.e_traits[i, T_HAUL] = haul
             s.e_traits[i, T_SIGHT] = sight
+            s.e_mass[i] = np.float32(mass)
             s.egg[y, x] = i + 1
             return True
     return False
@@ -1269,7 +1401,16 @@ def _add_egg(s, kind, y, x, left, brood, strain=0, bite=DEFAULT_TRAIT, shell=DEF
 @njit(cache=True)
 def _remove_egg(s, i):
     s.e_alive[i] = False
+    s.e_mass[i] = np.float32(0.0)
     s.egg[s.e_y[i], s.e_x[i]] = 0
+
+
+@njit(cache=True)
+def _destroy_egg(s, i):
+    """Destroy an incubating egg (eaten/crushed/smitten) and account for its exact lost biomass."""
+    if s.e_brood[i] > 0 and s.e_mass[i] > 0.0:
+        _add_bio_delta(s, s.e_y[i], s.e_x[i], -float(s.e_mass[i]))
+    _remove_egg(s, i)
 
 
 @njit(cache=True)
@@ -1287,11 +1428,16 @@ def _unlocked(s, kind):
 
 @njit(cache=True, nogil=True)
 def lay_options_for_cached(s, cache, seen, region, costs):
-    """Which regions the Overmind could lay each kind of egg in using per-region base costs (cached)."""
-    n = SIZE // region
+    """Exact per-tile affordability & spacing check per region (cached).
+
+    Guarantees that if out[kind, ry, rx] is True, at least one visible open land tile in (ry, rx)
+    is strictly affordable at `costs[kind, ry, rx]` (and spacing-valid for OUTPOST).
+    """
+    sz = s.terrain.shape[0]
+    n = sz // region
     out = np.zeros((N_BROODS, n, n), np.bool_)
     e_alive = s.e_alive
-    if e_alive.sum() > MAX_EGGS - CLUTCH - SPORE_FLOOR:  # leave slots for emergency eggs
+    if e_alive.sum() > MAX_EGGS - CLUTCH - _spore_floor(sz):  # leave slots for emergency eggs
         return out
     _sync_node_cache(
         s.n_alive, s.n_y, s.n_x,
@@ -1305,6 +1451,7 @@ def lay_options_for_cached(s, cache, seen, region, costs):
     e_x = s.e_x
     node_dist = cache.node_dist
     store0 = s.store[0]
+    spacing = float(_outpost_spacing(sz))
     oe_y = np.empty(MAX_NODES, np.int64)
     oe_x = np.empty(MAX_NODES, np.int64)
     n_oe = 0
@@ -1319,44 +1466,49 @@ def lay_options_for_cached(s, cache, seen, region, costs):
     for ry in range(n):
         y0 = ry * region
         y1 = y0 + region
-        cy = y0 + region // 2
         for rx in range(n):
             x0 = rx * region
             x1 = x0 + region
-            room = False
+            min_dist = 1e9
+            outpost_spot = False
+            cw = float(costs[WORKER, ry, rx])
+            cf = float(costs[FIGHTER, ry, rx])
+            co = float(costs[OUTPOST, ry, rx])
             for y in range(y0, y1):
                 for x in range(x0, x1):
                     if seen[y, x] and terrain[y, x] == LAND and egg[y, x] == 0:
-                        room = True
-                        break
-                if room:
-                    break
-            if not room:
+                        d = float(node_dist[y, x])
+                        if d < min_dist:
+                            min_dist = d
+                        if outpost_ok and not outpost_spot and d >= spacing:
+                            if store0 >= co * (1.0 + DISTANCE_COST * d):
+                                ok_oe = True
+                                for m in range(oe_check):
+                                    if np.hypot(float(oe_y[m] - y), float(oe_x[m] - x)) < spacing:
+                                        ok_oe = False
+                                        break
+                                if ok_oe:
+                                    outpost_spot = True
+            if min_dist >= 1e8:
                 continue
-            cx = x0 + region // 2
-            dist = float(node_dist[cy, cx])
-            mult = 1.0 + DISTANCE_COST * dist
-            outpost_dist = dist
-            for m in range(oe_check):
-                d_egg = np.hypot(float(oe_y[m] - cy), float(oe_x[m] - cx))
-                if d_egg < outpost_dist:
-                    outpost_dist = d_egg
-            if store0 >= costs[WORKER, ry, rx] * mult:
+            mult = 1.0 + DISTANCE_COST * min_dist
+            if store0 >= cw * mult:
                 out[WORKER, ry, rx] = True
-            if store0 >= costs[FIGHTER, ry, rx] * mult:
+            if store0 >= cf * mult:
                 out[FIGHTER, ry, rx] = True
-            if outpost_ok and outpost_dist >= OUTPOST_SPACING and store0 >= costs[OUTPOST, ry, rx] * mult:
+            if outpost_spot:
                 out[OUTPOST, ry, rx] = True
     return out
 
 
 @njit(cache=True, nogil=True)
 def lay_options_for(s, seen, region, costs):
-    """Which regions the Overmind could lay each kind of egg in using per-region base costs."""
-    n = SIZE // region
+    """Exact per-tile affordability & spacing check per region."""
+    sz = s.terrain.shape[0]
+    n = sz // region
     out = np.zeros((N_BROODS, n, n), np.bool_)
     e_alive = s.e_alive
-    if e_alive.sum() > MAX_EGGS - CLUTCH - SPORE_FLOOR:  # leave slots for emergency eggs
+    if e_alive.sum() > MAX_EGGS - CLUTCH - _spore_floor(sz):  # leave slots for emergency eggs
         return out
     terrain = s.terrain
     egg = s.egg
@@ -1367,6 +1519,7 @@ def lay_options_for(s, seen, region, costs):
     e_y = s.e_y
     e_x = s.e_x
     store0 = s.store[0]
+    spacing = float(_outpost_spacing(sz))
     ny_a = np.empty(MAX_NODES, np.int64)
     nx_a = np.empty(MAX_NODES, np.int64)
     n_nodes = 0
@@ -1389,40 +1542,44 @@ def lay_options_for(s, seen, region, costs):
     for ry in range(n):
         y0 = ry * region
         y1 = y0 + region
-        cy = y0 + region // 2
         for rx in range(n):
             x0 = rx * region
             x1 = x0 + region
-            room = False
+            min_dist = 1e9
+            outpost_spot = False
+            cw = float(costs[WORKER, ry, rx])
+            cf = float(costs[FIGHTER, ry, rx])
+            co = float(costs[OUTPOST, ry, rx])
             for y in range(y0, y1):
                 for x in range(x0, x1):
                     if seen[y, x] and terrain[y, x] == LAND and egg[y, x] == 0:
-                        room = True
-                        break
-                if room:
-                    break
-            if not room:
+                        best_d2 = 1e18
+                        for nd in range(n_nodes):
+                            dy = ny_a[nd] - y
+                            dx = nx_a[nd] - x
+                            d2 = float(dy * dy + dx * dx)
+                            if d2 < best_d2:
+                                best_d2 = d2
+                        d = np.sqrt(best_d2) if n_nodes > 0 else 1e9
+                        if d < min_dist:
+                            min_dist = d
+                        if outpost_ok and not outpost_spot and d >= spacing:
+                            if store0 >= co * (1.0 + DISTANCE_COST * d):
+                                ok_oe = True
+                                for m in range(oe_check):
+                                    if np.hypot(float(oe_y[m] - y), float(oe_x[m] - x)) < spacing:
+                                        ok_oe = False
+                                        break
+                                if ok_oe:
+                                    outpost_spot = True
+            if min_dist >= 1e8:
                 continue
-            cx = x0 + region // 2
-            best_d2 = 1e18
-            for nd in range(n_nodes):
-                dy = ny_a[nd] - cy
-                dx = nx_a[nd] - cx
-                d2 = float(dy * dy + dx * dx)
-                if d2 < best_d2:
-                    best_d2 = d2
-            dist = np.sqrt(best_d2) if n_nodes > 0 else 1e9
-            mult = 1.0 + DISTANCE_COST * dist
-            outpost_dist = dist
-            for m in range(oe_check):
-                d_egg = np.hypot(float(oe_y[m] - cy), float(oe_x[m] - cx))
-                if d_egg < outpost_dist:
-                    outpost_dist = d_egg
-            if store0 >= costs[WORKER, ry, rx] * mult:
+            mult = 1.0 + DISTANCE_COST * min_dist
+            if store0 >= cw * mult:
                 out[WORKER, ry, rx] = True
-            if store0 >= costs[FIGHTER, ry, rx] * mult:
+            if store0 >= cf * mult:
                 out[FIGHTER, ry, rx] = True
-            if outpost_ok and outpost_dist >= OUTPOST_SPACING and store0 >= costs[OUTPOST, ry, rx] * mult:
+            if outpost_spot:
                 out[OUTPOST, ry, rx] = True
     return out
 
@@ -1430,7 +1587,7 @@ def lay_options_for(s, seen, region, costs):
 @njit(cache=True, nogil=True)
 def lay_options(s, seen, region):
     """Which regions the Overmind could lay each kind of egg in: visible, open and affordable."""
-    n = SIZE // region
+    n = s.terrain.shape[0] // region
     costs = np.empty((N_BROODS, n, n), np.float32)
     for k in range(N_BROODS):
         costs[k, :, :] = trait_egg_cost(k, DEFAULT_TRAIT, DEFAULT_TRAIT, DEFAULT_TRAIT, DEFAULT_TRAIT)
@@ -1440,43 +1597,66 @@ def lay_options(s, seen, region):
 @njit(cache=True)
 def lay(s, kind, ry, rx, region, seen, brood, strain=0, bite=DEFAULT_TRAIT, shell=DEFAULT_TRAIT,
         haul=DEFAULT_TRAIT, sight=DEFAULT_TRAIT):
-    """Lay a clutch on random visible open tiles of one region. Returns how many eggs were laid."""
+    """Lay a clutch on random visible, open, strictly affordable (and spacing-valid) tiles in one region."""
+    sz = s.terrain.shape[0]
+    spacing = float(_outpost_spacing(sz))
+    base = trait_egg_cost(kind, bite, shell, haul, sight)
+    oe_y = np.empty(MAX_NODES, np.int64)
+    oe_x = np.empty(MAX_NODES, np.int64)
+    n_oe = 0
+    if kind == OUTPOST:
+        for i in range(MAX_EGGS):
+            if s.e_alive[i] and s.e_kind[i] == OUTPOST:
+                if n_oe < MAX_NODES:
+                    oe_y[n_oe] = s.e_y[i]
+                    oe_x[n_oe] = s.e_x[i]
+                n_oe += 1
+        if int(s.n_alive.sum()) + n_oe >= MAX_NODES:
+            return 0
+    oe_check = n_oe if n_oe < MAX_NODES else MAX_NODES
+
     laid = 0
     for _ in range(1 if kind == OUTPOST else CLUTCH):
-        n, ty, tx = 0, -1, -1
+        store0 = s.store[0]
+        n, ty, tx, tcost = 0, -1, -1, 0.0
         for y in range(ry * region, (ry + 1) * region):
             for x in range(rx * region, (rx + 1) * region):
-                if seen[y, x] and _open_for_egg(s, y, x):
-                    n += 1
-                    if np.random.randint(n) == 0:
-                        ty, tx = y, x
+                if not (seen[y, x] and _open_for_egg(s, y, x)):
+                    continue
+                _, dist = nearest_node(s, y, x)
+                cost = base * (1.0 + DISTANCE_COST * dist)
+                if store0 < cost:
+                    continue
+                if kind == OUTPOST:
+                    if dist < spacing:
+                        continue
+                    ok_oe = True
+                    for m in range(oe_check):
+                        if np.hypot(float(oe_y[m] - y), float(oe_x[m] - x)) < spacing:
+                            ok_oe = False
+                            break
+                    if not ok_oe:
+                        continue
+                n += 1
+                if np.random.randint(n) == 0:
+                    ty, tx, tcost = y, x, cost
         if n == 0:
             break
-        cost = egg_cost(s, kind, ty, tx, bite, shell, haul, sight)
-        # Strict conservation of mass: every egg pays 100% of its exact designed + distance food cost.
-        if s.store[0] < cost:
-            break
-        paid = cost
+        paid = tcost
         if kind == OUTPOST:
             owner = 0
             egg_strain = max(1, min(CEREBRATE_BROODS, strain if strain > 0 else 1))
         else:
-            node, distance = nearest_node(s, ty, tx)
+            node, _ = nearest_node(s, ty, tx)
             owner = node
             egg_strain = s.n_role[node] if node > 0 else 0
-        if not _add_egg(s, kind, ty, tx, EGG_TICKS[kind], brood, egg_strain, bite, shell, haul, sight, owner):
+        egg_mass = base if brood > 0 else 0.0
+        if not _add_egg(s, kind, ty, tx, EGG_TICKS[kind], brood, egg_strain, bite, shell, haul, sight, owner, egg_mass):
             break
         s.store[0] -= paid
-        s.ledger[brood, 1] += cost
-        if kind != OUTPOST:
-            # Credit the marginal discount this hatchery provided over the next closest nest.
-            if node and s.n_age[node] <= OUTPOST_JUDGE_TICKS:
-                alternative = 2.0 * SIZE
-                for other in range(MAX_NODES):
-                    if other != node and s.n_alive[other]:
-                        alternative = min(alternative, np.hypot(s.n_y[other] - ty, s.n_x[other] - tx))
-                base = trait_egg_cost(kind, bite, shell, haul, sight)
-                _credit(s, s.n_brood[node], min(paid, base * DISTANCE_COST * (alternative - distance)))
+        # Conserved biomass delta: store paid `paid`, egg holds `egg_mass`, distance surcharge is lost food.
+        _add_bio_delta(s, ty, tx, egg_mass - paid)
+        s.ledger[brood, 1] += paid
         s.counters[LAID_WORKERS + kind] += 1
         laid += 1
     return laid
@@ -1485,23 +1665,29 @@ def lay(s, kind, ry, rx, region, seen, brood, strain=0, bite=DEFAULT_TRAIT, shel
 @njit(cache=True)
 def _brood_lives(s, acted):
     """Eggs ripen, slower in a crowd, and hatch where there is room."""
+    sz = s.terrain.shape[0]
     for i in range(MAX_EGGS):
         if not s.e_alive[i]:
             continue
         y, x, kind = s.e_y[i], s.e_x[i], s.e_kind[i]
         crowd = -1
-        for yy in range(max(0, y - CROWD_RADIUS), min(SIZE, y + CROWD_RADIUS + 1)):
-            for xx in range(max(0, x - CROWD_RADIUS), min(SIZE, x + CROWD_RADIUS + 1)):
+        for yy in range(max(0, y - CROWD_RADIUS), min(sz, y + CROWD_RADIUS + 1)):
+            for xx in range(max(0, x - CROWD_RADIUS), min(sz, x + CROWD_RADIUS + 1)):
                 crowd += s.egg[yy, xx] > 0
         if kind == OUTPOST:
             if s.store[0] < OUTPOST_FEED:
                 continue
             s.store[0] -= OUTPOST_FEED
+            if s.e_brood[i] > 0:
+                s.e_mass[i] += np.float32(OUTPOST_FEED)
+            else:
+                _add_bio_delta(s, y, x, -OUTPOST_FEED)
             s.ledger[s.e_brood[i], 1] += OUTPOST_FEED
         s.e_left[i] -= 1 / (1 + CROWDING * crowd)
         if s.e_left[i] > 0:
             continue
         if kind == OUTPOST:
+            placed_node = False
             for n in range(1, MAX_NODES):
                 if not s.n_alive[n]:
                     s.n_alive[n] = True
@@ -1511,10 +1697,16 @@ def _brood_lives(s, acted):
                     s.n_inflow[n] = 0
                     s.n_pull[n, 0], s.n_pull[n, 1] = 0.0, 0.0
                     s.n_acc[n], s.n_moving[n] = 0.0, False
+                    # Reconcile any tiny crowding/damage feed difference between egg mass and living Cerebrate mass.
+                    _add_bio_delta(s, y, x, OUTPOST_TOTAL_COST - float(s.e_mass[i]))
                     s.counters[FOUNDED_OUTPOSTS] += 1
                     _event(s, FOUNDED, 0, 0, y, x, y, x)
+                    placed_node = True
                     break
-            _remove_egg(s, i)
+            if not placed_node:
+                _destroy_egg(s, i)
+            else:
+                _remove_egg(s, i)
             continue
         spot = np.random.randint(9)
         for k in range(10):
@@ -1547,6 +1739,8 @@ def living_broods(s):
 
 @njit(cache=True)
 def _lose_outpost(s, n):
+    if s.n_alive[n]:
+        _add_bio_delta(s, s.n_y[n], s.n_x[n], -OUTPOST_TOTAL_COST)
     s.n_alive[n] = False
     s.n_role[n] = 0
     s.n_pull[n, 0], s.n_pull[n, 1] = 0.0, 0.0
@@ -1572,7 +1766,7 @@ def _step_cerebrate(s, n, py, px):
             if dy == 0 and dx == 0:
                 continue
             ty, tx = y + dy, x + dx
-            if not _inside(ty, tx) or s.terrain[ty, tx] != LAND:
+            if not _inside(s, ty, tx) or s.terrain[ty, tx] != LAND:
                 continue
             blocked = False
             for other in range(MAX_NODES):
@@ -1596,14 +1790,15 @@ def _step_cerebrate(s, n, py, px):
 @njit(cache=True)
 def _creep_harvest(s, n):
     """Rooted Cerebrate mycelium dissolves carcasses & siphons ripe grass uniformly across CREEP_RADIUS."""
+    sz = s.terrain.shape[0]
     cy, cx = int(s.n_y[n]), int(s.n_x[n])
-    r = CREEP_RADIUS
+    r = _creep_radius(sz)
     r2 = r * r
     phase = (int(s.clock[TICK]) + n) & 3
     y_off = phase & 1
     x_off = (phase >> 1) & 1
-    y0, y1 = max(0, cy - r), min(SIZE, cy + r + 1)
-    x0, x1 = max(0, cx - r), min(SIZE, cx + r + 1)
+    y0, y1 = max(0, cy - r), min(sz, cy + r + 1)
+    x0, x1 = max(0, cx - r), min(sz, cx + r + 1)
     if (y0 & 1) != y_off:
         y0 += 1
     if (x0 & 1) != x_off:
@@ -1665,6 +1860,7 @@ def _creep_harvest(s, n):
         space = max(0.0, STORE_CAP - s.store[0])
         stored = min(gained, space)
         s.store[0] += stored
+        _add_bio_delta(s, cy, cx, stored)
         s.n_inflow[n] += stored
         if s.n_age[n] <= OUTPOST_JUDGE_TICKS:
             s.ledger[s.n_brood[n], 0] += stored
@@ -1686,6 +1882,7 @@ def _outposts_live(s):
         if mag >= CEREBRATE_DEADZONE and s.store[0] >= CEREBRATE_MOVE_UPKEEP:
             s.n_moving[n] = True
             s.store[0] -= CEREBRATE_MOVE_UPKEEP
+            _add_bio_delta(s, s.n_y[n], s.n_x[n], -CEREBRATE_MOVE_UPKEEP)
             if s.n_age[n] <= OUTPOST_JUDGE_TICKS:
                 s.ledger[s.n_brood[n], 1] += CEREBRATE_MOVE_UPKEEP
             s.n_acc[n] += CEREBRATE_SPEED * min(1.0, mag)
@@ -1698,6 +1895,7 @@ def _outposts_live(s):
             _creep_harvest(s, n)
             if s.store[0] >= OUTPOST_UPKEEP:
                 s.store[0] -= OUTPOST_UPKEEP
+                _add_bio_delta(s, s.n_y[n], s.n_x[n], -OUTPOST_UPKEEP)
                 if s.n_age[n] <= OUTPOST_JUDGE_TICKS:
                     s.ledger[s.n_brood[n], 1] += OUTPOST_UPKEEP
                 s.n_hp[n] = min(OUTPOST_HP, s.n_hp[n] + 0.01)
@@ -1709,10 +1907,11 @@ def _outposts_live(s):
 
 @njit(cache=True)
 def _drop_meat(s, y, x, amount, radius=1):
+    sz = s.terrain.shape[0]
     side = 2 * radius + 1
     per_tile = amount / (side * side)
-    for yy in range(max(0, y - radius), min(SIZE, y + radius + 1)):
-        for xx in range(max(0, x - radius), min(SIZE, x + radius + 1)):
+    for yy in range(max(0, y - radius), min(sz, y + radius + 1)):
+        for xx in range(max(0, x - radius), min(sz, x + radius + 1)):
             if s.terrain[yy, xx] == LAND:
                 s.meat[yy, xx] = min(3.0, s.meat[yy, xx] + per_tile)
 
@@ -1729,7 +1928,7 @@ def _palisade(s, cy, cx, build):
     for dy in (-2, 2):
         for dx in (-2, 2):
             yy, xx = cy + dy, cx + dx
-            if not _inside(yy, xx):
+            if not _inside(s, yy, xx):
                 continue
             if build:
                 if _free(s, yy, xx) and s.egg[yy, xx] == 0 and not _on_node(s, yy, xx):
@@ -1807,10 +2006,14 @@ def _kill_unit(s, i, reward, done, counter):
         squad = s.u_kind[i] * STRAINS + s.u_strain[i]
         cause = 2 if counter == AGED_OUT else 1 if counter == HUNTED else 0
         s.losses[squad, cause] += 1
-    # A natural death ends the trajectory without teaching that this location was dangerous.
     if counter != AGED_OUT:
         s.casualties[y, x] = min(1.0, s.casualties[y, x] + (1.0 if counter == HUNTED else 0.45))
-        reward[i] += REWARD_DEATH
+    if s.u_brood[i] > 0:
+        mass = trait_egg_cost(
+            s.u_kind[i], s.u_traits[i, T_BITE], s.u_traits[i, T_SHELL],
+            s.u_traits[i, T_HAUL], s.u_traits[i, T_SIGHT],
+        )
+        _add_bio_delta(s, y, x, -mass)
     s.u_alive[i] = False
     s.occ[y, x] = 0
     # Whatever it carried spills where it fell.
@@ -1827,9 +2030,8 @@ def _kill_unit(s, i, reward, done, counter):
 
 @njit(cache=True)
 def nudge(s):
-    """How much of the training wheels is left: 1 for a young hive, 0 for a grown one."""
-    start, end = NUDGE_FADES
-    return min(1.0, max(0.0, (end - s.clock[TICK]) / (end - start)))
+    """Deprecated legacy helper; independent behavioral nudges are removed in v20."""
+    return 0.0
 
 
 @njit(cache=True)
@@ -1841,6 +2043,7 @@ def snack_floor(s, i):
 
 @njit(cache=True)
 def _unit_act(s, i, action, signal, reward):
+    sz = s.terrain.shape[0]
     y, x, kind = s.u_y[i], s.u_x[i], s.u_kind[i]
     bite = s.u_traits[i, T_BITE]
     shell = s.u_traits[i, T_SHELL]
@@ -1863,10 +2066,11 @@ def _unit_act(s, i, action, signal, reward):
             gain += t_food * FOOD_ENERGY
         if take < BITE and _at_nest(s, y, x) and room - gain > 1e-6:  # nothing here to eat: turn to the store
             more = max(0.0, min(s.store[0] - snack_floor(s, i), BITE - take, (room - gain) / STORE_ENERGY))
-            s.store[0] -= more
-            gain += more * STORE_ENERGY
+            if more > 0.0:
+                s.store[0] -= more
+                _add_bio_delta(s, y, x, -more)
+                gain += more * STORE_ENERGY
         s.u_energy[i] += gain
-        reward[i] += REWARD_FOOD * gain
 
     elif action <= RIGHT:
         cost += trait_move_cost(bite, shell, haul)
@@ -1875,9 +2079,6 @@ def _unit_act(s, i, action, signal, reward):
             up = s.elevation[y + dy, x + dx] - s.elevation[y, x]
             if up > 0:
                 cost += UPHILL_COST * up
-            if s.u_cargo[i] > 0:
-                closer = nearest_node(s, y, x)[1] - nearest_node(s, y + dy, x + dx)[1]
-                reward[i] += (REWARD_HOMEWARD + NUDGE_HOMEWARD * nudge(s)) * s.u_cargo[i] * closer
             s.occ[y, x] = 0
             y, x = y + dy, x + dx
             s.occ[y, x] = i + 1
@@ -1886,8 +2087,8 @@ def _unit_act(s, i, action, signal, reward):
     elif action == ATTACK:
         cost += ATTACK_COST
         target, weakest = -1, 99.0
-        for yy in range(max(0, y - 1), min(SIZE, y + 2)):
-            for xx in range(max(0, x - 1), min(SIZE, x + 2)):
+        for yy in range(max(0, y - 1), min(sz, y + 2)):
+            for xx in range(max(0, x - 1), min(sz, x + 2)):
                 j = -s.occ[yy, xx] - 1
                 if j >= 0 and s.c_hp[j] < weakest:
                     target, weakest = j, s.c_hp[j]
@@ -1900,13 +2101,7 @@ def _unit_act(s, i, action, signal, reward):
             damage = min(raw_dmg, s.c_hp[target])
             s.c_hp[target] -= damage
             killed = s.c_hp[target] <= 1e-6
-            reward[i] += REWARD_DAMAGE * damage + (REWARD_KILL[prey] * _bulk(s, target) if killed else 0.0)
             s.combat[ty, tx] = min(1.0, s.combat[ty, tx] + (1.0 if killed else 0.5))
-            if s.u_age[i] <= JUDGE_TICKS:
-                _credit(s, s.u_brood[i], KILL_VALUE[prey] * damage / CRITTER_HP[prey])
-            owner = s.u_owner[i]
-            if owner > 0 and s.n_alive[owner] and s.n_age[owner] <= OUTPOST_JUDGE_TICKS:
-                _credit(s, s.n_brood[owner], OUTPOST_COMBAT_SHARE * KILL_VALUE[prey] * damage / CRITTER_HP[prey])
             if prey == SETTLER or prey == SOLDIER or prey == CAMP or prey == TANK:
                 c = s.c_home[target]
                 if 0 <= c < MAX_COLONIES and s.colonies[c, 0] > 0:
@@ -1937,7 +2132,6 @@ def _unit_act(s, i, action, signal, reward):
             take *= PLANT_VALUE
             s.gathered[0] += take
         s.u_cargo[i] += take
-        reward[i] += (REWARD_GATHER + NUDGE_GATHER * nudge(s)) * take
 
     if s.u_cargo[i] > 0:
         if _at_nest(s, y, x):
@@ -1948,11 +2142,7 @@ def _unit_act(s, i, action, signal, reward):
             s.counters[DELIVERIES] += 1
             s.u_cargo[i] = 0
             s.store[0] = min(STORE_CAP, s.store[0] + load)
-            reward[i] += REWARD_DELIVER * load
-            if s.u_age[i] <= JUDGE_TICKS:
-                _credit(s, s.u_brood[i], load)
-            if n > 0 and s.n_age[n] <= OUTPOST_JUDGE_TICKS:
-                _credit(s, s.n_brood[n], OUTPOST_SHARE * load)
+            _add_bio_delta(s, y, x, load)
 
     if signal > 0:
         cost += SIGNAL_COST
@@ -2000,6 +2190,7 @@ def _wander(s, i):
 @njit(cache=True)
 def _flee(s, i, vision, from_units, from_stalkers):
     """Step to whichever neighbouring tile feels least surrounded."""
+    sz = s.terrain.shape[0]
     y, x = s.c_y[i], s.c_x[i]
     r = int(vision)
     best, best_fear = -1, 1e9
@@ -2010,8 +2201,8 @@ def _flee(s, i, vision, from_units, from_stalkers):
         if k != 4 and not _critter_can_enter(s, s.c_kind[i], y + dy, x + dx):
             continue
         fear = 0.0
-        for yy in range(max(0, y - r), min(SIZE, y + r + 1)):
-            for xx in range(max(0, x - r), min(SIZE, x + r + 1)):
+        for yy in range(max(0, y - r), min(sz, y + r + 1)):
+            for xx in range(max(0, x - r), min(sz, x + r + 1)):
                 o = s.occ[yy, xx]
                 if (o > 0 and from_units) or (o < 0 and from_stalkers and _hunts(s.c_kind[-o - 1])):
                     d2 = (yy - y - dy) ** 2 + (xx - x - dx) ** 2
@@ -2025,12 +2216,13 @@ def _flee(s, i, vision, from_units, from_stalkers):
 
 @njit(cache=True)
 def _grazer_act(s, i):
+    sz = s.terrain.shape[0]
     y, x = s.c_y[i], s.c_x[i]
     chill = winter_chill(s)
     r = int(s.c_vision[i])
     nearest = 99
-    for yy in range(max(0, y - r), min(SIZE, y + r + 1)):
-        for xx in range(max(0, x - r), min(SIZE, x + r + 1)):
+    for yy in range(max(0, y - r), min(sz, y + r + 1)):
+        for xx in range(max(0, x - r), min(sz, x + r + 1)):
             o = s.occ[yy, xx]
             if o > 0 or (o < 0 and _hunts(s.c_kind[-o - 1])):
                 nearest = min(nearest, max(abs(yy - y), abs(xx - x)))
@@ -2068,13 +2260,13 @@ def _grazer_act(s, i):
             score = 0.0
             for step in range(1, 5):
                 yy, xx = y + dy * step, x + dx * step
-                if yy < 0 or yy >= SIZE or xx < 0 or xx >= SIZE or s.terrain[yy, xx] != LAND:
+                if yy < 0 or yy >= sz or xx < 0 or xx >= sz or s.terrain[yy, xx] != LAND:
                     break
                 score += s.food[yy, xx] * (1.0 - 0.15 * (step - 1))
             # Smell distant rain / lush pasture 8 and 16 tiles out (wildebeest migration).
             for far in (8, 16):
                 yy, xx = y + dy * far, x + dx * far
-                if 0 <= yy < SIZE and 0 <= xx < SIZE and s.terrain[yy, xx] == LAND:
+                if 0 <= yy < sz and 0 <= xx < sz and s.terrain[yy, xx] == LAND:
                     score += 0.35 * s.food[yy, xx] + 0.45 * s.weather[0, yy, xx]
             if score > best_food:
                 best, best_food = k, score
@@ -2093,23 +2285,13 @@ def _grazer_act(s, i):
 
 @njit(cache=True)
 def _thank_guards(s, y, x, respected, reward):
-    """A stalker was just turned away here. Thank each fighter without whom it would not have been."""
-    total = _pack_count(s, y, x)
-    for yy in range(max(0, y - PACK_RADIUS), min(SIZE, y + PACK_RADIUS + 1)):
-        for xx in range(max(0, x - PACK_RADIUS), min(SIZE, x + PACK_RADIUS + 1)):
-            j = s.occ[yy, xx] - 1
-            if j >= 0 and s.u_kind[j] == FIGHTER:
-                if total - trait_pack_weight(FIGHTER, s.u_traits[j, T_BITE], s.u_traits[j, T_SHELL]) < respected:
-                    reward[j] += REWARD_GUARD
-                    if s.u_age[j] <= JUDGE_TICKS:
-                        _credit(s, s.u_brood[j], GUARD_VALUE)
-                    owner = s.u_owner[j]
-                    if owner > 0 and s.n_alive[owner] and s.n_age[owner] <= OUTPOST_JUDGE_TICKS:
-                        _credit(s, s.n_brood[owner], OUTPOST_COMBAT_SHARE * GUARD_VALUE)
+    """Legacy no-op: independent guard rewards are replaced by Overmind centralized credit."""
+    return
 
 
 @njit(cache=True)
 def _stalker_act(s, i, reward, done):
+    sz = s.terrain.shape[0]
     y, x = s.c_y[i], s.c_x[i]
     respected = PACK_SIZE + int(s.c_bold[i] * 2)
     night = is_night(s)
@@ -2118,8 +2300,6 @@ def _stalker_act(s, i, reward, done):
     hungry = STALKER_HUNGRY if night else STALKER_HUNGRY * 0.75
 
     if _pack_count(s, y, x) >= respected:
-        if s.c_energy[i] < hungry:
-            _thank_guards(s, y, x, respected, reward)
         while s.c_acc[i] >= 1:
             s.c_acc[i] -= 1
             _flee(s, i, s.c_vision[i], True, False)
@@ -2129,8 +2309,8 @@ def _stalker_act(s, i, reward, done):
     prey, j, best, spared = 0, 0, 1e9, False
     if s.c_energy[i] < hungry:
         r = int(s.c_vision[i])
-        for yy in range(max(0, y - r), min(SIZE, y + r + 1)):
-            for xx in range(max(0, x - r), min(SIZE, x + r + 1)):
+        for yy in range(max(0, y - r), min(sz, y + r + 1)):
+            for xx in range(max(0, x - r), min(sz, x + r + 1)):
                 o = s.occ[yy, xx]
                 found, slot = 0, 0
                 if o > 0:
@@ -2228,8 +2408,7 @@ def _stalker_bite(s, i, prey, j, ty, tx, reward, done):
             s.c_energy[i] += STALKER_MEAL
         _event(s, BITE_GRAZER, -i - 1, -j - 1, y, x, ty, tx, int(dead))
     elif prey == 3:
-        _credit(s, s.e_brood[j], -RAID_LOSS)
-        _remove_egg(s, j)
+        _destroy_egg(s, j)
         s.c_energy[i] += EGG_MEAL
         s.counters[EGGS_EATEN] += 1
         _event(s, EGG_EATEN, -i - 1, 0, y, x, ty, tx, 1)
@@ -2243,12 +2422,13 @@ def _stalker_bite(s, i, prey, j, ty, tx, reward, done):
 @njit(cache=True)
 def _guardian_act(s, i, reward, done):
     """Slow and deadly. Holds the heart of its bloom and never runs."""
+    sz = s.terrain.shape[0]
     y, x = s.c_y[i], s.c_x[i]
     hy, hx = int(s.blooms[s.c_home[i], 0]), int(s.blooms[s.c_home[i], 1])
     target, best = -1, 99
     r = int(s.c_vision[i])
-    for yy in range(max(0, y - r), min(SIZE, y + r + 1)):
-        for xx in range(max(0, x - r), min(SIZE, x + r + 1)):
+    for yy in range(max(0, y - r), min(sz, y + r + 1)):
+        for xx in range(max(0, x - r), min(sz, x + r + 1)):
             if s.occ[yy, xx] > 0 and max(abs(yy - hy), abs(xx - hx)) <= GUARDIAN_LEASH:
                 d = max(abs(yy - y), abs(xx - x))
                 if d < best:
@@ -2269,11 +2449,12 @@ def _guardian_act(s, i, reward, done):
 @njit(cache=True)
 def _behemoth_act(s, i, reward, done):
     """Ambles along with its herd. Once hurt, it stands its ground and kicks whoever is closest."""
+    sz = s.terrain.shape[0]
     y, x = s.c_y[i], s.c_x[i]
     if s.c_hp[i] < CRITTER_HP[BEHEMOTH] * _bulk(s, i) - 0.01:
         n, target = 0, -1
-        for yy in range(max(0, y - 1), min(SIZE, y + 2)):
-            for xx in range(max(0, x - 1), min(SIZE, x + 2)):
+        for yy in range(max(0, y - 1), min(sz, y + 2)):
+            for xx in range(max(0, x - 1), min(sz, x + 2)):
                 if s.occ[yy, xx] > 0:
                     n += 1
                     if np.random.randint(n) == 0:
@@ -2299,11 +2480,13 @@ def _behemoth_act(s, i, reward, done):
 @njit(cache=True)
 def _pasture(s):
     """Somewhere on land for a herd to go, away from the Overmind."""
-    near = DRILL_DISTANCE if s.drill[0] else HERD_DISTANCE
-    reach = DRILL_REACH if s.drill[0] else FIRST_REACH if s.clock[TICK] == 0 else SIZE
+    sz = s.terrain.shape[0]
+    pad = min(8, sz // 8)
+    near = DRILL_DISTANCE if s.drill[0] else min(HERD_DISTANCE, max(12, sz // 4))
+    reach = DRILL_REACH if s.drill[0] else (min(FIRST_REACH, sz) if s.clock[TICK] == 0 else sz)
     y, x = s.core[0], s.core[1]
     for _ in range(1000):
-        yy, xx = np.random.randint(8, SIZE - 8), np.random.randint(8, SIZE - 8)
+        yy, xx = np.random.randint(pad, sz - pad), np.random.randint(pad, sz - pad)
         if s.mainland[yy, xx] and s.terrain[yy, xx] == LAND and s.fertility[yy, xx] > 0.1 and _near_core(s, yy, xx, reach) and not _near_core(
                 s, yy, xx, near):
             return yy, xx
@@ -2328,18 +2511,21 @@ def _found_herd(s, h):
         if placed == HERD_START:
             break
         yy, xx = y + np.random.randint(-4, 5), x + np.random.randint(-4, 5)
-        if _inside(yy, xx) and s.mainland[yy, xx]:
+        if _inside(s, yy, xx) and s.mainland[yy, xx]:
             placed += _join_herd(s, h, yy, xx, CALF if placed < CALVES else 1.0)
 
 
 @njit(cache=True)
 def _herds_live(s):
     """Herds move on with the seasons, grow slowly, and take long to come back once wiped out."""
-    size = np.zeros(HERDS, np.int64)
+    n_herds = s.herds.shape[0]
+    size = np.zeros(n_herds, np.int64)
     for i in range(MAX_CRITTERS):
         if s.c_kind[i] == BEHEMOTH:
-            size[s.c_home[i]] += 1
-    for h in range(HERDS):
+            hh = s.c_home[i]
+            if 0 <= hh < n_herds:
+                size[hh] += 1
+    for h in range(n_herds):
         herd = s.herds[h]
         if s.clock[TICK] % (YEAR // 4) == 0:
             herd[2], herd[3] = _pasture(s)
@@ -2591,7 +2777,7 @@ def _spawn_human(s, c, kind, cy, cx):
     for _ in range(30):
         yy = cy + np.random.randint(-2, 3)
         xx = cx + np.random.randint(-2, 3)
-        if _inside(yy, xx) and place_wild_critter(s, kind, yy, xx):
+        if _inside(s, yy, xx) and place_wild_critter(s, kind, yy, xx):
             idx = -s.occ[yy, xx] - 1
             s.c_home[idx] = c
             if kind == SETTLER:
@@ -2662,22 +2848,25 @@ def found_colony_at(s, cy, cx):
 
 @njit(cache=True)
 def _found_colony(s, parent_slot=-1):
+    sz = s.terrain.shape[0]
+    pad = min(10, sz // 8)
     genes, gen = _pick_human_genome(s, parent_slot)
     highland = genes[H_HIGHLAND]
-    near = COLONY_DRILL_DISTANCE if s.drill[0] else COLONY_DISTANCE
-    reach = COLONY_DRILL_REACH if s.drill[0] else SIZE
+    near = COLONY_DRILL_DISTANCE if s.drill[0] else _colony_distance(sz)
+    reach = COLONY_DRILL_REACH if s.drill[0] else sz
+    c_space = _colony_spacing(sz)
     best_score = -1e9
     best_y, best_x = -1, -1
     found = 0
     for _ in range(500):
-        yy, xx = np.random.randint(10, SIZE - 10), np.random.randint(10, SIZE - 10)
+        yy, xx = np.random.randint(pad, sz - pad), np.random.randint(pad, sz - pad)
         if not (s.mainland[yy, xx] and _free(s, yy, xx) and s.fertility[yy, xx] > 0.22):
             continue
         if _near_core(s, yy, xx, near) or not _near_core(s, yy, xx, reach):
             continue
         far_enough = True
         for c in range(MAX_COLONIES):
-            if s.colonies[c, C_ALIVE] > 0 and max(abs(yy - int(s.colonies[c, C_Y])), abs(xx - int(s.colonies[c, C_X]))) < COLONY_SPACING:
+            if s.colonies[c, C_ALIVE] > 0 and max(abs(yy - int(s.colonies[c, C_Y])), abs(xx - int(s.colonies[c, C_X]))) < c_space:
                 far_enough = False
                 break
         if not far_enough:
@@ -2697,11 +2886,12 @@ def _found_colony(s, parent_slot=-1):
 @njit(cache=True)
 def _settler_act(s, i):
     """Harvests nearby food and carries it along a readable supply trail back to camp."""
+    sz = s.terrain.shape[0]
     y, x, c = s.c_y[i], s.c_x[i], s.c_home[i]
     camp_alive = 0 <= c < MAX_COLONIES and s.colonies[c, C_ALIVE] > 0
     # Flee nearby drones.
-    for yy in range(max(0, y - 3), min(SIZE, y + 4)):
-        for xx in range(max(0, x - 3), min(SIZE, x + 4)):
+    for yy in range(max(0, y - 3), min(sz, y + 4)):
+        for xx in range(max(0, x - 3), min(sz, x + 4)):
             if s.occ[yy, xx] > 0:
                 s.c_acc[i] += s.c_speed[i]
                 while s.c_acc[i] >= 1:
@@ -2753,8 +2943,8 @@ def _settler_act(s, i):
         return
     # Seek the best nearby food tile within camp reach.
     best_f, ty, tx = 0.18, -1, -1
-    for yy in range(max(0, y - 5), min(SIZE, y + 6)):
-        for xx in range(max(0, x - 5), min(SIZE, x + 6)):
+    for yy in range(max(0, y - 5), min(sz, y + 6)):
+        for xx in range(max(0, x - 5), min(sz, x + 6)):
             if s.terrain[yy, xx] == LAND and s.food[yy, xx] > best_f and max(abs(yy - cy), abs(xx - cx)) <= reach and max(abs(yy - cy), abs(xx - cx)) > 2:
                 best_f, ty, tx = s.food[yy, xx], yy, xx
     if ty >= 0:
@@ -2767,19 +2957,19 @@ def _settler_act(s, i):
 
 @njit(cache=True)
 def _collapse_core(s, c, reward, done):
-    """Catastrophic Hive Core breach: wipes pantry, crushes all eggs, shocks nearby drones, ends the crusade."""
+    """Catastrophic Hive Core breach: wipes pantry, crushes all eggs, ends the crusade."""
+    sz = s.terrain.shape[0]
     cy, cx = s.core[0], s.core[1]
+    lost_store = float(s.store[0])
     s.store[0] = 0.0
+    if lost_store > 0.0:
+        _add_bio_delta(s, cy, cx, -lost_store)
     for e in range(MAX_EGGS):
         if s.e_alive[e]:
-            _credit(s, s.e_brood[e], -RAID_LOSS)
-            _remove_egg(s, e)
-    for yy in range(max(0, cy - 3), min(SIZE, cy + 4)):
-        for xx in range(max(0, cx - 3), min(SIZE, cx + 4)):
+            _destroy_egg(s, e)
+    for yy in range(max(0, cy - 3), min(sz, cy + 4)):
+        for xx in range(max(0, cx - 3), min(sz, cx + 4)):
             s.casualties[yy, xx] = 1.0
-    for u in range(MAX_UNITS):
-        if s.u_alive[u] and max(abs(s.u_y[u] - cy), abs(s.u_x[u] - cx)) <= 8:
-            reward[u] += REWARD_DEATH
     s.n_hp[0] = 0.20 * CORE_HP
     # Victorious warbands withdraw with their plunder: all camps enter a 1-season crusade cooldown.
     for col in range(MAX_COLONIES):
@@ -2790,8 +2980,9 @@ def _collapse_core(s, c, reward, done):
 @njit(cache=True)
 def _tank_splash(s, i, ty, tx, skip_u, crusade, reward, done):
     """3x3 explosive cleave around a Siege Tank's impact tile; melts cheap unarmored Worker clumps."""
-    for sy in range(max(0, ty - 1), min(SIZE, ty + 2)):
-        for sx in range(max(0, tx - 1), min(SIZE, tx + 2)):
+    sz = s.terrain.shape[0]
+    for sy in range(max(0, ty - 1), min(sz, ty + 2)):
+        for sx in range(max(0, tx - 1), min(sz, tx + 2)):
             if not crusade and _near_core(s, sy, sx, SANCTUARY):
                 continue
             o = s.occ[sy, sx]
@@ -2804,12 +2995,13 @@ def _tank_splash(s, i, ty, tx, skip_u, crusade, reward, done):
 @njit(cache=True)
 def _soldier_strike(s, i, y, x, c, dmg, crusade, reward, done):
     """Attempt an adjacent strike on an intercepting Fighter, Cerebrate, Hive Core (during Crusade), egg, or Worker."""
+    sz = s.terrain.shape[0]
     is_tank = s.c_kind[i] == TANK
     hit_chance = TANK_HIT_CHANCE if is_tank else SOLDIER_HIT_CHANCE
     best_u, best_is_f = -1, False
     egg_hit = -1
-    for yy in range(max(0, y - 1), min(SIZE, y + 2)):
-        for xx in range(max(0, x - 1), min(SIZE, x + 2)):
+    for yy in range(max(0, y - 1), min(sz, y + 2)):
+        for xx in range(max(0, x - 1), min(sz, x + 2)):
             if not crusade and _near_core(s, yy, xx, SANCTUARY):
                 continue
             o = s.occ[yy, xx]
@@ -2827,14 +3019,6 @@ def _soldier_strike(s, i, y, x, c, dmg, crusade, reward, done):
             break
     core_hit = crusade and max(abs(s.core[0] - y), abs(s.core[1] - x)) <= 1
     if best_u >= 0 and best_is_f:
-        # An intercepting Fighter shields workers/Cerebrates/Core and earns real guard credit (3x vs Siege Tanks).
-        g_mult = 3.0 if is_tank else 1.0
-        reward[best_u] += g_mult * REWARD_GUARD
-        if s.u_age[best_u] <= JUDGE_TICKS:
-            _credit(s, s.u_brood[best_u], g_mult * GUARD_VALUE)
-        owner = s.u_owner[best_u]
-        if owner > 0 and s.n_alive[owner] and s.n_age[owner] <= OUTPOST_JUDGE_TICKS:
-            _credit(s, s.n_brood[owner], g_mult * OUTPOST_COMBAT_SHARE * GUARD_VALUE)
         if is_tank:
             if s.c_energy[i] < 1.0:
                 return True  # reloading main cannon; hold position
@@ -2866,8 +3050,9 @@ def _soldier_strike(s, i, y, x, c, dmg, crusade, reward, done):
         if np.random.random() < hit_chance:
             s.n_hp[0] -= dmg * (TANK_SIEGE_MULT if is_tank else 1.0)
             loot = min(s.store[0], CORE_LOOT * (1.5 if is_tank else 1.0))
-            s.store[0] -= loot
             if loot > 0.0:
+                s.store[0] -= loot
+                _add_bio_delta(s, s.core[0], s.core[1], -loot)
                 _drop_meat(s, y, x, 0.5 * loot)
             s.casualties[s.core[0], s.core[1]] = 1.0
             if is_tank:
@@ -2884,11 +3069,9 @@ def _soldier_strike(s, i, y, x, c, dmg, crusade, reward, done):
             # Incubating Cerebrate eggs have a tough carapace: soldiers take many blows, Tanks crack them in ~3 shells.
             s.e_left[egg_hit] += 110.0 if is_tank else 35.0
             if s.e_left[egg_hit] > EGG_TICKS[OUTPOST] * 2.5:
-                _credit(s, s.e_brood[egg_hit], -RAID_LOSS)
-                _remove_egg(s, egg_hit)
+                _destroy_egg(s, egg_hit)
         else:
-            _credit(s, s.e_brood[egg_hit], -RAID_LOSS)
-            _remove_egg(s, egg_hit)
+            _destroy_egg(s, egg_hit)
         return True
     if best_u >= 0:
         if is_tank:
@@ -2935,10 +3118,11 @@ def _soldier_act(s, i, reward, done):
         s.c_acc[i] -= 1.0
         y, x = s.c_y[i], s.c_x[i]
         # Scan nearest drone (and nearby eggs when raiding); only active Crusades breach inside SANCTUARY.
+        sz = s.terrain.shape[0]
         target, best = -1, 99
         egg_y, egg_x, egg_d = -1, -1, 99
-        for yy in range(max(0, y - r), min(SIZE, y + r + 1)):
-            for xx in range(max(0, x - r), min(SIZE, x + r + 1)):
+        for yy in range(max(0, y - r), min(sz, y + r + 1)):
+            for xx in range(max(0, x - r), min(sz, x + r + 1)):
                 if not crusade and _near_core(s, yy, xx, SANCTUARY):
                     continue
                 o = s.occ[yy, xx]
@@ -3098,7 +3282,7 @@ def _colonies_live(s):
                 if _spawn_human(s, c, SOLDIER, cy, cx):
                     s.colonies[c, C_STORE] -= COLONY_SOLDIER_COST
                     soldiers[c] += 1
-            elif active < ACTIVE_COLONIES_CAP and s.colonies[c, C_STORE] >= exp_cost:
+            elif active < _colony_cap(s.terrain.shape[0]) and s.colonies[c, C_STORE] >= exp_cost:
                 if _found_colony(s, c):
                     s.colonies[c, C_STORE] -= exp_cost
                     s.colonies[c, C_OFFSPRING] += 1.0
@@ -3192,10 +3376,11 @@ def _critters_live(s, reward, done):
 def _flee_dir(y, x, r, kind, from_units, from_stalkers, core_y, core_x,
               terrain, occ, c_kind, blk_units, blk_hunters, flee_ty, flee_tx):
     """Single-scan flee: gather visible threats once via coarse blocks, then score all 5 moves."""
+    sz = terrain.shape[0]
     y0 = 0 if y - r < 0 else y - r
-    y1 = SIZE if y + r + 1 > SIZE else y + r + 1
+    y1 = sz if y + r + 1 > sz else y + r + 1
     x0 = 0 if x - r < 0 else x - r
-    x1 = SIZE if x + r + 1 > SIZE else x + r + 1
+    x1 = sz if x + r + 1 > sz else x + r + 1
     by0, by1 = y0 >> BLOCK_SHIFT, (y1 - 1) >> BLOCK_SHIFT
     bx0, bx1 = x0 >> BLOCK_SHIFT, (x1 - 1) >> BLOCK_SHIFT
     n_th = 0
@@ -3237,7 +3422,7 @@ def _flee_dir(y, x, r, kind, from_units, from_stalkers, core_y, core_x,
         dy, dx = (0, 0) if k == 4 else _direction(k)
         if k != 4:
             ny, nx = y + dy, x + dx
-            if ny < 0 or ny >= SIZE or nx < 0 or nx >= SIZE or terrain[ny, nx] != LAND or occ[ny, nx] != 0:
+            if ny < 0 or ny >= sz or nx < 0 or nx >= sz or terrain[ny, nx] != LAND or occ[ny, nx] != 0:
                 continue
             if kind == STALKER:
                 ady = ny - core_y
@@ -3266,9 +3451,10 @@ def _flee_dir(y, x, r, kind, from_units, from_stalkers, core_y, core_x,
 
 @njit(cache=True)
 def _move_c(i, dy, dx, kind, core_y, core_x, terrain, occ, c_y, c_x, c_dy, c_dx, blk_grazers, blk_hunters):
+    sz = terrain.shape[0]
     oy, ox = c_y[i], c_x[i]
     ny, nx = oy + dy, ox + dx
-    if ny < 0 or ny >= SIZE or nx < 0 or nx >= SIZE or terrain[ny, nx] != LAND or occ[ny, nx] != 0:
+    if ny < 0 or ny >= sz or nx < 0 or nx >= sz or terrain[ny, nx] != LAND or occ[ny, nx] != 0:
         return False
     if kind == STALKER:
         ady = ny - core_y
@@ -3330,10 +3516,11 @@ def _approach_c(i, ty, tx, kind, core_y, core_x, terrain, occ, c_y, c_x, c_dy, c
 
 @njit(cache=True)
 def _pack_count_grid(y, x, blk_units, pack_grid):
+    sz = pack_grid.shape[0]
     y0 = 0 if y - PACK_RADIUS < 0 else y - PACK_RADIUS
-    y1 = SIZE if y + PACK_RADIUS + 1 > SIZE else y + PACK_RADIUS + 1
+    y1 = sz if y + PACK_RADIUS + 1 > sz else y + PACK_RADIUS + 1
     x0 = 0 if x - PACK_RADIUS < 0 else x - PACK_RADIUS
-    x1 = SIZE if x + PACK_RADIUS + 1 > SIZE else x + PACK_RADIUS + 1
+    x1 = sz if x + PACK_RADIUS + 1 > sz else x + PACK_RADIUS + 1
     by0, by1 = y0 >> BLOCK_SHIFT, (y1 - 1) >> BLOCK_SHIFT
     bx0, bx1 = x0 >> BLOCK_SHIFT, (x1 - 1) >> BLOCK_SHIFT
     has_u = False
@@ -3357,12 +3544,13 @@ def _pack_count_grid(y, x, blk_units, pack_grid):
 def _grazer_act_fast(i, chill, core_y, core_x, terrain, food, weather0, occ,
                      c_kind, c_y, c_x, c_energy, c_speed, c_vision, c_bold, c_acc, c_dy, c_dx,
                      blk_units, blk_hunters, blk_grazers, flee_ty, flee_tx):
+    sz = terrain.shape[0]
     y, x = c_y[i], c_x[i]
     r = int(c_vision[i])
     y0 = 0 if y - r < 0 else y - r
-    y1 = SIZE if y + r + 1 > SIZE else y + r + 1
+    y1 = sz if y + r + 1 > sz else y + r + 1
     x0 = 0 if x - r < 0 else x - r
-    x1 = SIZE if x + r + 1 > SIZE else x + r + 1
+    x1 = sz if x + r + 1 > sz else x + r + 1
     by0, by1 = y0 >> BLOCK_SHIFT, (y1 - 1) >> BLOCK_SHIFT
     bx0, bx1 = x0 >> BLOCK_SHIFT, (x1 - 1) >> BLOCK_SHIFT
     has_threat = False
@@ -3434,19 +3622,19 @@ def _grazer_act_fast(i, chill, core_y, core_x, terrain, food, weather0, occ,
         for k in range(4):
             dy, dx = _direction(k)
             ny, nx = y + dy, x + dx
-            if ny < 0 or ny >= SIZE or nx < 0 or nx >= SIZE or terrain[ny, nx] != LAND or occ[ny, nx] != 0:
+            if ny < 0 or ny >= sz or nx < 0 or nx >= sz or terrain[ny, nx] != LAND or occ[ny, nx] != 0:
                 continue
             score = 0.0
             for step_k in range(1, 5):
                 yy, xx = y + dy * step_k, x + dx * step_k
-                if yy < 0 or yy >= SIZE or xx < 0 or xx >= SIZE or terrain[yy, xx] != LAND:
+                if yy < 0 or yy >= sz or xx < 0 or xx >= sz or terrain[yy, xx] != LAND:
                     break
                 score += food[yy, xx] * (1.0 - 0.15 * (step_k - 1))
             yy8, xx8 = y + dy * 8, x + dx * 8
-            if 0 <= yy8 < SIZE and 0 <= xx8 < SIZE and terrain[yy8, xx8] == LAND:
+            if 0 <= yy8 < sz and 0 <= xx8 < sz and terrain[yy8, xx8] == LAND:
                 score += 0.35 * food[yy8, xx8] + 0.45 * weather0[yy8, xx8]
             yy16, xx16 = y + dy * 16, x + dx * 16
-            if 0 <= yy16 < SIZE and 0 <= xx16 < SIZE and terrain[yy16, xx16] == LAND:
+            if 0 <= yy16 < sz and 0 <= xx16 < sz and terrain[yy16, xx16] == LAND:
                 score += 0.35 * food[yy16, xx16] + 0.45 * weather0[yy16, xx16]
             if score > best_food:
                 best, best_food = k, score
@@ -3466,12 +3654,13 @@ def _grazer_act_fast(i, chill, core_y, core_x, terrain, food, weather0, occ,
 def _settler_act_fast(i, night, core_y, core_x, terrain, food, occ, colonies,
                       c_kind, c_y, c_x, c_energy, c_speed, c_acc, c_dy, c_dx, c_home,
                       blk_units, blk_hunters, blk_grazers, flee_ty, flee_tx):
+    sz = terrain.shape[0]
     y, x, c = c_y[i], c_x[i], c_home[i]
     camp_alive = 0 <= c < MAX_COLONIES and colonies[c, C_ALIVE] > 0
     y0 = 0 if y - 3 < 0 else y - 3
-    y1 = SIZE if y + 4 > SIZE else y + 4
+    y1 = sz if y + 4 > sz else y + 4
     x0 = 0 if x - 3 < 0 else x - 3
-    x1 = SIZE if x + 4 > SIZE else x + 4
+    x1 = sz if x + 4 > sz else x + 4
     by0, by1 = y0 >> BLOCK_SHIFT, (y1 - 1) >> BLOCK_SHIFT
     bx0, bx1 = x0 >> BLOCK_SHIFT, (x1 - 1) >> BLOCK_SHIFT
     saw_drone = False
@@ -3551,9 +3740,9 @@ def _settler_act_fast(i, night, core_y, core_x, terrain, food, occ, colonies,
         return True
     best_f, ty, tx = 0.18, -1, -1
     fy0 = 0 if y - 5 < 0 else y - 5
-    fy1 = SIZE if y + 6 > SIZE else y + 6
+    fy1 = sz if y + 6 > sz else y + 6
     fx0 = 0 if x - 5 < 0 else x - 5
-    fx1 = SIZE if x + 6 > SIZE else x + 6
+    fx1 = sz if x + 6 > sz else x + 6
     for yy in range(fy0, fy1):
         ady = yy - cy
         if ady < 0:
@@ -3604,10 +3793,11 @@ def _soldier_scan_move(i, kind, night, core_y, core_x, terrain, occ, egg, coloni
     for nd in range(1, MAX_NODES):
         if n_alive[nd] and max(abs(n_y[nd] - y), abs(n_x[nd] - x)) <= 1:
             return 1, camp_alive, crusade, dmg
+    sz = terrain.shape[0]
     ay0 = 0 if y - 1 < 0 else y - 1
-    ay1 = SIZE if y + 2 > SIZE else y + 2
+    ay1 = sz if y + 2 > sz else y + 2
     ax0 = 0 if x - 1 < 0 else x - 1
-    ax1 = SIZE if x + 2 > SIZE else x + 2
+    ax1 = sz if x + 2 > sz else x + 2
     for yy in range(ay0, ay1):
         for xx in range(ax0, ax1):
             if occ[yy, xx] > 0 or egg[yy, xx] > 0:
@@ -3621,9 +3811,9 @@ def _soldier_scan_move(i, kind, night, core_y, core_x, terrain, occ, egg, coloni
         target, best = -1, 99
         egg_y, egg_x, egg_d = -1, -1, 99
         y0 = 0 if y - r < 0 else y - r
-        y1 = SIZE if y + r + 1 > SIZE else y + r + 1
+        y1 = sz if y + r + 1 > sz else y + r + 1
         x0 = 0 if x - r < 0 else x - r
-        x1 = SIZE if x + r + 1 > SIZE else x + r + 1
+        x1 = sz if x + r + 1 > sz else x + r + 1
         by0, by1 = y0 >> BLOCK_SHIFT, (y1 - 1) >> BLOCK_SHIFT
         bx0, bx1 = x0 >> BLOCK_SHIFT, (x1 - 1) >> BLOCK_SHIFT
         for by in range(by0, by1 + 1):
@@ -3709,9 +3899,9 @@ def _soldier_scan_move(i, kind, night, core_y, core_x, terrain, occ, egg, coloni
             if n_alive[nd] and max(abs(n_y[nd] - ny), abs(n_x[nd] - nx)) <= 1:
                 return 2, camp_alive, crusade, dmg
         ay0 = 0 if ny - 1 < 0 else ny - 1
-        ay1 = SIZE if ny + 2 > SIZE else ny + 2
+        ay1 = sz if ny + 2 > sz else ny + 2
         ax0 = 0 if nx - 1 < 0 else nx - 1
-        ax1 = SIZE if nx + 2 > SIZE else nx + 2
+        ax1 = sz if nx + 2 > sz else nx + 2
         for yy in range(ay0, ay1):
             for xx in range(ax0, ax1):
                 if occ[yy, xx] > 0 or egg[yy, xx] > 0:
@@ -3724,11 +3914,12 @@ def _stalker_scan_target(y, x, r, respected, core_y, core_x, occ, egg, c_kind,
                          n_alive, n_y, n_x, blk_units, blk_grazers, blk_eggs, pack_grid):
     """Returns (prey, slot, spared_y, spared_x) where spared_y >= 0 means call _thank_guards."""
     prey, slot, best = 0, 0, 1e9
+    sz = occ.shape[0]
     sp_y, sp_x = -1, -1
     y0 = 0 if y - r < 0 else y - r
-    y1 = SIZE if y + r + 1 > SIZE else y + r + 1
+    y1 = sz if y + r + 1 > sz else y + r + 1
     x0 = 0 if x - r < 0 else x - r
-    x1 = SIZE if x + r + 1 > SIZE else x + r + 1
+    x1 = sz if x + r + 1 > sz else x + r + 1
     by0, by1 = y0 >> BLOCK_SHIFT, (y1 - 1) >> BLOCK_SHIFT
     bx0, bx1 = x0 >> BLOCK_SHIFT, (x1 - 1) >> BLOCK_SHIFT
     for by in range(by0, by1 + 1):
@@ -3784,11 +3975,12 @@ def _stalker_scan_target(y, x, r, respected, core_y, core_x, occ, egg, c_kind,
 
 @njit(cache=True)
 def _guardian_find_target(y, x, r, hy, hx, occ, blk_units):
+    sz = occ.shape[0]
     target, best = -1, 99
     y0 = 0 if y - r < 0 else y - r
-    y1 = SIZE if y + r + 1 > SIZE else y + r + 1
+    y1 = sz if y + r + 1 > sz else y + r + 1
     x0 = 0 if x - r < 0 else x - r
-    x1 = SIZE if x + r + 1 > SIZE else x + r + 1
+    x1 = sz if x + r + 1 > sz else x + r + 1
     by0, by1 = y0 >> BLOCK_SHIFT, (y1 - 1) >> BLOCK_SHIFT
     bx0, bx1 = x0 >> BLOCK_SHIFT, (x1 - 1) >> BLOCK_SHIFT
     for by in range(by0, by1 + 1):
@@ -3877,11 +4069,12 @@ def _behemoth_step_fast(i, core_y, core_x, terrain, food, occ, herds,
     y, x = c_y[i], c_x[i]
     bulk = c_energy[i]
     if c_hp[i] < CRITTER_HP[BEHEMOTH] * bulk - 0.01:
+        sz = terrain.shape[0]
         n_adj, target = 0, -1
         ay0 = 0 if y - 1 < 0 else y - 1
-        ay1 = SIZE if y + 2 > SIZE else y + 2
+        ay1 = sz if y + 2 > sz else y + 2
         ax0 = 0 if x - 1 < 0 else x - 1
-        ax1 = SIZE if x + 2 > SIZE else x + 2
+        ax1 = sz if x + 2 > sz else x + 2
         for yy in range(ay0, ay1):
             for xx in range(ax0, ax1):
                 if occ[yy, xx] > 0:
@@ -4201,8 +4394,10 @@ def _land_lives(s, dt=1.0):
     c_rain_g = np.float32(3.8)
     c_03 = np.float32(0.3)
     thresh = np.float32(0.004)
-    for y in range(SIZE):
-        for x in range(SIZE):
+    sz = terrain.shape[0]
+    n_cells = sz * sz
+    for y in range(sz):
+        for x in range(sz):
             cap = fertility[y, x]
             if cap > zero and terrain[y, x] == LAND:
                 f = food[y, x]
@@ -4228,16 +4423,16 @@ def _land_lives(s, dt=1.0):
     meat_flat = meat.ravel()
     cas_flat = casualties.ravel()
     com_flat = combat.ravel()
-    for idx in range(SIZE * SIZE):
+    for idx in range(n_cells):
         mv = meat_flat[idx]
         if mv > zero:
             meat_flat[idx] = mv * meat_d
-    for idx in range(SIZE * SIZE):
+    for idx in range(n_cells):
         cv = cas_flat[idx]
         if cv > zero:
             cv *= cas_d
             cas_flat[idx] = cv if cv > thresh else zero
-    for idx in range(SIZE * SIZE):
+    for idx in range(n_cells):
         cm = com_flat[idx]
         if cm > zero:
             cm *= com_d
@@ -4246,7 +4441,8 @@ def _land_lives(s, dt=1.0):
 
 @njit(cache=True)
 def _pheromones_drift_buf(pher, buf, row_active, dt=1.0):
-    last = SIZE - 1
+    sz = pher.shape[1]
+    last = sz - 1
     spread = np.float32(PHER_SPREAD * dt)
     decay = np.float32(PHER_DECAY ** dt)
     four = np.float32(4.0)
@@ -4255,26 +4451,26 @@ def _pheromones_drift_buf(pher, buf, row_active, dt=1.0):
     for c in range(PHEROMONES):
         ch = pher[c]
         any_row = False
-        for y in range(SIZE):
+        for y in range(sz):
             active = False
-            for x in range(SIZE):
+            for x in range(sz):
                 if ch[y, x] > zero:
                     active = True
                     break
             row_active[y] = active
             if active:
                 any_row = True
-                for x in range(SIZE):
+                for x in range(sz):
                     buf[y, x] = ch[y, x]
         if not any_row:
             continue
         # Zero inactive neighbor rows that border an active row so interior reads are exact.
-        for y in range(SIZE):
+        for y in range(sz):
             if not row_active[y]:
                 if (y > 0 and row_active[y - 1]) or (y < last and row_active[y + 1]):
-                    for x in range(SIZE):
+                    for x in range(sz):
                         buf[y, x] = zero
-        for y in range(SIZE):
+        for y in range(sz):
             up = 0 if y == 0 else y - 1
             down = last if y == last else y + 1
             if not (row_active[y] or row_active[up] or row_active[down]):
@@ -4284,7 +4480,7 @@ def _pheromones_drift_buf(pher, buf, row_active, dt=1.0):
             around = buf[up, 0] + buf[down, 0] + here + buf[y, 1]
             v = here + spread * (around - four * here)
             ch[y, 0] = v * decay if v > thresh else zero
-            # interior x = 1..SIZE-2 (branch-free for SIMD)
+            # interior x = 1..sz-2 (branch-free for SIMD)
             for x in range(1, last):
                 here = buf[y, x]
                 around = buf[up, x] + buf[down, x] + buf[y, x - 1] + buf[y, x + 1]
@@ -4299,16 +4495,18 @@ def _pheromones_drift_buf(pher, buf, row_active, dt=1.0):
 
 @njit(cache=True)
 def _pheromones_drift(s, dt=1.0):
-    buf = np.empty((SIZE, SIZE), np.float32)
-    row_active = np.empty(SIZE, np.bool_)
+    sz = s.terrain.shape[0]
+    buf = np.empty((sz, sz), np.float32)
+    row_active = np.empty(sz, np.bool_)
     _pheromones_drift_buf(s.pher, buf, row_active, dt)
 
 
 @njit(cache=True)
 def _arrivals(s):
+    sz = s.terrain.shape[0]
     pop = s.u_alive.sum()
     # The spore bank: the hive can crash hard to a tiny remnant, but never freeze at zero.
-    if pop + s.e_alive.sum() < SPORE_FLOOR and s.clock[TICK] % SPORE_INTERVAL == 0:
+    if pop + s.e_alive.sum() < _spore_floor(sz) and s.clock[TICK] % SPORE_INTERVAL == 0:
         for _try in range(60):
             y = s.core[0] + np.random.randint(-SPORE_RADIUS, SPORE_RADIUS + 1)
             x = s.core[1] + np.random.randint(-SPORE_RADIUS, SPORE_RADIUS + 1)
@@ -4317,7 +4515,7 @@ def _arrivals(s):
                 sh = 0.20 + 0.30 * np.random.random()
                 h = 0.20 + 0.30 * np.random.random()
                 si = 0.20 + 0.30 * np.random.random()
-                if _add_egg(s, WORKER, y, x, SPORE_TICKS, 0, 0, b, sh, h, si, owner=0):
+                if _add_egg(s, WORKER, y, x, SPORE_TICKS, 0, 0, b, sh, h, si, owner=0, mass=0.0):
                     s.counters[SPORES] += 1
                 break
 
@@ -4335,41 +4533,42 @@ def _arrivals(s):
                 sh = 0.20 + 0.50 * np.random.random()
                 h = 0.20 + 0.30 * np.random.random()
                 si = 0.15 + 0.35 * np.random.random()
-                _add_egg(s, FIGHTER, y, x, SPORE_TICKS, 0, 0, b, sh, h, si, owner=0)
+                _add_egg(s, FIGHTER, y, x, SPORE_TICKS, 0, 0, b, sh, h, si, owner=0, mass=0.0)
 
-    if pop >= OUTPOST_HIVE_SIZE:
+    if pop >= _outpost_hive_size(sz):
         s.clock[OUTPOSTS_ON] = 1
     if s.clock[GUARDIANS_ON] == 0 and s.counters[KILLED_STALKERS] >= GUARDIANS_AFTER and pressure(s) > 0:
         s.clock[GUARDIANS_ON] = 1
-        for i in range(GUARDED_BLOOMS):
+        g_cnt = min(GUARDED_BLOOMS, s.blooms.shape[0])
+        for i in range(g_cnt):
             _settle_guardian(s, i)
 
     if s.clock[STALKERS_ON] == 0:
         s.clock[STABLE] = s.clock[STABLE] + 1 if (
-            pop >= STALKER_HIVE_SIZE and s.counters[DELIVERIES] >= STALKER_DELIVERIES) else 0
+            pop >= _stalker_hive_size(sz) and s.counters[DELIVERIES] >= _stalker_deliveries(sz)) else 0
         if s.clock[STABLE] >= STALKER_PATIENCE:
             s.clock[STALKERS_ON] = 1
-            immigrate(s, STALKER, 5)
+            immigrate(s, STALKER, max(2, (5 * sz + 128) // 256))
 
     s.clock[NO_GRAZERS] = 0 if count_critters(s, GRAZER) else s.clock[NO_GRAZERS] + 1
     if s.clock[NO_GRAZERS] > RETURN_TICKS:
-        immigrate(s, GRAZER, 12)
+        immigrate(s, GRAZER, max(4, (12 * sz + 128) // 256))
     if s.clock[STALKERS_ON]:
         s.clock[NO_STALKERS] = 0 if count_critters(s, STALKER) else s.clock[NO_STALKERS] + 1
         if s.clock[NO_STALKERS] > RETURN_TICKS:
-            immigrate(s, STALKER, 4)
+            immigrate(s, STALKER, max(2, (4 * sz + 128) // 256))
 
     if s.clock[COLONIES_ON] == 0:
         s.clock[NO_COLONIES] = s.clock[NO_COLONIES] + 1 if (
-            pop >= COLONY_HIVE_SIZE and s.counters[DELIVERIES] >= COLONY_DELIVERIES) else 0
+            pop >= _colony_hive_size(sz) and s.counters[DELIVERIES] >= _colony_deliveries(sz)) else 0
         if s.clock[NO_COLONIES] >= COLONY_PATIENCE:
             s.clock[COLONIES_ON] = 1
             s.clock[NO_COLONIES] = 0
-            for _ in range(2):
+            for _ in range(min(2, _colony_cap(sz))):
                 _found_colony(s)
     else:
         camps = count_critters(s, CAMP)
-        s.clock[NO_COLONIES] = 0 if camps >= COLONY_MIN_ACTIVE else s.clock[NO_COLONIES] + 1
+        s.clock[NO_COLONIES] = 0 if camps >= _colony_min_active(sz) else s.clock[NO_COLONIES] + 1
         wait_ticks = COLONY_RETURN_TICKS if camps == 0 else COLONY_INFLUX_TICKS
         if s.clock[NO_COLONIES] > wait_ticks:
             s.clock[NO_COLONIES] = 0
@@ -4478,11 +4677,7 @@ def _units_act_cached(s, cache, actions, signals, reward, n_units):
     u_move_cost = cache.u_move_cost
     order = cache.alive_order
 
-    start_n, end_n = NUDGE_FADES
-    nudge_val = min(1.0, max(0.0, (end_n - s.clock[TICK]) / (end_n - start_n)))
-    homeward_rate = REWARD_HOMEWARD + NUDGE_HOMEWARD * nudge_val
-    gather_rate = REWARD_GATHER + NUDGE_GATHER * nudge_val
-
+    sz = terrain.shape[0]
     for idx in range(n_units):
         i = order[idx]
         if not u_alive[i]:
@@ -4513,21 +4708,18 @@ def _units_act_cached(s, cache, actions, signals, reward, n_units):
                 more = min(store[0] - sfloor, BITE - take, (room - gain) / STORE_ENERGY)
                 if more > 0.0:
                     store[0] -= more
+                    _add_bio_delta(s, y, x, -more)
                     gain += more * STORE_ENERGY
             u_energy[i] += gain
-            reward[i] += REWARD_FOOD * gain
 
         elif action <= RIGHT:
             cost += float(u_move_cost[i])
             dy, dx = _direction(action - 1)
             ny, nx = y + dy, x + dx
-            if 0 <= ny < SIZE and 0 <= nx < SIZE and terrain[ny, nx] == LAND and occ[ny, nx] == 0:
+            if 0 <= ny < sz and 0 <= nx < sz and terrain[ny, nx] == LAND and occ[ny, nx] == 0:
                 up = float(elevation[ny, nx] - elevation[y, x])
                 if up > 0.0:
                     cost += UPHILL_COST * up
-                if u_cargo[i] > 0.0:
-                    closer = float(node_dist[y, x] - node_dist[ny, nx])
-                    reward[i] += homeward_rate * u_cargo[i] * closer
                 occ[y, x] = 0
                 y, x = ny, nx
                 occ[y, x] = i + 1
@@ -4537,9 +4729,9 @@ def _units_act_cached(s, cache, actions, signals, reward, n_units):
             cost += ATTACK_COST
             target, weakest = -1, 99.0
             ay0 = 0 if y - 1 < 0 else y - 1
-            ay1 = SIZE if y + 2 > SIZE else y + 2
+            ay1 = sz if y + 2 > sz else y + 2
             ax0 = 0 if x - 1 < 0 else x - 1
-            ax1 = SIZE if x + 2 > SIZE else x + 2
+            ax1 = sz if x + 2 > sz else x + 2
             for yy in range(ay0, ay1):
                 for xx in range(ax0, ax1):
                     j = -occ[yy, xx] - 1
@@ -4555,18 +4747,7 @@ def _units_act_cached(s, cache, actions, signals, reward, n_units):
                 damage = min(raw_dmg, float(c_hp[target]))
                 c_hp[target] -= damage
                 killed = c_hp[target] <= 1e-6
-                bulk = float(c_energy[target]) if prey == BEHEMOTH else 1.0
-                reward[i] += REWARD_DAMAGE * damage + (REWARD_KILL[prey] * bulk if killed else 0.0)
                 combat[ty, tx] = min(1.0, combat[ty, tx] + (1.0 if killed else 0.5))
-                if u_age[i] <= JUDGE_TICKS:
-                    br = u_brood[i]
-                    if br > 0:
-                        ledger[br, 0] += KILL_VALUE[prey] * damage / CRITTER_HP[prey]
-                owner = u_owner[i]
-                if owner > 0 and n_alive[owner] and n_age[owner] <= OUTPOST_JUDGE_TICKS:
-                    nbr = n_brood[owner]
-                    if nbr > 0:
-                        ledger[nbr, 0] += OUTPOST_COMBAT_SHARE * KILL_VALUE[prey] * damage / CRITTER_HP[prey]
                 if prey == SETTLER or prey == SOLDIER or prey == CAMP or prey == TANK:
                     c = c_home[target]
                     if 0 <= c < MAX_COLONIES and colonies[c, 0] > 0:
@@ -4602,7 +4783,6 @@ def _units_act_cached(s, cache, actions, signals, reward, n_units):
                 take *= PLANT_VALUE
                 gathered[0] += take
             u_cargo[i] += take
-            reward[i] += gather_rate * take
 
         if u_cargo[i] > 0.0 and at_nest[y, x]:
             nd = int(node_id[y, x])
@@ -4615,15 +4795,7 @@ def _units_act_cached(s, cache, actions, signals, reward, n_units):
             counters[DELIVERIES] += 1
             u_cargo[i] = 0.0
             store[0] = min(STORE_CAP, store[0] + load)
-            reward[i] += REWARD_DELIVER * load
-            if u_age[i] <= JUDGE_TICKS:
-                br = u_brood[i]
-                if br > 0:
-                    ledger[br, 0] += load
-            if nd > 0 and n_age[nd] <= OUTPOST_JUDGE_TICKS:
-                nbr = n_brood[nd]
-                if nbr > 0:
-                    ledger[nbr, 0] += OUTPOST_SHARE * load
+            _add_bio_delta(s, y, x, load)
 
         if signal > 0:
             cost += SIGNAL_COST
@@ -4700,10 +4872,9 @@ def step_cached(s, cache, actions, signals, reward, done):
         elif u_age[i] >= u_max_age[i]:
             _kill_unit(s, i, reward, done, AGED_OUT)
 
-    _share_rewards_buf(s.u_y, s.u_x, acted, reward, cache.reward_sum, cache.reward_cnt)
     _brood_lives(s, acted)
     _outposts_live(s)
-    # Alternate full-grid plant/pheromone scans at 2x step rate to keep 256x256 CPU fast.
+    # Alternate full-grid plant/pheromone scans at 2x step rate to keep CPU fast.
     if (s.clock[TICK] & 1) == 0:
         _land_lives(s, 2.0)
     else:
@@ -4744,10 +4915,9 @@ def step(s, actions, signals, reward, done):
         elif s.u_age[i] >= s.u_max_age[i]:
             _kill_unit(s, i, reward, done, AGED_OUT)
 
-    _share_rewards(s, acted, reward)
     _brood_lives(s, acted)
     _outposts_live(s)
-    # Alternate full-grid plant/pheromone scans at 2x step rate to keep 256x256 CPU fast.
+    # Alternate full-grid plant/pheromone scans at 2x step rate to keep CPU fast.
     if (s.clock[TICK] & 1) == 0:
         _land_lives(s, 2.0)
     else:
@@ -4774,9 +4944,10 @@ def _within_reach(s, i):
     eat = s.u_energy[i] < trait_max_energy(kind, haul) - 0.02 and (
         ground > 0.01 or (s.store[0] > snack_floor(s, i) + 0.01 and _at_nest(s, y, x)))
     gather = kind == WORKER and s.u_cargo[i] < trait_cargo(kind, haul) - 0.01 and max(s.food[y, x], s.meat[y, x]) > 0.01
+    sz = s.terrain.shape[0]
     attack = False
-    for yy in range(max(0, y - 1), min(SIZE, y + 2)):
-        for xx in range(max(0, x - 1), min(SIZE, x + 2)):
+    for yy in range(max(0, y - 1), min(sz, y + 2)):
+        for xx in range(max(0, x - 1), min(sz, x + 2)):
             attack |= s.occ[yy, xx] < 0
     return eat, attack, gather
 
@@ -4932,32 +5103,33 @@ def _survey_stamp_entities(s, maps, record_sparse, prev_y, prev_x, prev_n):
 @njit(cache=True)
 def _survey_dense_planes(terrain, elevation, food, meat, pher, casualties, combat, maps):
     """Write the dynamic dense planes one channel at a time for sequential L1/L2 cache locality."""
+    sz = terrain.shape[0]
     m0 = maps[0]
-    for y in range(SIZE):
+    for y in range(sz):
         py = y + VIEW
-        for x in range(SIZE):
+        for x in range(sz):
             m0[py, x + VIEW] = 0 if terrain[y, x] == LAND else 255
     me = maps[ELEVATION_CHANNEL]
     f255 = np.float32(255.0)
     one = np.float32(1.0)
     zero = np.float32(0.0)
-    for y in range(SIZE):
+    for y in range(sz):
         py = y + VIEW
-        for x in range(SIZE):
+        for x in range(sz):
             v = elevation[y, x]
             me[py, x + VIEW] = np.uint8(0) if v <= zero else (np.uint8(255) if v >= one else np.uint8(v * f255))
     m1 = maps[1]
-    for y in range(SIZE):
+    for y in range(sz):
         py = y + VIEW
-        for x in range(SIZE):
+        for x in range(sz):
             v = food[y, x]
             m1[py, x + VIEW] = np.uint8(255) if v >= one else np.uint8(v * f255)
     m2 = maps[2]
     inv3 = np.float32(255.0 / 3.0)
     three = np.float32(3.0)
-    for y in range(SIZE):
+    for y in range(sz):
         py = y + VIEW
-        for x in range(SIZE):
+        for x in range(sz):
             v = meat[y, x]
             if v <= zero:
                 if m2[py, x + VIEW] != 0:
@@ -4969,9 +5141,9 @@ def _survey_dense_planes(terrain, elevation, food, meat, pher, casualties, comba
     for c in range(PHEROMONES):
         mc = maps[9 + c]
         pc = pher[c]
-        for y in range(SIZE):
+        for y in range(sz):
             py = y + VIEW
-            for x in range(SIZE):
+            for x in range(sz):
                 v = pc[y, x]
                 if v <= zero:
                     if mc[py, x + VIEW] != 0:
@@ -4982,9 +5154,9 @@ def _survey_dense_planes(terrain, elevation, food, meat, pher, casualties, comba
                     mc[py, x + VIEW] = np.uint8(v * f255)
     m_cas = maps[CASUALTY_CHANNEL]
     thresh = np.float32(0.004)
-    for y in range(SIZE):
+    for y in range(sz):
         py = y + VIEW
-        for x in range(SIZE):
+        for x in range(sz):
             v = casualties[y, x]
             if v <= thresh:
                 if m_cas[py, x + VIEW] != 0:
@@ -4994,9 +5166,9 @@ def _survey_dense_planes(terrain, elevation, food, meat, pher, casualties, comba
             else:
                 m_cas[py, x + VIEW] = np.uint8(v * f255)
     m_com = maps[COMBAT_CHANNEL]
-    for y in range(SIZE):
+    for y in range(sz):
         py = y + VIEW
-        for x in range(SIZE):
+        for x in range(sz):
             v = combat[y, x]
             if v <= thresh:
                 if m_com[py, x + VIEW] != 0:
@@ -5101,14 +5273,16 @@ def feel_cached(s, cache, stats):
     u_max_e = cache.u_max_energy
     u_max_cargo = cache.u_max_cargo
 
+    sz = terrain.shape[0]
     pop = float(u_alive.sum()) / MAX_UNITS
     angle = 2.0 * np.pi * s.clock[TICK] / YEAR
     sin_a = np.sin(angle)
     cos_a = np.cos(angle)
     store_frac = store0 / STORE_CAP
-    last = SIZE - 1
-    inv_aura_span = 1.0 / max(1.0, float(CEREBRATE_RADIUS) - float(CEREBRATE_RADIUS - 8))
-    outer_aura = float(CEREBRATE_RADIUS)
+    last = sz - 1
+    cer_r = float(_cerebrate_radius(sz))
+    inv_aura_span = 1.0 / max(1.0, cer_r - (cer_r - 8.0))
+    outer_aura = cer_r
 
     for i in range(MAX_UNITS):
         if not u_alive[i]:
@@ -5180,9 +5354,9 @@ def feel_cached(s, cache, stats):
 
         allies, fighters = 0, 0
         py0 = 0 if y - PACK_RADIUS < 0 else y - PACK_RADIUS
-        py1 = SIZE if y + PACK_RADIUS + 1 > SIZE else y + PACK_RADIUS + 1
+        py1 = sz if y + PACK_RADIUS + 1 > sz else y + PACK_RADIUS + 1
         px0 = 0 if x - PACK_RADIUS < 0 else x - PACK_RADIUS
-        px1 = SIZE if x + PACK_RADIUS + 1 > SIZE else x + PACK_RADIUS + 1
+        px1 = sz if x + PACK_RADIUS + 1 > sz else x + PACK_RADIUS + 1
         for yy in range(py0, py1):
             for xx in range(px0, px1):
                 o = occ[yy, xx]
@@ -5206,9 +5380,9 @@ def feel_cached(s, cache, stats):
                       and (f_here > 0.01 or m_here > 0.01))
         can_attack = False
         ay0 = 0 if y == 0 else y - 1
-        ay1 = SIZE if y == last else y + 2
+        ay1 = sz if y == last else y + 2
         ax0 = 0 if x == 0 else x - 1
-        ax1 = SIZE if x == last else x + 2
+        ax1 = sz if x == last else x + 2
         for yy in range(ay0, ay1):
             for xx in range(ax0, ax1):
                 if occ[yy, xx] < 0:
@@ -5277,14 +5451,16 @@ def feel(s, stats):
             nx_a[n_cnt] = n_x[nd]
             n_cnt += 1
 
+    sz = terrain.shape[0]
     pop = float(u_alive.sum()) / MAX_UNITS
     angle = 2.0 * np.pi * s.clock[TICK] / YEAR
     sin_a = np.sin(angle)
     cos_a = np.cos(angle)
     store_frac = store0 / STORE_CAP
-    last = SIZE - 1
-    inv_aura_span = 1.0 / max(1.0, float(CEREBRATE_RADIUS) - float(CEREBRATE_RADIUS - 8))
-    outer_aura = float(CEREBRATE_RADIUS)
+    last = sz - 1
+    cer_r = float(_cerebrate_radius(sz))
+    inv_aura_span = 1.0 / max(1.0, cer_r - (cer_r - 8.0))
+    outer_aura = cer_r
 
     for i in range(MAX_UNITS):
         if not u_alive[i]:
@@ -5370,9 +5546,9 @@ def feel(s, stats):
 
         allies, fighters = 0, 0
         py0 = 0 if y - PACK_RADIUS < 0 else y - PACK_RADIUS
-        py1 = SIZE if y + PACK_RADIUS + 1 > SIZE else y + PACK_RADIUS + 1
+        py1 = sz if y + PACK_RADIUS + 1 > sz else y + PACK_RADIUS + 1
         px0 = 0 if x - PACK_RADIUS < 0 else x - PACK_RADIUS
-        px1 = SIZE if x + PACK_RADIUS + 1 > SIZE else x + PACK_RADIUS + 1
+        px1 = sz if x + PACK_RADIUS + 1 > sz else x + PACK_RADIUS + 1
         for yy in range(py0, py1):
             for xx in range(px0, px1):
                 o = occ[yy, xx]
@@ -5397,9 +5573,9 @@ def feel(s, stats):
                       and (f_here > 0.01 or m_here > 0.01))
         can_attack = False
         ay0 = 0 if y == 0 else y - 1
-        ay1 = SIZE if y == last else y + 2
+        ay1 = sz if y == last else y + 2
         ax0 = 0 if x == 0 else x - 1
-        ax1 = SIZE if x == last else x + 2
+        ax1 = sz if x == last else x + 2
         for yy in range(ay0, ay1):
             for xx in range(ax0, ax1):
                 if occ[yy, xx] < 0:
@@ -5446,8 +5622,9 @@ def _on_node(s, y, x):
 @njit(cache=True)
 def paint(s, y, x, radius, what):
     """what: 0 food, 1 wall, 2 water, 3 clear to land."""
-    for yy in range(max(0, y - radius), min(SIZE, y + radius + 1)):
-        for xx in range(max(0, x - radius), min(SIZE, x + radius + 1)):
+    sz = s.terrain.shape[0]
+    for yy in range(max(0, y - radius), min(sz, y + radius + 1)):
+        for xx in range(max(0, x - radius), min(sz, x + radius + 1)):
             if (yy - y) ** 2 + (xx - x) ** 2 > radius * radius:
                 continue
             if what == 0:
@@ -5466,11 +5643,12 @@ def paint(s, y, x, radius, what):
 @njit(cache=True)
 def smite(s, y, x, radius, reward, done):
     """Lightning. Units hit here are marked dead for the learner by the caller."""
+    sz = s.terrain.shape[0]
     s.events[0, 0] = 0
-    for yy in range(max(0, y - radius), min(SIZE, y + radius + 1)):
-        for xx in range(max(0, x - radius), min(SIZE, x + radius + 1)):
+    for yy in range(max(0, y - radius), min(sz, y + radius + 1)):
+        for xx in range(max(0, x - radius), min(sz, x + radius + 1)):
             if s.egg[yy, xx] > 0:
-                _remove_egg(s, s.egg[yy, xx] - 1)
+                _destroy_egg(s, s.egg[yy, xx] - 1)
             for n in range(1, MAX_NODES):
                 if s.n_alive[n] and s.n_y[n] == yy and s.n_x[n] == xx:
                     _lose_outpost(s, n)
@@ -5487,10 +5665,10 @@ def make_sparring(s, fighters):
     s.drill[0] = fighters
     for i in np.flatnonzero(s.c_kind == BEHEMOTH):
         s.occ[s.c_y[i], s.c_x[i]] = s.c_kind[i] = 0
-    for h in range(HERDS):
+    for h in range(s.herds.shape[0]):
         _found_herd(s, h)
     s.clock[STALKERS_ON] = s.clock[GUARDIANS_ON] = s.clock[COLONIES_ON] = 1
-    immigrate(s, STALKER, 6)
+    immigrate(s, STALKER, max(2, (6 * s.terrain.shape[0] + 128) // 256))
     _found_colony(s)
 
 

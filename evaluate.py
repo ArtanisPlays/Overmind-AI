@@ -38,18 +38,12 @@ def _step_island(seed, world, cache, actions, signals, reward, done):
 
 
 class Trial(Hive):
-    def __init__(self, path, islands, seed, device=None):
+    def __init__(self, path, islands, seed, device=None, map_size=w.SIZE):
         self.islands = tuple(islands)
-        super().__init__(seed, device=device, size=save_size(path), islands=self.islands)
+        super().__init__(seed, device=device, size=save_size(path), islands=self.islands,
+                         map_size=map_size, episode_ticks=0)
         data = read_checkpoint(path, "cpu")
         self.brain.load_state_dict(data["brain"])
-        # Transfer learned forecasts even when the number of worlds changes.
-        # The old maps, recurrent states and Seer history belong to training.
-        if "seer" in data:
-            self.seer.net.load_state_dict({
-                key.removeprefix("net."): value for key, value in data["seer"].items()
-                if key.startswith("net.")
-            })
         self.set_learning(False)
         self.genomes = [[], []]
         self.squad_ticks = np.zeros((len(self.worlds), 2 * w.STRAINS), np.int64)
