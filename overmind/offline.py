@@ -148,6 +148,75 @@ class _RecordingHive(b.Hive):
         self._last_rec_lay = None
         self._last_executed_raw = None
 
+    def _live_indices(self):
+        return [k for k in range(self._active_worlds()) if int(self.worlds[k].clock[w.DEFEATED]) == 0]
+
+    def _feel(self):
+        for k in self._live_indices():
+            w.feel_cached(self.worlds[k], self.caches[k], self.stats[k])
+
+    def _survey(self):
+        n = self._active_worlds()
+        live = self._live_indices()
+        if len(live) == 1:
+            k = live[0]
+            w.survey_cached(self.worlds[k], self.caches[k], self.maps[k])
+        elif len(live) > 1:
+            list(self.pool.map(
+                w.survey_cached,
+                [self.worlds[k] for k in live],
+                [self.caches[k] for k in live],
+                [self.maps[k] for k in live],
+            ))
+        if self._maps_buf is not None:
+            return self._maps_buf[:n].to(self.device, non_blocking=True)
+        return torch.from_numpy(self.maps[:n]).to(self.device)
+
+    def _step(self):
+        live = self._live_indices()
+        if len(live) == 1:
+            k = live[0]
+            w.step_cached(self.worlds[k], self.caches[k], self.all_actions[k], self.all_signals[k],
+                          self.reward[k], self.done[k])
+        elif len(live) > 1:
+            list(self.pool.map(
+                w.step_cached,
+                [self.worlds[k] for k in live],
+                [self.caches[k] for k in live],
+                [self.all_actions[k] for k in live],
+                [self.all_signals[k] for k in live],
+                [self.reward[k] for k in live],
+                [self.done[k] for k in live],
+            ))
+
+    @torch.no_grad()
+    def tick(self):
+        live = self._live_indices()
+        if not live:
+            self.since_thought = (self.since_thought + 1) % b.THOUGHT_EVERY
+            return
+        n = self._active_worlds()
+        if self.since_thought >= b.THOUGHT_EVERY:
+            for k in live:
+                s = self.worlds[k]
+                s.bio_delta[:] = 0.0
+                s.bio_acquired[:] = 0.0
+            self._think(self._survey())
+            self.since_thought = 0
+        self.since_thought += 1
+        self._feel()
+        self._sync_cpu_inference(n)
+        for wi in live:
+            s = self.worlds[wi]
+            self.crowd[wi] += b._drone_act_cpu(
+                wi, s.u_alive, s.u_y, s.u_x, self.stats,
+                self._cpu_macro_hwc, self._cpu_cereb_hwc, self._cpu_has_cereb,
+                *self._cpu_reflex, self.all_actions, self.all_signals,
+            )
+        self._step()
+        self.crowd_ticks += 1
+        self.info["tick"] = int(self.worlds[0].clock[w.TICK])
+
     def _lay(self, laying, seen):
         self._last_rec_lay = None
         n = len(seen)
@@ -167,8 +236,10 @@ class _RecordingHive(b.Hive):
             laying[4][rows_n, :, f_slot],
         ), dim=2)
         costs = self._designed_costs(sel_mu)
+        empty_opt = np.zeros((w.N_BROODS, n_reg, n_reg), dtype=np.bool_)
         options = np.stack([
             w.lay_options_for_cached(worlds[k], self.caches[k], seen[k], b.REGION, costs[k])
+            if int(worlds[k].clock[w.DEFEATED]) == 0 else empty_opt
             for k in range(n)
         ])
         now = np.array([s.clock[w.TICK] for s in worlds])
@@ -520,20 +591,35 @@ class ReplayArchive:
             usable = max(1, t_len - self.tail_guard)
             v_pred = torch.zeros((t_len, n_w), dtype=torch.float32)
             # Smaller maps fit more worlds per pass cleanly within VRAM.
-            step_w = 32 if n_reg <= 4 else (8 if n_reg <= 8 else 2)
-            for w0 in range(0, n_w, step_w):
-                w1 = min(n_w, w0 + step_w)
-                bw = w1 - w0
+            step_w = 64 if n_reg <= 4 else (8 if n_reg <= 8 else 2)
+            v_ep = d.get("valid_ep")
+            if v_ep is not None:
+                # Group worlds by survival length so early-defeat batches stop early (exact, 2-4x faster).
+                w_lens = torch.tensor([
+                    int(v_ep[:, wi].nonzero()[-1].item()) + 1 if bool(v_ep[:, wi].any()) else 0
+                    for wi in range(n_w)
+                ], dtype=torch.long)
+                w_order = torch.argsort(w_lens).tolist()
+            else:
+                w_lens = torch.full((n_w,), t_len, dtype=torch.long)
+                w_order = list(range(n_w))
+            for i0 in range(0, n_w, step_w):
+                idx_w = w_order[i0:i0 + step_w]
+                t_stop = int(max(int(w_lens[wi].item()) for wi in idx_w))
+                if t_stop <= 0:
+                    continue
+                bw = len(idx_w)
+                idx_t = torch.tensor(idx_w, dtype=torch.long)
                 rec = torch.zeros((bw, n_tok, recall_size), device=device)
                 kv = None
-                for t0 in range(0, t_len, chunk_len):
-                    t1 = min(t_len, t0 + chunk_len)
-                    near = d["near"][t0:t1, w0:w1].to(device, non_blocking=True).float()
-                    glob = d["globals"][t0:t1, w0:w1].to(device, non_blocking=True).float()
+                for t0 in range(0, t_stop, chunk_len):
+                    t1 = min(t_stop, t0 + chunk_len)
+                    near = d["near"][t0:t1, idx_t].to(device, non_blocking=True).float()
+                    glob = d["globals"][t0:t1, idx_t].to(device, non_blocking=True).float()
                     views = reconstruct_views(near, glob)
                     with torch.autocast(device.type, torch.bfloat16, enabled=device.type == "cuda"):
                         _, lay, rec, kv = overmind(views, rec, kv_cache=kv, return_kv=True)
-                    v_pred[t0:t1, w0:w1] = lay[2].float().view(t1 - t0, bw).cpu()
+                    v_pred[t0:t1, idx_t] = lay[2].float().view(t1 - t0, bw).cpu()
                     rec = rec.float()
                     if kv is not None:
                         kv = kv.float()
