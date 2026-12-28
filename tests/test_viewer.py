@@ -21,7 +21,8 @@ def viewer(monkeypatch, tmp_path):
 
 
 def test_wipeout_before_first_thought_and_recovery():
-    hive = Hive(1, dreams=0)
+    """Sandbox mode (episode_ticks=0) recovers cleanly via emergency spores even if smitten before thought 1."""
+    hive = Hive(1, dreams=0, episode_ticks=0)
     hive.smite(64, 64, w.SIZE)
     for _ in range(3):
         hive.tick()

@@ -9,7 +9,7 @@ from numba import njit
 import torch
 
 from overmind import world as w
-from overmind.brain import Hive, read_checkpoint, save_size
+from overmind.brain import EPISODE_TICKS, Hive, read_checkpoint, save_size, swarm_biomass
 
 
 ISLANDS = (*range(1500, 1505), *range(2500, 2505))
@@ -38,11 +38,13 @@ def _step_island(seed, world, cache, actions, signals, reward, done):
 
 
 class Trial(Hive):
-    def __init__(self, path, islands, seed, device=None, map_size=w.SIZE):
+    def __init__(self, path, islands, seed, device=None, map_size=None, episode_ticks=EPISODE_TICKS):
         self.islands = tuple(islands)
-        super().__init__(seed, device=device, size=save_size(path), islands=self.islands,
-                         map_size=map_size, episode_ticks=0)
         data = read_checkpoint(path, "cpu")
+        if map_size is None:
+            map_size = int(data.get("map_size", w.SIZE))
+        super().__init__(seed, device=device, size=save_size(path), islands=self.islands,
+                         map_size=map_size, episode_ticks=episode_ticks)
         self.brain.load_state_dict(data["brain"])
         self.set_learning(False)
         self.genomes = [[], []]
@@ -89,14 +91,16 @@ class Trial(Hive):
         counters = self.worlds[k].counters
         before = counters[w.LAID_WORKERS + kind]
         store = float(self.worlds[k].store[0])
-        super()._place(k, kind, ry, rx, seen, strain, traits)
+        laid = super()._place(k, kind, ry, rx, seen, strain, traits)
         self.egg_spend[k] += store - self.worlds[k].store[0]
         if kind != w.OUTPOST:
             self.genomes[kind].extend([traits] * (counters[w.LAID_WORKERS + kind] - before))
+        return laid
 
 
-def evaluate(path, ticks=w.YEAR, islands=ISLANDS, seed=7, device=None, *, reveal=False):
-    trial = Trial(path, islands, seed, device)
+def evaluate(path, ticks=w.YEAR, islands=ISLANDS, seed=7, device=None, *,
+             reveal=False, map_size=None, episode_ticks=EPISODE_TICKS):
+    trial = Trial(path, islands, seed, device, map_size=map_size, episode_ticks=episode_ticks)
     population = np.zeros(len(trial.worlds))
     saturation_96 = None
     try:
@@ -118,7 +122,10 @@ def evaluate(path, ticks=w.YEAR, islands=ISLANDS, seed=7, device=None, *, reveal
                                  designed_ticks=int(trial.designed_ticks[k, i]),
                                  starved=int(losses[0]), hunted=int(losses[1]), aged_out=int(losses[2]))
         results.append(dict(island=island, population=float(population[k] / ticks),
-                            below_worker_cost=float(trial.below_cost[k] / trial.thought_count),
+                            acquired_biomass=float(s.total_acquired[0]),
+                            net_biomass=float(swarm_biomass(s) * 100.0),
+                            defeated=bool(s.clock[w.DEFEATED] != 0),
+                            below_worker_cost=float(trial.below_cost[k] / max(1, trial.thought_count)),
                             egg_spend=float(trial.egg_spend[k]), gathered=float(s.gathered.sum()),
                             meat=float(s.gathered[1]), delivered=float(s.delivered[0]),
                             feral_ticks=int(trial.feral_ticks[k]), squads=squads,
@@ -126,12 +133,16 @@ def evaluate(path, ticks=w.YEAR, islands=ISLANDS, seed=7, device=None, *, reveal
     # The last third of PyTorch's GRU recurrent weights drives the candidate state.
     candidate = trial.brain.overmind.recall.weight_hh_l0.detach().chunk(3)[2]
     return {
-        "checkpoint": str(path), "size": trial.size, "ticks": ticks, "seed": seed,
+        "checkpoint": str(path), "size": trial.size, "map_size": trial.map_size,
+        "episode_ticks": trial.episode_ticks, "ticks": ticks, "seed": seed,
         "reveal_at_start": reveal,
         "candidate_spectral_radius": torch.linalg.eigvals(candidate.cpu().double()).abs().max().item(),
         "regional_saturation_96": saturation_96,
         "regional_saturation_final": trial.regional_saturation(),
         "mean_population": float(population.mean() / ticks),
+        "mean_acquired_biomass": float(np.mean([r["acquired_biomass"] for r in results])),
+        "mean_net_biomass": float(np.mean([r["net_biomass"] for r in results])),
+        "defeat_rate": float(np.mean([r["defeated"] for r in results])),
         "egg_traits": {name: np.mean(eggs, axis=0).tolist() if eggs else None
                        for name, eggs in zip(w.BROOD_NAMES, trial.genomes)},
         "egg_trait_std": {name: np.std(eggs, axis=0).tolist() if eggs else None
@@ -146,11 +157,15 @@ if __name__ == "__main__":
     parser.add_argument("--ticks", type=int, default=w.YEAR)
     parser.add_argument("--seed", type=int, default=7)
     parser.add_argument("--islands", type=int, nargs="+", default=ISLANDS)
+    parser.add_argument("--map-size", type=int, default=None, choices=(64, 96, 128, 160, 192, 256))
+    parser.add_argument("--episode-ticks", type=int, default=EPISODE_TICKS)
     parser.add_argument("--reveal-at-start", action="store_true",
                         help="Diagnostic only: give the hive a one-time map preview before tick 1")
     args = parser.parse_args()
     if args.ticks < 1:
         parser.error("--ticks must be positive")
     for checkpoint in args.checkpoints:
-        result = evaluate(checkpoint, args.ticks, args.islands, args.seed, reveal=args.reveal_at_start)
+        result = evaluate(checkpoint, args.ticks, args.islands, args.seed,
+                          reveal=args.reveal_at_start, map_size=args.map_size,
+                          episode_ticks=args.episode_ticks)
         print(json.dumps(result), flush=True)

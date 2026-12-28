@@ -289,8 +289,13 @@ STALKER_DELIVERIES = 250  # ...has learned to feed itself...
 STALKER_PATIENCE = 1000  # ...for this many ticks
 RETURN_TICKS = 2500  # an extinct species wanders back in after this long
 
+CARGO_EAT_THRESHOLD = 0.25  # critical hunger fraction below which a worker may eat its own cargo
+CAMP_CHIP_LOOT = 0.45  # max meat spilled per nonlethal camp hit (strictly bounded by camp C_STORE)
+CAMP_REPAIR_FOOD_COST = 0.25  # real colony food spent per 1.0 camp HP repaired
+
 # --- clock slots -----------------------------------------------------------
-TICK, DROUGHT_UNTIL, STABLE, STALKERS_ON, NO_GRAZERS, NO_STALKERS, GUARDIANS_ON, OUTPOSTS_ON, COLONIES_ON, NO_COLONIES = range(10)
+(TICK, DROUGHT_UNTIL, STABLE, STALKERS_ON, NO_GRAZERS, NO_STALKERS, GUARDIANS_ON,
+ OUTPOSTS_ON, COLONIES_ON, NO_COLONIES, STRICT_EPISODE, DEFEATED) = range(12)
 # --- counters ---------------------------------------------------------------
 (HATCHED, STARVED, HUNTED, SPORES, KILLED_GRAZERS, KILLED_STALKERS, SMITTEN, KILLED_GUARDIANS,
  LAID_WORKERS, LAID_FIGHTERS, LAID_OUTPOSTS, EGGS_EATEN, FOUNDED_OUTPOSTS, LOST_OUTPOSTS, DELIVERIES,
@@ -371,6 +376,8 @@ class State(NamedTuple):
     u_strain: np.ndarray  # brood banner: 0 = Core, 1..CEREBRATE_BROODS = Cerebrate Brood
     u_owner: np.ndarray  # owning node slot: 0 = Core, 1..MAX_NODES-1 = Cerebrate, -1 = Feral
     u_traits: np.ndarray  # (MAX_UNITS, N_TRAITS): Bite, Shell, Haul, Sight in [0, 1]
+    u_uid: np.ndarray  # monotonic per-drone birth identity (0 when dead; prevents slot-reuse credit leaks)
+    next_uid: np.ndarray  # (1,) monotonic birth counter for u_uid
     c_kind: np.ndarray
     c_y: np.ndarray
     c_x: np.ndarray
@@ -421,7 +428,9 @@ class State(NamedTuple):
     events: np.ndarray
     challenge: np.ndarray
     weather: np.ndarray  # local rain and storm intensity for the upcoming tick
-    bio_delta: np.ndarray  # (R, R) exact per-region conserved biomass delta since last Overmind thought
+    bio_delta: np.ndarray  # (R, R) exact per-region conserved net biomass delta (diagnostic ledger)
+    bio_acquired: np.ndarray  # (R, R) exact per-region NEW external biomass accepted into store since last thought
+    total_acquired: np.ndarray  # (1,) cumulative NEW external biomass acquired over the episode
 
 
 BLOCK_SHIFT = 3  # 8x8 tile spatial blocks -> (map_size // 8) coarse grid
@@ -503,6 +512,37 @@ def _add_bio_delta(s, y, x, delta):
     nr = s.bio_delta.shape[0]
     if 0 <= ry < nr and 0 <= rx < nr:
         s.bio_delta[ry, rx] += np.float32(delta)
+
+
+@njit(cache=True)
+def _add_bio_acquired(s, y, x, amount):
+    """Record NEW external biomass accepted into hive store (worker deposits + Creep intake only)."""
+    if amount <= 0.0:
+        return
+    s.total_acquired[0] += amount
+    ry = y >> 4
+    rx = x >> 4
+    nr = s.bio_acquired.shape[0]
+    if 0 <= ry < nr and 0 <= rx < nr:
+        s.bio_acquired[ry, rx] += np.float32(amount)
+
+
+@njit(cache=True)
+def _check_defeat(s):
+    """In strict finite curriculum episodes, mark genuine extinction or Core destruction as terminal defeat."""
+    if s.clock[STRICT_EPISODE] == 0 or s.clock[DEFEATED] != 0:
+        return
+    if (not s.n_alive[0]) or s.n_hp[0] <= 0.0:
+        s.clock[DEFEATED] = 1
+        return
+    if s.u_alive.sum() == 0 and s.e_alive.sum() == 0 and s.n_alive[1:].sum() == 0:
+        if s.store[0] < BASE_EGG_COST[WORKER]:
+            s.clock[DEFEATED] = 1
+
+
+def total_acquired(s) -> float:
+    """Cumulative NEW external biomass acquired over the episode (in /100 units)."""
+    return float(s.total_acquired[0]) / 100.0
 
 
 def earned_biomass(s) -> float:
@@ -845,7 +885,7 @@ def new_world(seed=0, map_size=SIZE):
         pher=np.zeros((PHEROMONES, map_size, map_size), np.float32),
         occ=np.zeros((map_size, map_size), np.int32),
         core=core,
-        clock=np.zeros(10, np.int64),
+        clock=np.zeros(12, np.int64),
         counters=np.zeros(len(COUNTER_NAMES), np.int64),
         u_alive=units(np.bool_),
         u_y=units(np.int64),
@@ -860,6 +900,8 @@ def new_world(seed=0, map_size=SIZE):
         u_strain=units(np.int64),
         u_owner=units(np.int64),
         u_traits=np.full((MAX_UNITS, N_TRAITS), DEFAULT_TRAIT, np.float32),
+        u_uid=units(np.int64),
+        next_uid=np.zeros(1, np.int64),
         c_kind=critters(np.uint8),
         c_y=critters(np.int64),
         c_x=critters(np.int64),
@@ -913,6 +955,8 @@ def new_world(seed=0, map_size=SIZE):
         challenge=np.array([MIGRATION], np.int64),
         weather=np.zeros((2, map_size, map_size), np.float32),
         bio_delta=np.zeros((n_regions, n_regions), np.float32),
+        bio_acquired=np.zeros((n_regions, n_regions), np.float32),
+        total_acquired=np.zeros(1, np.float64),
     )
     s.n_alive[0], s.n_hp[0] = True, CORE_HP
     s.n_y[0], s.n_x[0] = core
@@ -1327,6 +1371,8 @@ def _place_unit(s, acted, y, x, kind, brood, strain, bite=DEFAULT_TRAIT, shell=D
             s.u_max_age[i] = np.random.randint(MIN_DRONE_AGE, MAX_DRONE_AGE + 1)
             s.u_cargo[i] = 0
             s.u_brood[i], s.u_strain[i], s.u_owner[i] = brood, strain, owner
+            s.next_uid[0] += 1
+            s.u_uid[i] = s.next_uid[0]
             s.occ[y, x] = i + 1
             return True
     return False
@@ -1861,6 +1907,7 @@ def _creep_harvest(s, n):
         stored = min(gained, space)
         s.store[0] += stored
         _add_bio_delta(s, cy, cx, stored)
+        _add_bio_acquired(s, cy, cx, stored)
         s.n_inflow[n] += stored
         if s.n_age[n] <= OUTPOST_JUDGE_TICKS:
             s.ledger[s.n_brood[n], 0] += stored
@@ -2015,6 +2062,7 @@ def _kill_unit(s, i, reward, done, counter):
         )
         _add_bio_delta(s, y, x, -mass)
     s.u_alive[i] = False
+    s.u_uid[i] = 0
     s.occ[y, x] = 0
     # Whatever it carried spills where it fell.
     s.food[y, x] = min(1.0, s.food[y, x] + s.u_cargo[i])
@@ -2052,7 +2100,8 @@ def _unit_act(s, i, action, signal, reward):
     cost = trait_upkeep(bite, shell, haul, sight)
 
     if action == EAT:
-        room = max(0.0, trait_max_energy(kind, haul) - s.u_energy[i])
+        max_e = trait_max_energy(kind, haul)
+        room = max(0.0, max_e - s.u_energy[i])
         take, gain = 0.0, 0.0
         if s.meat[y, x] > 0.01:
             t_meat = min(s.meat[y, x], BITE, room / MEAT_ENERGY)
@@ -2069,7 +2118,15 @@ def _unit_act(s, i, action, signal, reward):
             if more > 0.0:
                 s.store[0] -= more
                 _add_bio_delta(s, y, x, -more)
+                take += more
                 gain += more * STORE_ENERGY
+        if (kind == WORKER and take < BITE and s.u_cargo[i] > 0.01
+                and s.u_energy[i] < CARGO_EAT_THRESHOLD * max_e and room - gain > 1e-6):
+            c_take = min(float(s.u_cargo[i]), BITE - take, (room - gain) / STORE_ENERGY)
+            if c_take > 0.0:
+                s.u_cargo[i] -= c_take
+                take += c_take
+                gain += c_take * STORE_ENERGY
         s.u_energy[i] += gain
 
     elif action <= RIGHT:
@@ -2107,8 +2164,11 @@ def _unit_act(s, i, action, signal, reward):
                 if 0 <= c < MAX_COLONIES and s.colonies[c, 0] > 0:
                     s.colonies[c, 4] = COLONY_ALARM_TICKS
                     s.colonies[c, 5], s.colonies[c, 6] = y, x
-                if prey == CAMP and not killed:
-                    _drop_meat(s, ty, tx, 0.45)  # chipping a camp spills plunder immediately
+                if prey == CAMP and not killed and 0 <= c < MAX_COLONIES and s.colonies[c, 0] > 0:
+                    spill = min(CAMP_CHIP_LOOT, max(0.0, float(s.colonies[c, C_STORE])))
+                    if spill > 0.0:
+                        s.colonies[c, C_STORE] -= spill
+                        _drop_meat(s, ty, tx, spill)  # chipping a camp spills real camp stockpile only
             _event(s, HIT, i + 1, -target - 1, y, x, ty, tx, prey if killed else 0)
             if killed:
                 c_slot = (KILLED_GRAZERS if prey == GRAZER else KILLED_STALKERS if prey == STALKER
@@ -2143,6 +2203,7 @@ def _unit_act(s, i, action, signal, reward):
             s.u_cargo[i] = 0
             s.store[0] = min(STORE_CAP, s.store[0] + load)
             _add_bio_delta(s, y, x, load)
+            _add_bio_acquired(s, y, x, load)
 
     if signal > 0:
         cost += SIGNAL_COST
@@ -2970,7 +3031,12 @@ def _collapse_core(s, c, reward, done):
     for yy in range(max(0, cy - 3), min(sz, cy + 4)):
         for xx in range(max(0, cx - 3), min(sz, cx + 4)):
             s.casualties[yy, xx] = 1.0
-    s.n_hp[0] = 0.20 * CORE_HP
+    if s.clock[STRICT_EPISODE] != 0:
+        s.n_hp[0] = 0.0
+        s.n_alive[0] = False
+        s.clock[DEFEATED] = 1
+    else:
+        s.n_hp[0] = 0.20 * CORE_HP
     # Victorious warbands withdraw with their plunder: all camps enter a 1-season crusade cooldown.
     for col in range(MAX_COLONIES):
         if s.colonies[col, C_ALIVE] > 0:
@@ -3249,7 +3315,11 @@ def _colonies_live(s):
         if s.colonies[c, C_ALARM] > 0:
             s.colonies[c, C_ALARM] -= 1.0
         elif settlers[c] > 0 and s.colonies[c, C_STORE] > 0.2 and s.c_hp[ci] < max_hp:
-            s.c_hp[ci] = min(max_hp, s.c_hp[ci] + _camp_repair_rate(fort))
+            avail_rep = max(0.0, (s.colonies[c, C_STORE] - 0.2) / CAMP_REPAIR_FOOD_COST)
+            rep = min(max_hp - s.c_hp[ci], _camp_repair_rate(fort), avail_rep)
+            if rep > 0.0:
+                s.c_hp[ci] += rep
+                s.colonies[c, C_STORE] -= rep * CAMP_REPAIR_FOOD_COST
         if s.colonies[c, C_RAID] > 0:
             s.colonies[c, C_RAID] -= 1.0
             if s.colonies[c, C_RAID] <= 0.0:
@@ -4505,8 +4575,8 @@ def _pheromones_drift(s, dt=1.0):
 def _arrivals(s):
     sz = s.terrain.shape[0]
     pop = s.u_alive.sum()
-    # The spore bank: the hive can crash hard to a tiny remnant, but never freeze at zero.
-    if pop + s.e_alive.sum() < _spore_floor(sz) and s.clock[TICK] % SPORE_INTERVAL == 0:
+    # The spore bank: active only in endless sandbox mode; disabled in strict finite curriculum episodes.
+    if s.clock[STRICT_EPISODE] == 0 and pop + s.e_alive.sum() < _spore_floor(sz) and s.clock[TICK] % SPORE_INTERVAL == 0:
         for _try in range(60):
             y = s.core[0] + np.random.randint(-SPORE_RADIUS, SPORE_RADIUS + 1)
             x = s.core[1] + np.random.randint(-SPORE_RADIUS, SPORE_RADIUS + 1)
@@ -4709,7 +4779,15 @@ def _units_act_cached(s, cache, actions, signals, reward, n_units):
                 if more > 0.0:
                     store[0] -= more
                     _add_bio_delta(s, y, x, -more)
+                    take += more
                     gain += more * STORE_ENERGY
+            if (kind == WORKER and take < BITE and u_cargo[i] > 0.01
+                    and u_energy[i] < CARGO_EAT_THRESHOLD * max_e and room - gain > 1e-6):
+                c_take = min(float(u_cargo[i]), BITE - take, (room - gain) / STORE_ENERGY)
+                if c_take > 0.0:
+                    u_cargo[i] -= c_take
+                    take += c_take
+                    gain += c_take * STORE_ENERGY
             u_energy[i] += gain
 
         elif action <= RIGHT:
@@ -4753,8 +4831,11 @@ def _units_act_cached(s, cache, actions, signals, reward, n_units):
                     if 0 <= c < MAX_COLONIES and colonies[c, 0] > 0:
                         colonies[c, 4] = COLONY_ALARM_TICKS
                         colonies[c, 5], colonies[c, 6] = y, x
-                    if prey == CAMP and not killed:
-                        _drop_meat(s, ty, tx, 0.45)
+                    if prey == CAMP and not killed and 0 <= c < MAX_COLONIES and colonies[c, 0] > 0:
+                        spill = min(CAMP_CHIP_LOOT, max(0.0, float(colonies[c, C_STORE])))
+                        if spill > 0.0:
+                            colonies[c, C_STORE] -= spill
+                            _drop_meat(s, ty, tx, spill)
                 ev_n = events[0, 0] + 1
                 if ev_n < len(events):
                     events[0, 0] = ev_n
@@ -4796,6 +4877,7 @@ def _units_act_cached(s, cache, actions, signals, reward, n_units):
             u_cargo[i] = 0.0
             store[0] = min(STORE_CAP, store[0] + load)
             _add_bio_delta(s, y, x, load)
+            _add_bio_acquired(s, y, x, load)
 
         if signal > 0:
             cost += SIGNAL_COST
@@ -4883,6 +4965,7 @@ def step_cached(s, cache, actions, signals, reward, done):
     _herds_live(s)
     _colonies_live(s)
     _arrivals(s)
+    _check_defeat(s)
     s.clock[TICK] += 1
     update_weather(s)
 
@@ -4926,6 +5009,7 @@ def step(s, actions, signals, reward, done):
     _herds_live(s)
     _colonies_live(s)
     _arrivals(s)
+    _check_defeat(s)
     s.clock[TICK] += 1
     update_weather(s)
 
@@ -4941,8 +5025,11 @@ def _within_reach(s, i):
     y, x, kind = s.u_y[i], s.u_x[i], s.u_kind[i]
     haul = s.u_traits[i, T_HAUL]
     ground = s.meat[y, x] if kind == FIGHTER else max(s.food[y, x], s.meat[y, x])
-    eat = s.u_energy[i] < trait_max_energy(kind, haul) - 0.02 and (
-        ground > 0.01 or (s.store[0] > snack_floor(s, i) + 0.01 and _at_nest(s, y, x)))
+    max_e = trait_max_energy(kind, haul)
+    eat = s.u_energy[i] < max_e - 0.02 and (
+        ground > 0.01
+        or (s.store[0] > snack_floor(s, i) + 0.01 and _at_nest(s, y, x))
+        or (kind == WORKER and s.u_cargo[i] > 0.01 and s.u_energy[i] < CARGO_EAT_THRESHOLD * max_e))
     gather = kind == WORKER and s.u_cargo[i] < trait_cargo(kind, haul) - 0.01 and max(s.food[y, x], s.meat[y, x]) > 0.01
     sz = s.terrain.shape[0]
     attack = False
@@ -5375,7 +5462,10 @@ def feel_cached(s, cache, stats):
 
         ground = m_here if kind == FIGHTER else (f_here if f_here > m_here else m_here)
         sfloor = RESERVE if en < 0.2 * max_e else reserve0
-        can_eat = en < max_e - 0.02 and (ground > 0.01 or (store0 > sfloor + 0.01 and at_nest[y, x]))
+        can_eat = en < max_e - 0.02 and (
+            ground > 0.01
+            or (store0 > sfloor + 0.01 and at_nest[y, x])
+            or (kind == WORKER and u_cargo[i] > 0.01 and en < CARGO_EAT_THRESHOLD * max_e))
         can_gather = (kind == WORKER and u_cargo[i] < u_max_cargo[i] - 0.01
                       and (f_here > 0.01 or m_here > 0.01))
         can_attack = False
@@ -5568,7 +5658,10 @@ def feel(s, stats):
         at_n = max(abs(best_ny - y), abs(best_nx - x)) <= DROP_RADIUS
         ground = m_here if kind == FIGHTER else (f_here if f_here > m_here else m_here)
         sfloor = RESERVE if en < 0.2 * max_e else reserve0
-        can_eat = en < max_e - 0.02 and (ground > 0.01 or (store0 > sfloor + 0.01 and at_n))
+        can_eat = en < max_e - 0.02 and (
+            ground > 0.01
+            or (store0 > sfloor + 0.01 and at_n)
+            or (kind == WORKER and u_cargo[i] > 0.01 and en < CARGO_EAT_THRESHOLD * max_e))
         can_gather = (kind == WORKER and u_cargo[i] < max_c - 0.01
                       and (f_here > 0.01 or m_here > 0.01))
         can_attack = False

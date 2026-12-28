@@ -238,14 +238,14 @@ def record_shard(
     thoughts: int = b.EPISODE_THOUGHTS,
     scatter: float = 0.0,
     sample_lay: bool = True,
-    gamma: float = 1.0,
+    gamma: float = b.GAMMA_HIVE,
     tail_window: int = 0,
     map_size: int = w.SIZE,
     size: str = "standard",
     device: str | None = None,
     log_every: int = 250,
 ) -> dict:
-    """Roll out a teacher (or fresh brain) over 5-year curriculum episodes and save a v20 replay shard."""
+    """Roll out a teacher (or fresh brain) over 5-year curriculum episodes and save a v21 replay shard."""
     t0 = time.perf_counter()
     ep_ticks = thoughts * b.THOUGHT_EVERY
     hive = _RecordingHive(teacher_path, mode=mode, seeds=seeds, scatter=scatter,
@@ -265,16 +265,23 @@ def record_shard(
     buf_lay_trait_z = torch.zeros((thoughts, n_w, w.N_TRAITS), dtype=torch.float16)
     buf_lay_legal = torch.zeros((thoughts, n_w, w.N_BROODS, n_reg * n_reg), dtype=torch.bool)
     buf_lay_may_wait = torch.zeros((thoughts, n_w), dtype=torch.bool)
+    buf_acquired = torch.zeros((thoughts, n_w), dtype=torch.float32)
+    buf_bio_acquired = torch.zeros((thoughts, n_w, n_reg, n_reg), dtype=torch.float16)
     buf_biomass = torch.zeros((thoughts, n_w), dtype=torch.float32)
     buf_bio_delta = torch.zeros((thoughts, n_w, n_reg, n_reg), dtype=torch.float16)
+    buf_valid_ep = torch.ones((thoughts, n_w), dtype=torch.bool)
     buf_pop = torch.zeros((thoughts, n_w), dtype=torch.int16)
     buf_cer = torch.zeros((thoughts, n_w), dtype=torch.int8)
     start_biomass = torch.tensor([b.swarm_biomass(s) for s in hive.worlds], dtype=torch.float32)
+    start_acquired = torch.tensor([w.total_acquired(s) for s in hive.worlds], dtype=torch.float32)
+    defeated_w = np.zeros(n_w, dtype=np.bool_)
 
     try:
         for th in range(thoughts):
             for wi, s in enumerate(hive.worlds):
+                buf_acquired[th, wi] = w.total_acquired(s)
                 buf_biomass[th, wi] = b.swarm_biomass(s)
+                buf_valid_ep[th, wi] = not bool(defeated_w[wi])
             for sub in range(b.THOUGHT_EVERY):
                 hive.tick()
                 if sub == 0:
@@ -292,24 +299,31 @@ def record_shard(
                         buf_lay_legal[th].copy_(leg.cpu())
                         buf_lay_may_wait[th].copy_(mw.cpu())
             for wi, s in enumerate(hive.worlds):
-                buf_bio_delta[th, wi].copy_(torch.from_numpy(s.bio_delta / 100.0).half())
+                if not defeated_w[wi]:
+                    buf_bio_acquired[th, wi].copy_(torch.from_numpy(s.bio_acquired / 100.0).half())
+                    buf_bio_delta[th, wi].copy_(torch.from_numpy(s.bio_delta / 100.0).half())
+                    if int(s.clock[w.DEFEATED]) != 0:
+                        defeated_w[wi] = True
                 buf_pop[th, wi] = int(s.u_alive.sum())
                 buf_cer[th, wi] = int(s.n_alive[1:].sum())
             if log_every and ((th + 1) % log_every == 0 or th + 1 == thoughts):
                 dt = time.perf_counter() - t0
                 tps = (th + 1) * b.THOUGHT_EVERY / max(dt, 1e-6)
+                end_a = np.mean([w.total_acquired(s) for s in hive.worlds]) * 100.0
                 end_b = np.mean([b.swarm_biomass(s) for s in hive.worlds]) * 100.0
                 print(f"  [{out_path.stem}] th {th + 1:4d}/{thoughts} ({(th + 1) * b.THOUGHT_EVERY:5d}t) "
-                      f"pop={buf_pop[th].float().mean():.1f} bio={end_b:.1f} "
+                      f"pop={buf_pop[th].float().mean():.1f} acq={end_a:.1f} bio={end_b:.1f} "
                       f"cer={buf_cer[th].float().mean():.2f} | {tps:.1f} t/s ({tps * n_w:.0f} wt/s)", flush=True)
     finally:
         hive.pool.shutdown()
 
     end_biomass = torch.tensor([b.swarm_biomass(s) for s in hive.worlds], dtype=torch.float32)
-    # Exact remaining biomass gained until simulation ends (reconciling final thought's delta via bio_delta).
-    reg_returns = compute_regional_returns(buf_bio_delta, gamma=gamma)
+    end_acquired = torch.tensor([w.total_acquired(s) for s in hive.worlds], dtype=torch.float32)
+    # Exact remaining NEW external biomass acquired until simulation ends or defeat (gamma=1.0 aligned with PPO).
+    reg_returns = compute_regional_returns(buf_bio_acquired, gamma=gamma)
     returns = reg_returns.sum(dim=(2, 3))
-    horizon_targets = compute_horizon_targets(buf_biomass)
+    horizon_targets = compute_horizon_targets(buf_acquired)
+    ep_acquired = (end_acquired - start_acquired) * 100.0
     ep_gain = (end_biomass - start_biomass) * 100.0
     camps_total = int(sum(int(s.counters[w.CAMPS_SACKED]) for s in hive.worlds))
     tanks_total = int(sum(int(s.counters[w.KILLED_TANKS]) for s in hive.worlds))
@@ -326,10 +340,16 @@ def record_shard(
         "gamma": gamma,
         "mean_pop": float(buf_pop.float().mean().item()),
         "end_pop": float(buf_pop[-32:].float().mean().item()),
+        "mean_acquired": float(buf_acquired.mean().item() * 100.0),
+        "end_acquired": float(end_acquired.mean().item() * 100.0),
+        "mean_ep_acquired": float(ep_acquired.mean().item()),
+        "max_ep_acquired": float(ep_acquired.max().item()),
         "mean_biomass": float(buf_biomass.mean().item() * 100.0),
         "end_biomass": float(end_biomass.mean().item() * 100.0),
-        "mean_ep_gain": float(ep_gain.mean().item()),
-        "max_ep_gain": float(ep_gain.max().item()),
+        "mean_ep_gain": float(ep_acquired.mean().item()),
+        "max_ep_gain": float(ep_acquired.max().item()),
+        "mean_ep_net_gain": float(ep_gain.mean().item()),
+        "defeats": int(defeated_w.sum()),
         "mean_return": float(returns.mean().item() * 100.0),
         "max_return": float(returns.max().item() * 100.0),
         "mean_cer": float(buf_cer.float().mean().item()),
@@ -353,8 +373,11 @@ def record_shard(
         "lay_trait_z": buf_lay_trait_z,
         "lay_legal": buf_lay_legal,
         "lay_may_wait": buf_lay_may_wait,
+        "acquired": buf_acquired,
+        "bio_acquired": buf_bio_acquired,
         "biomass": buf_biomass,
         "bio_delta": buf_bio_delta,
+        "valid_ep": buf_valid_ep,
         "returns": returns,
         "reg_returns": reg_returns,
         "horizon_targets": horizon_targets,
@@ -385,17 +408,19 @@ class ReplayArchive:
             d = torch.load(path, map_location="cpu", weights_only=False, mmap=use_mmap)
             n_reg = int(d["near"].shape[-1])
             d["n_reg"] = n_reg
-            if "bio_delta" in d:
+            src_delta_key = "bio_acquired" if "bio_acquired" in d else ("bio_delta" if "bio_delta" in d else None)
+            src_series = d["acquired"] if "acquired" in d else d["biomass"]
+            if src_delta_key is not None:
                 if return_gamma is not None:
-                    d["reg_returns"] = compute_regional_returns(d["bio_delta"], gamma=return_gamma)
+                    d["reg_returns"] = compute_regional_returns(d[src_delta_key], gamma=return_gamma)
                     d["returns"] = d["reg_returns"].sum(dim=(2, 3))
             else:
                 if return_gamma is not None:
-                    d["returns"] = compute_realized_returns(d["biomass"], gamma=return_gamma, tail_window=tail_window)
-                d["reg_returns"] = torch.zeros((*d["biomass"].shape, n_reg, n_reg), dtype=torch.float32)
+                    d["returns"] = compute_realized_returns(src_series, gamma=return_gamma, tail_window=tail_window)
+                d["reg_returns"] = torch.zeros((*src_series.shape, n_reg, n_reg), dtype=torch.float32)
             if "horizon_targets" not in d:
-                d["horizon_targets"] = compute_horizon_targets(d["biomass"])
-            t_len, n_w = d["biomass"].shape
+                d["horizon_targets"] = compute_horizon_targets(src_series)
+            t_len, n_w = src_series.shape
             usable = max(chunk_len, t_len - tail_guard)
             max_start = max(0, usable - chunk_len)
             d["name"] = path.stem
@@ -446,6 +471,8 @@ class ReplayArchive:
             h_targs.append(d["horizon_targets"][sl, wi])
             advs.append(d["adv"][sl, wi])
             m = torch.ones(t_len, dtype=torch.bool)
+            if "valid_ep" in d:
+                m = m & d["valid_ep"][sl, wi]
             if start > 0 and t_len > 16:
                 m[:12] = False
             masks.append(m)

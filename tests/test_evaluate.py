@@ -8,17 +8,16 @@ from overmind.brain import Hive
 def test_trial_retains_forecaster_without_copying_worlds(tmp_path):
     source = Hive(15, dreams=1)
     source.tick()
-    assert source.worlds[1].drill[0] > 0
     with torch.no_grad():
-        source.seer.net[-1].bias.fill_(2.5)
+        source.brain.overmind.forecast_head.bias.fill_(2.5)
     path = tmp_path / "source.pt"
     source.save(path)
     trial = Trial(path, [100, 101, 102], seed=5)
     assert not trial.learning
     assert trial.world is trial.worlds[0]
     assert all(not s.drill[0] and not s.clock[w.TICK] for s in trial.worlds)
-    assert not trial.recall.any() and not trial.seer.written
-    assert torch.equal(trial.seer.net[-1].bias, source.seer.net[-1].bias)
+    assert not trial.recall.any()
+    assert torch.equal(trial.brain.overmind.forecast_head.bias, source.brain.overmind.forecast_head.bias)
     assert not trial.all_known.any()
     trial.reveal_at_start()
     assert (trial.all_known[:, -1] == 1).all()

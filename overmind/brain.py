@@ -40,8 +40,8 @@ from . import world as w
 
 torch.set_float32_matmul_precision("high")  # plenty for this, and noticeably faster
 
-SAVE_VERSION = 20  # 20: Variable-size curriculum worlds, absorbed Seer heads, Overmind centralized credit, zero independent rewards.
-LOADABLE_VERSIONS = (13, 14, 15, 16, 17, 18, 19, SAVE_VERSION)
+SAVE_VERSION = 21  # 21: Individual Overmind counterfactual critics, cumulative acquisition objective, reset-masked replay, strict defeat.
+LOADABLE_VERSIONS = (13, 14, 15, 16, 17, 18, 19, 20, SAVE_VERSION)
 # 7: 4 identical strains. 8: fixed 4 morphs. 9: continuous egg traits + micro.
 # 10: swarm awareness + human colonies + GRU guardrail. 11: topographic elevation + day/night rhythms.
 # 12: Darwinian human camp lineages + archipelago gene pool. 13: 256x256 continent + Cerebrate tactical sub-brains.
@@ -71,14 +71,19 @@ RECALL_GATE_CAP = 2.5  # spectral-norm ceiling on GRU reset/update gates W_hh_r,
 DRONE_LEARNING_RATE = 1e-3
 GAMMA = 0.99
 LAMBDA = 0.95
-GAMMA_HIVE = 0.9995  # per 8-tick thought across the 2,500-thought (5-year) finite episode
+GAMMA_HIVE = 1.0  # undiscounted exact finite-horizon 5-year cumulative external biomass acquisition
 LAMBDA_HIVE = 0.95
 CLIP = 0.2
 VALUE_WEIGHT = 0.5
-HIVE_LOSS_WEIGHT = 1.0  # first-class PPO weight for unified 5-year Swarm Biomass laying & critics
-HIVE_VALUE_WEIGHT = 4.0  # fast critic calibration so centralized credit reflects true 5-year biomass
-REGION_VALUE_WEIGHT = 2.0  # spatial regional biomass value decomposition head weight
+HIVE_LOSS_WEIGHT = 1.0  # first-class PPO weight for unified 5-year acquisition laying & critics
+HIVE_VALUE_WEIGHT = 4.0  # fast critic calibration so centralized credit reflects true 5-year acquisition
+REGION_VALUE_WEIGHT = 2.0  # spatial regional acquisition value decomposition head weight
 FORECAST_WEIGHT = 1.0  # absorbed multi-horizon Seer forecast head weight
+IND_Q_WEIGHT = 1.0  # action-conditioned individual Overmind critic loss weight (drones & Cerebrates)
+CRITIC_CTX = 64  # projected global & spatial Overmind representation width for individual critics
+CRITIC_HIDDEN = 128  # hidden width of Overmind action-conditioned individual critics
+CEREB_ALT_K = 8  # number of counterfactual policy alternatives for Cerebrate migration & tactical credit
+CEREB_STATE_DIM = 4 + w.CEREBRATE_BROODS  # hp_frac, age_frac, log1p_inflow, moving, role_onehot
 HIVE_CRITIC_WARMUP = 8  # brief critic warmup before policy heads rely heavily on centralized value
 HIVE_VOICE_BLEND = 0.5  # balance between global 5-year advantage and regional spatial advantage in centralized credit
 ENTROPY_WEIGHT = 0.01  # keeps the hive a little restless
@@ -240,14 +245,15 @@ class TemporalBlock(nn.Module):
         self.ff1 = nn.Linear(width, width * 2)
         self.ff2 = nn.Linear(width * 2, width)
 
-    def forward(self, x, kv=None):
-        """x: (B, T, W). kv: optional (2, B, H, L_past, D) with L_past < max_window."""
+    def forward(self, x, kv=None, kv_valid=None, reset_mask=None):
+        """x: (B, T, W). kv: optional (2, B, H, L_past, D). kv_valid: optional (B, L_past) bool.
+        reset_mask: optional (B, T) bool where True marks episode boundary right before step t."""
         b, t, width = x.shape
         heads, dim = self.heads, self.head_dim
         h = self.norm1(x)
         q, k, v = self.qkv(h).view(b, t, 3, heads, dim).permute(2, 0, 3, 1, 4).unbind(0)
+        keep = self.max_window - 1
         if kv is not None:
-            keep = self.max_window - 1
             k_past = kv[0][:, :, -keep:] if keep > 0 else kv[0][:, :, :0]
             v_past = kv[1][:, :, -keep:] if keep > 0 else kv[1][:, :, :0]
             k_all = torch.cat((k_past.to(k.dtype), k), dim=2)
@@ -261,16 +267,33 @@ class TemporalBlock(nn.Module):
         dist = q_pos - k_pos
         valid = (dist >= 0) & (dist < self.max_window)
         attn_bias = self.rel_bias[:, dist.clamp(0, self.max_window - 1)].to(q.dtype)
-        attn_bias = attn_bias.masked_fill(~valid[None], float("-inf"))
+        has_reset = reset_mask is not None and bool(reset_mask.any())
+        has_kv_mask = kv_valid is not None and l_past > 0 and not bool(kv_valid[:, -l_past:].all())
+        if has_reset or has_kv_mask:
+            q_ep = reset_mask.long().cumsum(dim=1) if has_reset else torch.zeros((b, t), device=x.device, dtype=torch.long)
+            k_ep_past = torch.zeros((b, l_past), device=x.device, dtype=torch.long)
+            k_ep = torch.cat((k_ep_past, q_ep), dim=1)
+            same_ep = q_ep[:, None, :, None] == k_ep[:, None, None, :]
+            if kv_valid is not None and l_past > 0:
+                kv_p = kv_valid[:, -l_past:]
+            else:
+                kv_p = torch.ones((b, l_past), device=x.device, dtype=torch.bool)
+            k_v = torch.cat((kv_p, torch.ones((b, t), device=x.device, dtype=torch.bool)), dim=1)
+            valid_4d = valid[None, None] & same_ep & k_v[:, None, None, :]
+            attn_bias = attn_bias[None].expand(b, -1, -1, -1).masked_fill(~valid_4d, float("-inf"))
+            final_valid = (k_ep == q_ep[:, -1:]) & k_v
+            new_kv_valid = final_valid[:, -keep:] if keep > 0 else final_valid[:, :0]
+        else:
+            attn_bias = attn_bias.masked_fill(~valid[None], float("-inf"))
+            new_kv_valid = torch.ones((b, min(keep, l_all)), device=x.device, dtype=torch.bool)
         y = F.scaled_dot_product_attention(q, k_all, v_all, attn_mask=attn_bias)
         x = x + self.out_proj(y.transpose(1, 2).reshape(b, t, width))
         x = x + self.ff2(F.gelu(self.ff1(self.norm2(x))))
-        keep = self.max_window - 1
         if keep > 0:
             k_cache, v_cache = k_all[:, :, -keep:], v_all[:, :, -keep:]
         else:
             k_cache, v_cache = k_all[:, :, :0], v_all[:, :, :0]
-        return x, torch.stack((k_cache, v_cache), dim=0)
+        return x, torch.stack((k_cache, v_cache), dim=0), new_kv_valid
 
 
 class TemporalMemory(nn.Module):
@@ -287,16 +310,17 @@ class TemporalMemory(nn.Module):
         nn.init.orthogonal_(self.to_region.weight, 0.02)
         nn.init.zeros_(self.to_region.bias)
 
-    def forward(self, seq, kv_cache=None):
+    def forward(self, seq, kv_cache=None, kv_valid=None, reset_mask=None):
         """seq: (B, T, W). kv_cache: optional (L, 2, B, H, L_past, D)."""
         h = seq
         new_kvs = []
+        new_valid = None
         for idx, layer in enumerate(self.layers):
             layer_kv = None if kv_cache is None else kv_cache[idx]
-            h, next_kv = layer(h, layer_kv)
+            h, next_kv, new_valid = layer(h, layer_kv, kv_valid=kv_valid, reset_mask=reset_mask)
             new_kvs.append(next_kv)
         out = self.norm_out(h)
-        return self.to_whole(out), self.to_region(out), torch.stack(new_kvs, dim=0)
+        return self.to_whole(out), self.to_region(out), torch.stack(new_kvs, dim=0), new_valid
 
 
 class LoopedThinker(nn.Module):
@@ -395,10 +419,36 @@ class Overmind(nn.Module):
         self.what = nn.Linear(width, w.N_BROODS + 1)
         self.strain = nn.Linear(width, w.CEREBRATE_BROODS)  # which Brood Banner (I..III) a new Cerebrate leads
         self.where = nn.Linear(width, w.N_BROODS)
-        # Centralized 5-year biomass value head, spatial regional credit head, and absorbed Seer forecast head.
+        # Centralized 5-year acquisition value head, spatial regional credit head, and absorbed Seer forecast head.
         self.worth = nn.Linear(width, 1)
         self.region_worth = nn.Linear(width, 1)
         self.forecast_head = nn.Linear(width, len(HORIZONS))
+        # Individual Overmind action-conditioned counterfactual critics (COMA-style, shared world representation).
+        self.critic_global_proj = nn.Linear(width, CRITIC_CTX)
+        self.critic_spatial_proj = nn.Linear(width, CRITIC_CTX)
+        self.drone_q_net = nn.Sequential(
+            nn.Linear(2 * CRITIC_CTX + w.N_STATS + MESSAGES, CRITIC_HIDDEN),
+            nn.SiLU(),
+            nn.Linear(CRITIC_HIDDEN, CRITIC_HIDDEN),
+            nn.SiLU(),
+        )
+        self.drone_q_act = nn.Linear(CRITIC_HIDDEN, w.N_ACTIONS)
+        self.drone_q_sig = nn.Linear(CRITIC_HIDDEN, w.N_SIGNALS)
+        self.cereb_move_q_net = nn.Sequential(
+            nn.Linear(2 * CRITIC_CTX + CEREB_STATE_DIM + 2, CRITIC_HIDDEN),
+            nn.SiLU(),
+            nn.Linear(CRITIC_HIDDEN, CRITIC_HIDDEN),
+            nn.SiLU(),
+            nn.Linear(CRITIC_HIDDEN, 1),
+        )
+        self.cereb_tac_q_net = nn.Sequential(
+            nn.Linear(2 * CRITIC_CTX + KNOWN + 2 + 1 + MESSAGES, CRITIC_HIDDEN),
+            nn.SiLU(),
+            nn.Linear(CRITIC_HIDDEN, CRITIC_HIDDEN),
+            nn.SiLU(),
+            nn.Linear(CRITIC_HIDDEN, 1),
+        )
+        self._last_kv_valid = None
         # Multi-caste morph selector + per-template bio-engineering heads:
         self.morph_w = nn.Linear(width, WORKER_TEMPLATES)
         self.morph_f = nn.Linear(width, FIGHTER_TEMPLATES)
@@ -415,11 +465,12 @@ class Overmind(nn.Module):
         nn.init.orthogonal_(self.speak.weight, 0.1)
         nn.init.zeros_(self.speak.bias)
         for head in (self.what, self.strain, self.where, self.worth, self.region_worth,
-                     self.forecast_head, self.morph_w, self.morph_f):
+                     self.forecast_head, self.morph_w, self.morph_f,
+                     self.drone_q_act, self.drone_q_sig, self.cereb_move_q_net[-1], self.cereb_tac_q_net[-1]):
             nn.init.orthogonal_(head.weight, 0.01)
             nn.init.zeros_(head.bias)
         with torch.no_grad():
-            self.forecast_head.bias.fill_(w.START_STORE / CROWD)
+            self.forecast_head.bias.zero_()
         nn.init.orthogonal_(self.traits_mu.weight, 0.01)
         with torch.no_grad():
             self.traits_mu.bias.copy_(torch.tensor(TEMPLATE_INIT_BIAS, dtype=self.traits_mu.bias.dtype).flatten())
@@ -445,11 +496,43 @@ class Overmind(nn.Module):
             self._kernel_cache[key] = cached
         return cached
 
-    def forward(self, views, recall, last=False, *, kv_cache=None, return_kv=False):
+    def drone_q(self, ctx_g, ctx_s, th_idx, pos, stats, msg):
+        """Action-conditioned Overmind Q-critic for individual drones: returns (q_act, q_sig)."""
+        loc = mood_at(ctx_s, th_idx, pos, cell=REGION)
+        glob = ctx_g[th_idx]
+        x = torch.cat((glob, loc, stats, msg), dim=-1)
+        h = self.drone_q_net(x)
+        return self.drone_q_act(h), self.drone_q_sig(h)
+
+    def drone_individual_credit(self, ctx_g, ctx_s, th_idx, pos, stats, msg, act_probs, sig_probs, action, signal):
+        """Exact counterfactual COMA individual credit for each drone against its policy alternatives."""
+        q_act, q_sig = self.drone_q(ctx_g, ctx_s, th_idx, pos, stats, msg)
+        v_act = (act_probs.detach() * q_act).sum(dim=-1)
+        v_sig = (sig_probs.detach() * q_sig).sum(dim=-1)
+        q_taken_act = q_act.gather(1, action[:, None])[:, 0]
+        q_taken_sig = q_sig.gather(1, signal[:, None])[:, 0]
+        return q_taken_act, q_taken_sig, (q_taken_act - v_act), (q_taken_sig - v_sig)
+
+    def cereb_move_q(self, ctx_g, ctx_s, th_idx, pos, c_feat, cmd):
+        """Action-conditioned Overmind Q-critic for an individual Cerebrate's migration decision."""
+        loc = mood_at(ctx_s, th_idx, pos, cell=REGION)
+        glob = ctx_g[th_idx]
+        x = torch.cat((glob, loc, c_feat, cmd), dim=-1)
+        return self.cereb_move_q_net(x)[..., 0]
+
+    def cereb_tac_q(self, ctx_g, ctx_s, th_idx, pos, fine_obs, aura_val, c_voice):
+        """Action-conditioned Overmind Q-critic for a Cerebrate's fine tactical voice command."""
+        loc = mood_at(ctx_s, th_idx, pos, cell=REGION)
+        glob = ctx_g[th_idx]
+        x = torch.cat((glob, loc, fine_obs, aura_val, c_voice), dim=-1)
+        return self.cereb_tac_q_net(x)[..., 0]
+
+    def forward(self, views, recall, last=False, *, kv_cache=None, kv_valid=None, reset_mask=None, return_kv=False):
         """views: (time, batch, channels, R, R). recall: (batch, 1 + R*R, memory width).
+        reset_mask: optional (time, batch) bool marking episode resets right before thought t.
 
         Returns raw messages, laying=(what, where, worth, strain, trait_mu, trait_std, morph_w,
-        morph_f, region_worth, forecast), and updated recall (+ optional KV cache).
+        morph_f, region_worth, forecast, ctx_g, ctx_s), and updated recall (+ optional KV cache).
         """
         time, batch = views.shape[:2]
         n_reg = views.shape[-1]
@@ -464,8 +547,21 @@ class Overmind(nn.Module):
             coords = torch.stack(torch.meshgrid(axis, axis, indexing="ij"), dim=-1).view(-1, 2)
             x = self.embed(torch.cat((near, coords.expand(time, batch, -1, -1)), -1)) + self.place[:n_cells]
         x = torch.cat((self.embed_hive(hive[:, :, :1]), x), 2)
-        memory, recall = self.recall(x.flatten(1, 2), recall.reshape(1, -1, self.recall.hidden_size).contiguous())
-        memory = memory.view(time, batch, n_tokens, self.recall.hidden_size)
+        h_rec = recall.reshape(1, -1, self.recall.hidden_size).contiguous()
+        has_reset = reset_mask is not None and bool(reset_mask.any())
+        if has_reset:
+            mem_steps = []
+            for ti in range(time):
+                if bool(reset_mask[ti].any()):
+                    keep_b = (~reset_mask[ti]).view(1, batch, 1, 1).to(h_rec.dtype)
+                    h_rec = (h_rec.view(1, batch, n_tokens, -1) * keep_b).reshape(1, -1, self.recall.hidden_size)
+                m_step, h_rec = self.recall(x[ti:ti + 1].flatten(1, 2), h_rec)
+                mem_steps.append(m_step)
+            memory = torch.cat(mem_steps, dim=0).view(time, batch, n_tokens, self.recall.hidden_size)
+            recall = h_rec
+        else:
+            memory, recall = self.recall(x.flatten(1, 2), h_rec)
+            memory = memory.view(time, batch, n_tokens, self.recall.hidden_size)
         if last:
             x, memory = x[-1:], memory[-1:]
         near_use = near[-1:] if last else near
@@ -476,11 +572,14 @@ class Overmind(nn.Module):
         whole = (self.norm_hive(thought[:, 0]) + F.layer_norm(inp[:, 0], (inp.shape[-1],))) * 0.70710678
         thought = self.norm_region(thought[:, 1:])
         new_kv = None
+        new_kv_valid = None
         if self.temporal is not None:
             whole_seq = whole.view(n_t, batch, -1).transpose(0, 1)
-            dw, dr, new_kv = self.temporal(whole_seq, kv_cache=kv_cache)
+            rm_bt = None if not has_reset else (reset_mask[-1:] if last else reset_mask).transpose(0, 1)
+            dw, dr, new_kv, new_kv_valid = self.temporal(whole_seq, kv_cache=kv_cache, kv_valid=kv_valid, reset_mask=rm_bt)
             whole = whole + dw.transpose(0, 1).reshape(n_t * batch, -1)
             thought = thought + dr.transpose(0, 1).reshape(n_t * batch, 1, -1)
+        self._last_kv_valid = new_kv_valid
 
         bearing, nest_bearing, nest_decay = self._bearing_kernels(n_reg, thought.device, thought.dtype)
 
@@ -546,16 +645,19 @@ class Overmind(nn.Module):
         raw = torch.cat((mood - mood.mean(1, keepdim=True), calls.transpose(1, 2).flatten(2)), -1)
         raw = raw.transpose(1, 2).unflatten(2, (n_reg, n_reg))
 
-        # Spatial regional value decomposition + global 5-year biomass value + absorbed multi-horizon Seer forecasts.
+        # Spatial regional value decomposition + global 5-year acquisition value + absorbed multi-horizon Seer forecasts
+        # + shared detached Overmind world representation for individual actor Q-critics.
         reg_worth = self.region_worth(thought)[..., 0].view(n_frames, n_reg, n_reg)
         worth = self.worth(whole)[:, 0] + reg_worth.sum(dim=(1, 2))
         forecast = self.forecast_head(whole)
+        ctx_g = self.critic_global_proj(whole.detach())
+        ctx_s = self.critic_spatial_proj(thought.detach()).transpose(1, 2).unflatten(2, (n_reg, n_reg))
 
         trait_mu = self.traits_mu(whole[:, None] + thought).unflatten(-1, (N_TEMPLATES, w.N_TRAITS))
         trait_std = self.traits_logstd.clamp(-2.0, 0.25).exp()
         laying = (self.what(whole), self.where(thought).transpose(1, 2), worth,
                   self.strain(whole), trait_mu, trait_std, self.morph_w(whole), self.morph_f(whole),
-                  reg_worth, forecast)
+                  reg_worth, forecast, ctx_g, ctx_s)
         recall_out = recall.view(batch, n_tokens, self.recall.hidden_size)
         if return_kv:
             return raw, laying, recall_out, new_kv
@@ -927,6 +1029,7 @@ class Memory:
         self.views = torch.zeros((THOUGHTS, worlds, OVERMIND_CHANNELS, n_reg, n_reg), device=device)
         self.recall = torch.zeros((worlds, n_tok, recall_size), device=device)  # as the rollout began
         self.temporal_kv = None  # optional KV cache snapshot at rollout start (XXL)
+        self.temporal_kv_valid = None  # per-world valid mask for temporal_kv across resets (XXL)
         self.scatter = torch.zeros((THOUGHTS, worlds, MESSAGES, n_reg, n_reg), device=device)
         self.said = torch.zeros_like(self.scatter)
         self.fine_views = torch.zeros((THOUGHTS, worlds, KNOWN + 2, n_fine, n_fine),
@@ -937,21 +1040,29 @@ class Memory:
                                      device=device, dtype=torch.float16)
         self.c_said = torch.zeros_like(self.c_scatter)
         self.logp = torch.zeros((ROLLOUT, slots), device=device)
+        self.act_logp = torch.zeros((ROLLOUT, slots), device=device)
+        self.sig_logp = torch.zeros((ROLLOUT, slots), device=device)
         self.value = torch.zeros((ROLLOUT, slots), device=device)
         self.stats = np.zeros((ROLLOUT, slots, w.N_STATS), np.float32)
         self.pos = np.zeros((ROLLOUT, slots, 2), np.int64)
         self.choice = np.zeros((ROLLOUT, slots, 2), np.int64)
+        self.uid = np.zeros((ROLLOUT, slots), np.int64)  # per-drone birth identity (prevents slot-reuse credit leaks)
         self.reward = np.zeros((ROLLOUT, slots), np.float32)
         self.done = np.zeros((ROLLOUT, slots), np.bool_)
         self.valid = np.zeros((ROLLOUT, slots), np.bool_)
         self.node_pos = np.zeros((THOUGHTS, worlds, w.MAX_NODES, 2), np.int64)
         self.node_role = np.zeros((THOUGHTS, worlds, w.MAX_NODES), np.int64)
         self.node_inflow = np.zeros((THOUGHTS, worlds, w.MAX_NODES), np.float32)
-        # Centralized 5-year biomass & spatial regional credit buffers (per 8-tick thought, per world).
+        self.node_hp = np.zeros((THOUGHTS, worlds, w.MAX_NODES), np.float32)
+        self.node_age = np.zeros((THOUGHTS, worlds, w.MAX_NODES), np.float32)
+        self.node_moving = np.zeros((THOUGHTS, worlds, w.MAX_NODES), np.float32)
+        self.node_pull = np.zeros((THOUGHTS, worlds, w.MAX_NODES, 2), np.float32)
+        # Centralized 5-year external acquisition & spatial regional credit buffers (per 8-tick thought, per world).
         self.hive_reward = torch.zeros((THOUGHTS, worlds), device=device)
         self.hive_value = torch.zeros((THOUGHTS, worlds), device=device)
-        self.hive_done = torch.zeros((THOUGHTS, worlds), device=device, dtype=torch.bool)
-        self.hive_biomass = torch.zeros((THOUGHTS, worlds), device=device)
+        self.hive_done = torch.zeros((THOUGHTS, worlds), device=device, dtype=torch.bool)  # true terminal (Year 5 / defeat)
+        self.hive_trunc = torch.zeros((THOUGHTS, worlds), device=device, dtype=torch.bool)  # warmup truncation (non-terminal)
+        self.hive_biomass = torch.zeros((THOUGHTS, worlds), device=device)  # cumulative acquired biomass /100
         self.reg_reward = torch.zeros((THOUGHTS, worlds, n_reg, n_reg), device=device)
         self.reg_value = torch.zeros((THOUGHTS, worlds, n_reg, n_reg), device=device)
         self.forecast_pred = torch.zeros((THOUGHTS, worlds, len(HORIZONS)), device=device)
@@ -1040,6 +1151,8 @@ class Hive:
         else:  # Evaluation / recording islands start together at t=0 with no sparring bonuses.
             self.worlds = [w.new_world(s, map_size=self.map_size) for s in islands]
             self._next_seed = (max(islands) + 1000) if len(islands) else seed + 1000
+        for s in self.worlds:
+            s.clock[w.STRICT_EPISODE] = 1 if self.episode_ticks > 0 else 0
         self.world = self.worlds[0]
         self.caches = [w.new_cache(self.map_size) for _ in self.worlds]
         self.pool = ThreadPoolExecutor(min(os.cpu_count() or 8, len(self.worlds)))
@@ -1051,7 +1164,10 @@ class Hive:
         self.learning = True
         self.rounds = 0
         self.episodes_done = 0
-        self.completed_gains = []
+        self.defeats = 0
+        self.completed_gains = []  # exact cumulative NEW external biomass acquired per finished episode
+        self.completed_net_gains = []  # net conserved biomass diagnostic per finished episode
+        self.trainer_meta = {}
         n_w = len(self.worlds)
         if stagger_episodes and self.episode_ticks > 0 and n_w > 1:
             # Phase-decorrelate parallel islands after their initial staggered partial warm-up episode
@@ -1064,9 +1180,10 @@ class Hive:
         self.overmind_on = True
         self.cerebrates_on = True
         self.info = {"influence": 0.0, "reward": 0.0, "act_entropy": 1.0, "signal_entropy": 1.0,
-                     "kl": 0.0, "value_loss": 0.0, "biomass": 0.0, "hive_value": 0.0,
+                     "kl": 0.0, "value_loss": 0.0, "biomass": 0.0, "acquired": 0.0, "hive_value": 0.0,
                      "hive_value_loss": 0.0, "reg_value_loss": 0.0, "forecast_loss": 0.0,
-                     "ep_biomass_gain": 0.0}
+                     "drone_q_loss": 0.0, "cereb_q_loss": 0.0,
+                     "ep_acquired": 0.0, "ep_biomass_gain": 0.0}
 
         count, n = len(self.worlds), w.MAX_UNITS
         self.recording = Memory(count, self.device, recall_size, map_size=self.map_size)
@@ -1113,11 +1230,12 @@ class Hive:
         self.c_scatter = torch.zeros_like(self.c_moods)
         self.recall = torch.zeros(count, self.n_tokens, recall_size, device=self.device)
         self.temporal_kv = None
+        self.temporal_kv_valid = None
         self.since_thought = THOUGHT_EVERY
 
         # Absorbed multi-horizon Seer state (computed directly by Overmind.forecast_head).
         self.patience = 1.0 - THOUGHT_EVERY / np.array(HORIZONS, dtype=np.float64)
-        self.forecast = np.full((count, len(HORIZONS)), w.START_STORE / CROWD, dtype=np.float64)
+        self.forecast = np.zeros((count, len(HORIZONS)), dtype=np.float64)
         self.surprise = np.zeros((count, len(HORIZONS)), dtype=np.float64)
         self.crowd, self.crowd_ticks = np.zeros(count), 0
         self.last_losses = np.stack([s.losses for s in self.worlds])
@@ -1129,12 +1247,18 @@ class Hive:
         self.payback = [None] * w.N_BROODS  # kept as empty read-only placeholder for viewer compatibility
         self.last_clutch = None
         self.wishes = torch.zeros(w.N_BROODS, self.n_regions, self.n_regions, device=self.device)
-        # Centralized Overmind 5-year biomass & spatial credit state.
+        # Centralized Overmind 5-year external acquisition & individual credit state.
         self.ep_start_bio = np.array([swarm_biomass(s) for s in self.worlds], dtype=np.float64)
+        self.ep_start_acq = np.array([w.total_acquired(s) for s in self.worlds], dtype=np.float64)
         self.last_hive_value = torch.zeros(count, device=self.device)
         self.last_reg_value = torch.zeros((count, self.n_regions, self.n_regions), device=self.device)
-        self.last_forecast = torch.full((count, len(HORIZONS)), w.START_STORE / CROWD, device=self.device)
+        self.last_forecast = torch.zeros((count, len(HORIZONS)), device=self.device)
         self.last_lay = None
+        self.rollout_reset_mask = torch.zeros((THOUGHTS, count), device=self.device, dtype=torch.bool)
+        self.settled_ctx_g = None
+        self.settled_ctx_s = None
+        self.settled_raw = None
+        self.settled_c_raw = None
         self.hive_advantage = torch.zeros((THOUGHTS, count), device=self.device)
         self.hive_target = torch.zeros((THOUGHTS, count), device=self.device)
         self.reg_advantage = torch.zeros((THOUGHTS, count, self.n_regions, self.n_regions), device=self.device)
@@ -1143,11 +1267,12 @@ class Hive:
         self.regular_mask = torch.tensor([s.drill[0] == 0 for s in self.worlds], device=self.device, dtype=torch.bool)
 
     def _reset_world(self, k: int, *, seed: int | None = None):
-        """Reset world `k` to a fresh island at t=0 after a completed 5-year episode."""
+        """Reset world `k` to a fresh island at t=0 after a completed or defeated 5-year episode."""
         if seed is None:
             seed = self._next_seed
             self._next_seed += 1
         s = w.new_world(seed, map_size=self.map_size)
+        s.clock[w.STRICT_EPISODE] = 1 if self.episode_ticks > 0 else 0
         self.worlds[k] = s
         if k == 0:
             self.world = s
@@ -1156,16 +1281,19 @@ class Hive:
         self.recall[k].zero_()
         if self.temporal_kv is not None and self.temporal_kv.shape[2] > k:
             self.temporal_kv[:, :, k].zero_()
+        if self.temporal_kv_valid is not None and self.temporal_kv_valid.shape[0] > k:
+            self.temporal_kv_valid[k].zero_()
         self.all_moods[k].zero_()
         self.heard[k].zero_()
         self.c_moods[k].zero_()
         self.c_heard[k].zero_()
-        self.forecast[k] = w.START_STORE / CROWD
+        self.forecast[k] = 0.0
         self.surprise[k] = 0.0
         self.last_losses[k] = 0
         self.last_laid[k] = 0
         self.broods[k] = 0
         self.ep_start_bio[k] = swarm_biomass(s)
+        self.ep_start_acq[k] = w.total_acquired(s)
         self._cpu_voice_ver = None
 
     def _new_optimizers(self):
@@ -1386,10 +1514,12 @@ class Hive:
                                device=aura.device, dtype=aura.dtype)
         return CEREBRATE_SCALE * c_raw.tanh() * aura
 
-    def _forward_thought(self, view, recall, kv):
+    def _forward_thought(self, view, recall, kv, kv_valid=None):
         model = self.brain.overmind
-        # XXL has a different input shape every thought until its sliding window fills.
-        fixed = model.temporal is None or (kv is not None and kv.shape[4] == TEMPORAL_WINDOW - 1)
+        # XXL has a different input shape every thought until its sliding window fills, and
+        # per-world reset masks bypass CUDA graphs so post-reset thoughts are strictly exact.
+        all_valid = kv_valid is None or bool(kv_valid.all())
+        fixed = model.temporal is None or (kv is not None and kv.shape[4] == TEMPORAL_WINDOW - 1 and all_valid)
         if self._use_graph and fixed and not torch.is_grad_enabled():
             key = (model, model.training, len(view), torch.get_float32_matmul_precision())
             if key != self._graph_key:
@@ -1403,7 +1533,7 @@ class Hive:
                 self._thought_graph = None
                 self._use_graph = False
                 warnings.warn(f"CUDA graph unavailable, continuing with eager thoughts: {exc}", RuntimeWarning)
-        return model(view[None], recall, kv_cache=kv, return_kv=True)
+        return model(view[None], recall, kv_cache=kv, kv_valid=kv_valid, return_kv=True)
 
     def _think(self, maps):
         n = maps.shape[0]
@@ -1437,11 +1567,14 @@ class Hive:
 
         before = self.recall[:n].clone()
         kv_in = self.temporal_kv
+        kv_valid_in = self.temporal_kv_valid
         if kv_in is not None and kv_in.shape[2] != n:
             kv_in = kv_in[:, :, :n] if kv_in.shape[2] > n else None
+        if kv_valid_in is not None and kv_valid_in.shape[0] != n:
+            kv_valid_in = kv_valid_in[:n] if kv_valid_in.shape[0] > n else None
         use_bf16 = torch.get_float32_matmul_precision() != "highest"
         with torch.autocast(self.device.type, torch.bfloat16, enabled=use_bf16):
-            raw, laying, recall, new_kv = self._forward_thought(v, before, kv_in)
+            raw, laying, recall, new_kv = self._forward_thought(v, before, kv_in, kv_valid_in)
             if use_cerebrates:
                 c_raw = self.brain.cerebrate(fv, aura, raw)
             else:
@@ -1449,12 +1582,18 @@ class Hive:
         self.raw[:n], self.recall[:n], self.c_raw[:n] = raw.float(), recall.float(), c_raw.float()
         if new_kv is not None:
             self.temporal_kv = new_kv.float().detach()
+            if self.brain.overmind._last_kv_valid is not None:
+                self.temporal_kv_valid = self.brain.overmind._last_kv_valid.detach().clone()
+            else:
+                self.temporal_kv_valid = torch.ones((n, new_kv.shape[4]), device=self.device, dtype=torch.bool)
         laying = tuple(t.float() for t in laying)
         self.last_hive_value[:n] = laying[2]
         self.last_reg_value[:n] = laying[8]
         self.last_forecast[:n] = laying[9]
         bio_now = np.array([swarm_biomass(s) for s in worlds], dtype=np.float64)
+        acq_now = np.array([w.total_acquired(s) for s in worlds], dtype=np.float64)
         self.info["biomass"] = float(bio_now[0]) * 100.0
+        self.info["acquired"] = float(acq_now[0]) * 100.0
         self.scatter[:n] = torch.randn_like(self.raw[:n]) * (SCATTER if self.learning and self.overmind_on else 0.0)
         if self.learning and use_cerebrates:
             self.c_scatter[:n] = torch.randn_like(self.c_raw[:n]) * CEREBRATE_SCATTER * (aura > 0).float()
@@ -1470,9 +1609,9 @@ class Hive:
             self.c_moods[:n].zero_()
             self.c_heard[:n].zero_()
         self.info["hive_value"] = float(laying[2][0].item()) * 100.0
-        # Absorbed Seer update directly from Overmind.forecast_head(whole).
+        # Absorbed Seer update directly from Overmind.forecast_head(whole) against cumulative acquisition.
         now_fc = laying[9].detach().cpu().numpy().astype(np.float64)
-        error = (1.0 - self.patience) * bio_now[:, None] + self.patience * now_fc - self.forecast[:n]
+        error = (1.0 - self.patience) * acq_now[:, None] + self.patience * now_fc - self.forecast[:n]
         self.surprise[:n] = np.clip(SURPRISE * error, -2.0, 2.0) if self.thoughts else 0.0
         self.forecast[:n] = now_fc
         self.thoughts += 1
@@ -1518,9 +1657,13 @@ class Hive:
         before_kv = (self.temporal_kv.clone()
                      if self.learning and (self.t == 0 or self.t == ROLLOUT) and self.temporal_kv is not None
                      else None)
+        before_kv_valid = (self.temporal_kv_valid.clone()
+                           if self.learning and (self.t == 0 or self.t == ROLLOUT) and self.temporal_kv_valid is not None
+                           else None)
         if starting or self.since_thought >= THOUGHT_EVERY:
             for s in worlds:
                 s.bio_delta[:] = 0.0
+                s.bio_acquired[:] = 0.0
             self._think(self._survey())
             self.since_thought = 0
         self.since_thought += 1
@@ -1552,7 +1695,9 @@ class Hive:
                 act_logp, sig_logp = self.brain(
                     stats, voice_at(self.heard[:n], c_field, index, pos, stats[:, w.LINK], stats[:, w.CEREB_AURA]))
                 action, signal = self._sample(act_logp), self._sample(sig_logp)
-                logp = act_logp.gather(1, action[:, None])[:, 0] + sig_logp.gather(1, signal[:, None])[:, 0]
+                a_lp = act_logp.gather(1, action[:, None])[:, 0]
+                s_lp = sig_logp.gather(1, signal[:, None])[:, 0]
+                logp = a_lp + s_lp
                 value = self.brain.judge(stats)
                 chosen = torch.stack([action, signal]).cpu().numpy()
                 self.all_actions[world, unit], self.all_signals[world, unit] = chosen
@@ -1573,9 +1718,10 @@ class Hive:
                 m.hive_value[k] = self.last_hive_value
                 m.reg_value[k] = self.last_reg_value
                 m.forecast_pred[k] = self.last_forecast
-                m.hive_biomass[k] = torch.tensor([swarm_biomass(s) for s in self.worlds],
+                m.hive_biomass[k] = torch.tensor([w.total_acquired(s) for s in self.worlds],
                                                  device=self.device, dtype=torch.float32)
                 m.hive_done[k].zero_()
+                m.hive_trunc[k].zero_()
                 m.lay_active[k].zero_()
                 if self.last_lay is not None:
                     (act_m, l_kind, l_reg, l_str, l_morph, l_wlp, l_plp, l_slp, l_mlp, l_tz, l_tlp, l_leg, l_mw) = self.last_lay
@@ -1597,13 +1743,21 @@ class Hive:
                     m.node_pos[k, wi, :, 1] = s.n_x
                     m.node_role[k, wi] = np.where(s.n_alive, s.n_role, 0)
                     m.node_inflow[k, wi] = s.n_inflow
+                    m.node_hp[k, wi] = s.n_hp
+                    m.node_age[k, wi] = s.n_age
+                    m.node_moving[k, wi] = s.n_moving.astype(np.float32)
+                    m.node_pull[k, wi] = s.n_pull
             if t == 0:
                 m.recall = before
                 m.temporal_kv = before_kv
+                m.temporal_kv_valid = before_kv_valid
             m.valid[t] = alive
+            m.uid[t] = 0
             if len(slots):
+                uids = np.stack([s.u_uid for s in worlds])
                 m.stats[t, slots], m.pos[t, slots], m.choice[t, slots] = senses, here, chosen.T
-                m.logp[t, idx], m.value[t, idx] = logp, value
+                m.uid[t, slots] = uids[world, unit]
+                m.logp[t, idx], m.act_logp[t, idx], m.sig_logp[t, idx], m.value[t, idx] = logp, a_lp, s_lp, value
 
         self.crowd_ticks += 1
         self._step()
@@ -1616,20 +1770,30 @@ class Hive:
             self.t += 1
             if self.t % THOUGHT_EVERY == 0:
                 k_done = self.t // THOUGHT_EVERY - 1
-                reg_d = np.stack([s.bio_delta for s in self.worlds]).astype(np.float32) / 100.0
-                r_hive = reg_d.sum(axis=(1, 2))
-                self.recording.reg_reward[k_done] = torch.from_numpy(reg_d).to(self.device)
+                reg_acq = np.stack([s.bio_acquired for s in self.worlds]).astype(np.float32) / 100.0
+                r_hive = reg_acq.sum(axis=(1, 2))
+                self.recording.reg_reward[k_done] = torch.from_numpy(reg_acq).to(self.device)
                 self.recording.hive_reward[k_done] = torch.from_numpy(r_hive).to(self.device)
-                # Finite 5-year episode termination: record total biomass gained and reset cleanly.
+                # Finite 5-year episode termination & genuine defeat (separate from warmup truncation).
                 if self.episode_ticks > 0:
                     for wi, s in enumerate(self.worlds):
-                        if int(s.clock[w.TICK]) >= self._ep_limits[wi]:
-                            self.recording.hive_done[k_done, wi] = True
-                            if not self._ep_warmup[wi]:
-                                gain = (swarm_biomass(s) - self.ep_start_bio[wi]) * 100.0
-                                self.info["ep_biomass_gain"] = float(gain)
-                                self.completed_gains.append(float(gain))
+                        defeated = int(s.clock[w.DEFEATED]) != 0
+                        time_up = int(s.clock[w.TICK]) >= self._ep_limits[wi]
+                        if defeated or time_up:
+                            is_trunc = (not defeated) and self._ep_warmup[wi]
+                            if is_trunc:
+                                self.recording.hive_trunc[k_done, wi] = True
+                            else:
+                                self.recording.hive_done[k_done, wi] = True
+                                acq_gain = (w.total_acquired(s) - self.ep_start_acq[wi]) * 100.0
+                                net_gain = (swarm_biomass(s) - self.ep_start_bio[wi]) * 100.0
+                                self.info["ep_acquired"] = float(acq_gain)
+                                self.info["ep_biomass_gain"] = float(net_gain)
+                                self.completed_gains.append(float(acq_gain))
+                                self.completed_net_gains.append(float(net_gain))
                                 self.episodes_done += 1
+                                if defeated:
+                                    self.defeats += 1
                             self._ep_limits[wi] = self.episode_ticks
                             self._ep_warmup[wi] = False
                             self._reset_world(wi)
@@ -1816,22 +1980,107 @@ class Hive:
             if s1 > cap:
                 block.mul_(cap / s1)
 
+    @staticmethod
+    def _stratified_sample_mask(ticks_n: int, fighter_mask: torch.Tensor, max_samples: int,
+                                device: torch.device) -> torch.Tensor:
+        """Bounded stratified subsampling: total <= max_samples and guaranteed coverage for both castes."""
+        keep = torch.ones(ticks_n, device=device, dtype=torch.bool)
+        if ticks_n <= max_samples:
+            return keep
+        f_idx = fighter_mask.nonzero().flatten()
+        w_idx = (~fighter_mask).nonzero().flatten()
+        n_f, n_w = len(f_idx), len(w_idx)
+        if n_f == 0:
+            w_keep, f_keep = max_samples, 0
+        elif n_w == 0:
+            w_keep, f_keep = 0, max_samples
+        else:
+            f_min = min(n_f, max(1, int(max_samples * FIGHTER_SHARE)))
+            w_min = min(n_w, max(1, int(max_samples * (1.0 - FIGHTER_SHARE))))
+            rem = max_samples - f_min - w_min
+            f_extra = min(n_f - f_min, rem)
+            w_extra = min(n_w - w_min, rem - f_extra)
+            f_keep = f_min + f_extra
+            w_keep = w_min + w_extra
+        keep.zero_()
+        if f_keep > 0:
+            sel_f = f_idx[torch.randperm(n_f, device=device)[:f_keep]]
+            keep[sel_f] = True
+        if w_keep > 0:
+            sel_w = w_idx[torch.randperm(n_w, device=device)[:w_keep]]
+            keep[sel_w] = True
+        return keep
+
+    @torch.no_grad()
+    def _compute_settled_context(self, m):
+        """Run a single reset-masked no-grad pass over the rollout to obtain shared Overmind contexts."""
+        n_w = len(self.worlds)
+        chunk_w = min(32, 3 * max(1, (w.SIZE // self.map_size) ** 2))
+        rm_all = self.rollout_reset_mask
+        use_bf16 = torch.get_float32_matmul_precision() != "highest"
+        raw_chunks, cg_chunks, cs_chunks = [], [], []
+        with torch.autocast(self.device.type, torch.bfloat16, enabled=use_bf16):
+            for s_i in range(0, n_w, chunk_w):
+                e_i = min(n_w, s_i + chunk_w)
+                kv_c = None if m.temporal_kv is None else m.temporal_kv[:, :, s_i:e_i]
+                kvv_c = None if m.temporal_kv_valid is None else m.temporal_kv_valid[s_i:e_i]
+                rm, lay, _ = self.brain.overmind(
+                    m.views[:, s_i:e_i], m.recall[s_i:e_i], kv_cache=kv_c, kv_valid=kvv_c,
+                    reset_mask=rm_all[:, s_i:e_i],
+                )
+                raw_chunks.append(rm.float().view(THOUGHTS, e_i - s_i, *rm.shape[1:]))
+                cg_chunks.append(lay[10].float().view(THOUGHTS, e_i - s_i, -1))
+                cs_chunks.append(lay[11].float().view(THOUGHTS, e_i - s_i, *lay[11].shape[1:]))
+        settled_raw = torch.cat(raw_chunks, dim=1).flatten(0, 1)
+        settled_cg = torch.cat(cg_chunks, dim=1).flatten(0, 1)
+        settled_cs = torch.cat(cs_chunks, dim=1).flatten(0, 1)
+        settled_moods = self._voice(settled_raw + m.scatter.flatten(0, 1))
+        aura_all = m.aura.flatten(0, 1).float()
+        if self.overmind_on and self.cerebrates_on and aura_all.any():
+            fv_all = m.fine_views.flatten(0, 1).float()
+            settled_c_raw = self.brain.cerebrate(fv_all, aura_all, settled_raw).float()
+            c_sc_all = m.c_scatter.flatten(0, 1).float()
+            settled_c_moods = self._cerebrate_voice(settled_c_raw + c_sc_all, aura_all)
+        else:
+            settled_c_raw = None
+            settled_c_moods = None
+        return settled_raw, settled_moods, settled_c_raw, settled_c_moods, settled_cg, settled_cs
+
+    @staticmethod
+    def _cereb_features(m, nk, nw, node_id, device):
+        """Build per-Cerebrate local state vector (hp, age, inflow, moving, role_onehot)."""
+        hp = torch.from_numpy(m.node_hp[nk, nw, node_id] / w.OUTPOST_HP).to(device).unsqueeze(-1)
+        age = torch.from_numpy(np.minimum(1.0, m.node_age[nk, nw, node_id] / 2000.0)).to(device).unsqueeze(-1)
+        inflow = torch.from_numpy(np.log1p(np.maximum(0.0, m.node_inflow[nk, nw, node_id]))).to(device).unsqueeze(-1)
+        moving = torch.from_numpy(m.node_moving[nk, nw, node_id]).to(device).unsqueeze(-1)
+        role_i = torch.from_numpy(m.node_role[nk, nw, node_id] - 1).to(device).long().clamp(0, w.CEREBRATE_BROODS - 1)
+        role_oh = F.one_hot(role_i, num_classes=w.CEREBRATE_BROODS).float()
+        return torch.cat((hp, age, inflow, moving, role_oh), dim=-1)
+
     def _finish_rollout(self, next_value):
         while self.lessons:
             self._learn_one()
         self.recording, self.studying = self.studying, self.recording
         self.t = 0
         m = self.studying
-        not_done = (~m.hive_done).float()
+        not_term = (~m.hive_done).float()
+        not_reset = (~(m.hive_done | m.hive_trunc)).float()
 
-        # 1. Centralized Overmind global 5-year biomass GAE (exact terminal cutoff at Year 5).
+        # Build per-step reset mask for exact GRU & Temporal KV boundary isolation during replay.
+        rm = torch.zeros((THOUGHTS, len(self.worlds)), device=self.device, dtype=torch.bool)
+        rm[1:] = m.hive_done[:-1] | m.hive_trunc[:-1]
+        self.rollout_reset_mask = rm
+
+        # 1. Centralized Overmind global 5-year external acquisition GAE:
+        #    - True terminal (Year 5 or defeat): bootstrap = 0.0 and cut trace.
+        #    - Warmup truncation: bootstrap = V_k (non-terminal) and cut trace so new episode never leaks in.
         hive_adv = torch.zeros_like(m.hive_value)
         h_run = torch.zeros_like(self.last_hive_value)
         for k in reversed(range(THOUGHTS)):
             nxt = self.last_hive_value if k == THOUGHTS - 1 else m.hive_value[k + 1]
-            nd = not_done[k]
-            delta = m.hive_reward[k] + GAMMA_HIVE * nxt * nd - m.hive_value[k]
-            h_run = delta + GAMMA_HIVE * LAMBDA_HIVE * nd * h_run
+            nxt_boot = torch.where(m.hive_trunc[k], m.hive_value[k], nxt * not_term[k])
+            delta = m.hive_reward[k] + GAMMA_HIVE * nxt_boot - m.hive_value[k]
+            h_run = delta + GAMMA_HIVE * LAMBDA_HIVE * not_reset[k] * h_run
             hive_adv[k] = h_run
         self.hive_target = hive_adv + m.hive_value
         reg = self.regular_mask
@@ -1843,37 +2092,39 @@ class Hive:
         if (m.lay_active & reg[None, :]).any():
             self.brood_rounds += 1
 
-        # 2. Centralized Overmind spatial per-region biomass GAE (zero independent rewards).
+        # 2. Centralized Overmind spatial per-region acquisition GAE (same terminal vs truncation handling).
         reg_adv = torch.zeros_like(m.reg_value)
         r_run = torch.zeros_like(self.last_reg_value)
         for k in reversed(range(THOUGHTS)):
             nxt_r = self.last_reg_value if k == THOUGHTS - 1 else m.reg_value[k + 1]
-            nd = not_done[k, :, None, None]
-            delta_r = m.reg_reward[k] + GAMMA_HIVE * nxt_r * nd - m.reg_value[k]
-            r_run = delta_r + GAMMA_HIVE * LAMBDA_HIVE * nd * r_run
+            nt = not_term[k, :, None, None]
+            nr = not_reset[k, :, None, None]
+            tr = m.hive_trunc[k, :, None, None]
+            nxt_boot_r = torch.where(tr, m.reg_value[k], nxt_r * nt)
+            delta_r = m.reg_reward[k] + GAMMA_HIVE * nxt_boot_r - m.reg_value[k]
+            r_run = delta_r + GAMMA_HIVE * LAMBDA_HIVE * nr * r_run
             reg_adv[k] = r_run
         self.reg_target = reg_adv + m.reg_value
         self.reg_advantage = (reg_adv - reg_adv.mean()) / (reg_adv.std() + 1e-4)
 
-        # 3. Absorbed multi-horizon Seer targets directly from conserved total biomass.
+        # 3. Absorbed multi-horizon Seer targets directly from cumulative external acquisition.
         pat = torch.tensor(self.patience, device=self.device, dtype=torch.float32)
         fc_t = torch.empty_like(m.forecast_pred)
         ahead = self.last_forecast.clone()
         for k in reversed(range(THOUGHTS)):
-            nd = not_done[k, :, None]
-            bio_k = m.hive_biomass[k, :, None]
-            ahead = (1.0 - pat) * bio_k + pat * ahead * nd + (1.0 - nd) * pat * bio_k
+            nt = not_term[k, :, None]
+            tr = m.hive_trunc[k, :, None]
+            acq_k = m.hive_biomass[k, :, None]
+            nxt_fc = torch.where(tr, m.forecast_pred[k], ahead * nt + (1.0 - nt) * acq_k)
+            ahead = (1.0 - pat) * acq_k + pat * nxt_fc
             fc_t[k] = ahead
         self.forecast_target = fc_t
 
-        # 4. Centralized Overmind Credit Field: global 5-year advantage + spatial regional advantage.
-        cent_credit = (
-            HIVE_VOICE_BLEND * self.hive_advantage.clamp(-3.0, 3.0)[:, :, None, None]
-            + (1.0 - HIVE_VOICE_BLEND) * self.reg_advantage.clamp(-3.0, 3.0)
-        )  # (THOUGHTS, W, R, R)
-        self._credit_voice(cent_credit)
+        # 4. Shared Overmind world context (reset-masked) + Individual Action-Conditioned Counterfactual Credit
+        #    for EVERY living drone, Cerebrate migration decision, and Cerebrate tactical decision.
+        (self.settled_raw, self.settled_moods, self.settled_c_raw,
+         self.settled_c_moods, self.settled_ctx_g, self.settled_ctx_s) = self._compute_settled_context(m)
 
-        # 5. Assign centralized Overmind credit directly to every active drone (zero independent rewards).
         ticks, units = np.nonzero(m.valid)
         self.info["reward"] = float(m.hive_reward.mean().item() * 100.0)
         self.sample_t = torch.from_numpy(ticks).to(self.device)
@@ -1882,32 +2133,46 @@ class Hive:
         s_stats = torch.from_numpy(m.stats[keep]).to(self.device)
         s_pos = torch.from_numpy(m.pos[keep]).to(self.device)
         s_choice = torch.from_numpy(m.choice[keep]).to(self.device)
+        s_uid = torch.from_numpy(m.uid[keep]).to(self.device)
+        s_act_lp = m.act_logp[self.sample_t, self.sample_u]
+        s_sig_lp = m.sig_logp[self.sample_t, self.sample_u]
         s_logp = m.logp[self.sample_t, self.sample_u]
-        s_val = m.value[self.sample_t, self.sample_u]
         if len(ticks):
             s_world = self.sample_u // w.MAX_UNITS
             s_th = (self.sample_t // THOUGHT_EVERY) * len(self.worlds) + s_world
-            cent_map = cent_credit.flatten(0, 1).unsqueeze(1)  # (THOUGHTS*W, 1, R, R)
-            drone_target = mood_at(cent_map, s_th, s_pos, cell=REGION)[:, 0]
-            drone_adv = drone_target - s_val
+            # Team-grounded realized future acquisition target (delayed sacrifices get full team future return;
+            # each sample is keyed by exact (t, slot, uid) so slot reuse after death never leaks across drones).
+            hive_t_flat = self.hive_target.flatten(0, 1)
+            reg_t_flat = self.reg_target.flatten(0, 1).unsqueeze(1)
+            q_target = hive_t_flat[s_th] + 0.5 * mood_at(reg_t_flat, s_th, s_pos, cell=REGION)[:, 0]
+            with torch.no_grad():
+                msg = voice_at(self.settled_moods, self.settled_c_moods, s_th, s_pos,
+                               s_stats[:, w.LINK], s_stats[:, w.CEREB_AURA])
+                act_lp_cur, sig_lp_cur = self.brain(s_stats, msg)
+                _, _, adv_act, adv_sig = self.brain.overmind.drone_individual_credit(
+                    self.settled_ctx_g, self.settled_ctx_s, s_th, s_pos, s_stats, msg,
+                    act_lp_cur.exp(), sig_lp_cur.exp(), s_choice[:, 0], s_choice[:, 1],
+                )
         else:
-            drone_target = s_val.new_zeros(0)
-            drone_adv = s_val.new_zeros(0)
-        self.sample = [s_stats, s_pos, s_choice, s_logp, drone_adv, drone_target]
+            q_target = s_logp.new_zeros(0)
+            adv_act = s_logp.new_zeros(0)
+            adv_sig = s_logp.new_zeros(0)
+
+        # 5. Route Overmind individual counterfactual credit to macro voice & Cerebrate tactical/migration heads.
+        self._credit_voice(s_stats, s_pos, adv_act, adv_sig)
+
+        self.sample = [s_stats, s_pos, s_choice, s_act_lp, s_sig_lp, s_logp, adv_act, adv_sig, q_target, s_uid]
 
         # Scale Overmind backward world-chunk cap inversely with token area so 6 GB GPUs stay under WDDM
         # at 256x256 (3 worlds) while small curriculum islands (e.g. 64x64) saturate the GPU in 1-2 passes.
         world_cap = min(32, 3 * max(1, (w.SIZE // self.map_size) ** 2))
         per_lesson = min(world_cap, max(WORLDS_PER_LESSON, len(self.worlds) // 2))
         self.lessons = []
-        self.settled_moods = None
-        self.settled_c_moods = None
         where = self.sample_u // w.MAX_UNITS
-        crowd = self.sample[0][:, w.KIND] < 0.5
+        fighter_mask = s_stats[:, w.KIND] > 0.5
         if len(ticks) > MAX_SAMPLES:
-            fighters = len(ticks) - int(crowd.sum())
-            skip = 1 - max(0, MAX_SAMPLES - fighters) / max(1, len(ticks) - fighters)
-            where = where.masked_fill(crowd & (torch.rand(len(ticks), device=self.device) < skip), -1)
+            strat_keep = self._stratified_sample_mask(len(ticks), fighter_mask, MAX_SAMPLES, self.device)
+            where = where.masked_fill(~strat_keep, -1)
         overmind_lessons, drone_lessons = [], []
         for epoch in range(EPOCHS):
             for group in torch.randperm(len(self.worlds)).split(per_lesson):
@@ -1930,60 +2195,183 @@ class Hive:
         if self.rounds % SHRINK_EVERY == 0:
             self._stay_young()
 
-    def _credit_voice(self, cent_credit):
-        """Route Overmind centralized credit to macro voice channels & Cerebrate fine tactical grids.
+    @torch.no_grad()
+    def _credit_voice(self, all_stats, all_pos, sample_adv_act, sample_adv_sig):
+        """Route Overmind individual counterfactual credit to macro voice & Cerebrate tactical/migration heads.
 
-        Uses zero independent drone rewards: every listener (drone or Cerebrate) is graded strictly
-        by the Overmind's centralized 5-year + spatial biomass credit field.
+        Uses zero independent drone rewards:
+          * Listening drones contribute their individual action-conditioned COMA advantage.
+          * Living Cerebrates contribute their individual migration counterfactual advantage
+            against CEREB_ALT_K policy alternatives (including staying rooted).
+          * Active Cerebrate fine tactical cells combine individual tactical counterfactual advantage
+            against CEREB_ALT_K policy alternatives with listening drones' individual advantages.
         """
         m = self.studying
         n_reg, n_fine = self.n_regions, self.n_fine
-        count = THOUGHTS * len(self.worlds)
-        valid = m.valid[::THOUGHT_EVERY]
-        k, slot = (torch.from_numpy(a).to(self.device, non_blocking=True) for a in np.nonzero(valid))
-        pos = torch.from_numpy(m.pos[::THOUGHT_EVERY][valid]).to(self.device, non_blocking=True)
-        stats = torch.from_numpy(m.stats[::THOUGHT_EVERY][valid]).to(self.device, non_blocking=True)
-        call = call_for(stats)
-        linked = stats[:, w.LINK] > 0.5
-        listeners_idx = linked.nonzero().flatten()
-        w_id = slot // w.MAX_UNITS
-        th_flat = k * len(self.worlds) + w_id
-        cent_flat = cent_credit.flatten(0, 1)  # (THOUGHTS*W, R, R)
-        # Sample centralized Overmind credit at each listening drone's position.
-        drone_c = mood_at(cent_flat.unsqueeze(1), th_flat, pos, cell=REGION)[:, 0] if len(pos) else pos.new_zeros(0, dtype=torch.float32)
+        n_w = len(self.worlds)
+        count = THOUGHTS * n_w
 
-        group = th_flat * CALLS + call
-        both = credit_regions(drone_c[listeners_idx], group[listeners_idx], pos[listeners_idx],
-                              count * CALLS, REGION, n_reg).unflatten(1, (count, CALLS))
+        # 1. Individual listening drone credit at thought boundaries (t % THOUGHT_EVERY == 0).
+        at_th = (self.sample_t % THOUGHT_EVERY) == 0
+        if at_th.any():
+            idx_th = at_th.nonzero().flatten()
+            th_k = self.sample_t[idx_th] // THOUGHT_EVERY
+            slot = self.sample_u[idx_th]
+            w_id = slot // w.MAX_UNITS
+            th_flat = th_k * n_w + w_id
+            pos = all_pos[idx_th]
+            stats = all_stats[idx_th]
+            drone_c = sample_adv_act[idx_th] + 0.25 * sample_adv_sig[idx_th]
+            if len(drone_c) > 1:
+                drone_c = ((drone_c - drone_c.mean()) / (drone_c.std() + 1e-4)).clamp(-3.0, 3.0)
+            call = call_for(stats)
+            group = th_flat * CALLS + call
+            linked_idx = (stats[:, w.LINK] > 0.5).nonzero().flatten()
+            both = credit_regions(drone_c[linked_idx], group[linked_idx], pos[linked_idx],
+                                  count * CALLS, REGION, n_reg).unflatten(1, (count, CALLS))
+            brood_in = (stats[:, w.CEREB_AURA] > 0.0).nonzero().flatten()
+            fboth = credit_regions(drone_c[brood_in], group[brood_in], pos[brood_in], count * CALLS,
+                                   CEREBRATE_CELL, n_fine).unflatten(1, (count, CALLS))
+        else:
+            both = torch.zeros((2, count, CALLS, n_reg, n_reg), device=self.device)
+            fboth = torch.zeros((2, count, CALLS, n_fine, n_fine), device=self.device)
 
-        # Route centralized Overmind credit to Cerebrate migration channels (DRONE_CALLS..CALLS-1).
-        n_pos_t = torch.from_numpy(m.node_pos).to(self.device)
-        n_role_t = torch.from_numpy(m.node_role).to(self.device)
-        active_n = n_role_t[:, :, 1:] >= 1
-        nk, nw, nn_idx = active_n.nonzero().unbind(1)
-        if len(nk):
-            node_id = nn_idx + 1
-            nrole = n_role_t[nk, nw, node_id]
-            ncoords = n_pos_t[nk, nw, node_id]
-            nth = nk * len(self.worlds) + nw
-            ncred = mood_at(cent_flat.unsqueeze(1), nth, ncoords, cell=REGION)[:, 0]
+        # 2. Individual Cerebrate migration counterfactual credit (DRONE_CALLS..CALLS-1).
+        active_n = m.node_role[:, :, 1:] >= 1
+        nk_np, nw_np, nn_np = np.nonzero(active_n)
+        if len(nk_np):
+            node_id = nn_np + 1
+            nk = torch.from_numpy(nk_np).to(self.device)
+            nw = torch.from_numpy(nw_np).to(self.device)
+            nth = nk * n_w + nw
+            ncoords = torch.from_numpy(m.node_pos[nk_np, nw_np, node_id]).to(self.device)
+            nrole = torch.from_numpy(m.node_role[nk_np, nw_np, node_id]).to(self.device).long()
+            c_feat = self._cereb_features(m, nk_np, nw_np, node_id, self.device)
+            cmd_taken = torch.from_numpy(m.node_pull[nk_np, nw_np, node_id]).to(self.device).float()
+            q_taken = self.brain.overmind.cereb_move_q(
+                self.settled_ctx_g, self.settled_ctx_s, nth, ncoords, c_feat, cmd_taken,
+            )
+            # Counterfactual baseline over CEREB_ALT_K policy alternatives (mean, stay-rooted 0, + Gaussian samples).
+            raw_nodes = self.settled_raw[:, MOODS + 2 * DRONE_CALLS:]
+            mu_all = mood_at(raw_nodes, nth, ncoords, cell=REGION).view(-1, NODE_CALLS, 2)
+            mu_raw = mu_all[torch.arange(len(nth), device=self.device), (nrole - 1).clamp(0, NODE_CALLS - 1)]
+            alts = [mu_raw.tanh(), torch.zeros_like(mu_raw)]
+            for _ in range(CEREB_ALT_K - 2):
+                alts.append((mu_raw + torch.randn_like(mu_raw) * SCATTER).tanh())
+            alt_cmd = torch.stack(alts, dim=0)  # (K, N, 2)
+            k_n = alt_cmd.shape[0]
+            q_alt = self.brain.overmind.cereb_move_q(
+                self.settled_ctx_g, self.settled_ctx_s,
+                nth.repeat(k_n), ncoords.repeat(k_n, 1), c_feat.repeat(k_n, 1), alt_cmd.flatten(0, 1),
+            ).view(k_n, -1).mean(dim=0)
+            ncred = q_taken - q_alt
+            if len(ncred) > 1:
+                ncred = ((ncred - ncred.mean()) / (ncred.std() + 1e-4)).clamp(-3.0, 3.0)
             ngrp = nth * CALLS + (DRONE_CALLS + nrole - 1)
             nboth = credit_regions(ncred, ngrp, ncoords, count * CALLS, REGION, n_reg).unflatten(1, (count, CALLS))
             both[:, :, DRONE_CALLS:] = both[:, :, DRONE_CALLS:] + nboth[:, :, DRONE_CALLS:]
 
         credit_m, listeners = torch.cat((both[:, :, :DRONE_CALLS].sum(2, keepdim=True), both), 2)
         self.listened = listeners > 0.1
-        # Average credit per listener weight (cleanly bounded by cent_credit, never scaled by drone count).
         self.voice_credit = (credit_m / listeners.clamp(min=0.1)) * self.listened.float()
 
-        # Fine 4x4 tactical voice credit for Cerebrates: Overmind centralized credit gated by brood aura.
-        brood_in = (stats[:, w.CEREB_AURA] > 0.0).nonzero().flatten()
-        fboth = credit_regions(drone_c[brood_in], group[brood_in], pos[brood_in], count * CALLS,
-                               CEREBRATE_CELL, n_fine).unflatten(1, (count, CALLS))
+        # 3. Individual Cerebrate fine 4x4 tactical counterfactual credit inside grown Cerebrate auras.
         fcredit, flisteners = torch.cat((fboth[:, :, :DRONE_CALLS].sum(2, keepdim=True), fboth), 2)
         in_aura = m.aura.flatten(0, 1) > 0
         self.c_listened = (flisteners > 0.1) & in_aura
-        self.c_voice_credit = (fcredit / flisteners.clamp(min=0.1)) * self.c_listened.float()
+        drone_fine_c = (fcredit / flisteners.clamp(min=0.1)) * self.c_listened.float()
+
+        if self.settled_c_raw is not None and bool(in_aura.any()):
+            aura_flat = m.aura.flatten(0, 1).float()  # (count, 1, F, F)
+            fv_flat = m.fine_views.flatten(0, 1).float()  # (count, C_f, F, F)
+            c_said_flat = m.c_said.flatten(0, 1).float()  # (count, MESSAGES, F, F)
+            act_th, _, fy, fx = (aura_flat > 0).nonzero().unbind(1)
+            # Cap tactical critic evaluation to at most 8,192 fine cells per rollout to stay fast on 6 GB VRAM.
+            if len(act_th) > 8192:
+                perm = torch.randperm(len(act_th), device=self.device)[:8192]
+                act_th, fy, fx = act_th[perm], fy[perm], fx[perm]
+            fpos = torch.stack((fy * CEREBRATE_CELL + CEREBRATE_CELL // 2,
+                                fx * CEREBRATE_CELL + CEREBRATE_CELL // 2), dim=-1)
+            fobs = fv_flat[act_th, :, fy, fx]
+            faura = aura_flat[act_th, :, fy, fx]
+            c_taken = CEREBRATE_SCALE * c_said_flat[act_th, :, fy, fx].tanh() * faura
+            q_tac_taken = self.brain.overmind.cereb_tac_q(
+                self.settled_ctx_g, self.settled_ctx_s, act_th, fpos, fobs, faura, c_taken,
+            )
+            c_mu = self.settled_c_raw[act_th, :, fy, fx]
+            tac_alts = [CEREBRATE_SCALE * c_mu.tanh() * faura, torch.zeros_like(c_taken)]
+            for _ in range(CEREB_ALT_K - 2):
+                tac_alts.append(CEREBRATE_SCALE * (c_mu + torch.randn_like(c_mu) * CEREBRATE_SCATTER).tanh() * faura)
+            alt_tac = torch.stack(tac_alts, dim=0)  # (K, M, MESSAGES)
+            k_t = alt_tac.shape[0]
+            q_tac_alt = self.brain.overmind.cereb_tac_q(
+                self.settled_ctx_g, self.settled_ctx_s,
+                act_th.repeat(k_t), fpos.repeat(k_t, 1), fobs.repeat(k_t, 1),
+                faura.repeat(k_t, 1), alt_tac.flatten(0, 1),
+            ).view(k_t, -1).mean(dim=0)
+            tac_adv = q_tac_taken - q_tac_alt
+            if len(tac_adv) > 1:
+                tac_adv = ((tac_adv - tac_adv.mean()) / (tac_adv.std() + 1e-4)).clamp(-3.0, 3.0)
+            tac_map = torch.zeros((count, 1, n_fine, n_fine), device=self.device)
+            tac_mask = torch.zeros((count, 1, n_fine, n_fine), device=self.device, dtype=torch.bool)
+            tac_map[act_th, 0, fy, fx] = tac_adv
+            tac_mask[act_th, 0, fy, fx] = True
+            self.c_listened = self.c_listened | tac_mask.expand_as(self.c_listened)
+            self.c_voice_credit = torch.where(
+                (flisteners > 0.1) & in_aura,
+                0.5 * drone_fine_c + 0.5 * tac_map,
+                tac_map * tac_mask.float(),
+            )
+        else:
+            self.c_voice_credit = drone_fine_c
+
+    def _cereb_q_loss(self, ctx_g, ctx_s, group):
+        """Train Overmind's individual Cerebrate migration & tactical Q-critics on realized future acquisition."""
+        m = self.studying
+        n_g = len(group)
+        grp_np = group.cpu().numpy()
+        hive_t = self.hive_target[:, group].flatten(0, 1)  # (T*n_g,)
+        reg_t = self.reg_target[:, group].flatten(0, 1).unsqueeze(1)  # (T*n_g, 1, R, R)
+        loss = ctx_g.sum() * 0.0
+        n_terms = 0
+
+        # 1. Cerebrate migration Q-critic loss
+        roles_g = m.node_role[:, grp_np, 1:]
+        nk_np, ng_np, nn_np = np.nonzero(roles_g >= 1)
+        if len(nk_np):
+            nw_np = grp_np[ng_np]
+            node_id = nn_np + 1
+            nth = torch.from_numpy(nk_np * n_g + ng_np).to(self.device).long()
+            ncoords = torch.from_numpy(m.node_pos[nk_np, nw_np, node_id]).to(self.device)
+            c_feat = self._cereb_features(m, nk_np, nw_np, node_id, self.device)
+            cmd = torch.from_numpy(m.node_pull[nk_np, nw_np, node_id]).to(self.device).float()
+            q_pred = self.brain.overmind.cereb_move_q(ctx_g, ctx_s, nth, ncoords, c_feat, cmd)
+            q_tgt = hive_t[nth] + 0.5 * mood_at(reg_t, nth, ncoords, cell=REGION)[:, 0]
+            loss = loss + F.smooth_l1_loss(q_pred, q_tgt, beta=0.1)
+            n_terms += 1
+
+        # 2. Cerebrate tactical voice Q-critic loss
+        aura_g = m.aura[:, group].flatten(0, 1).float()
+        if bool((aura_g > 0).any()):
+            fv_g = m.fine_views[:, group].flatten(0, 1).float()
+            c_said_g = m.c_said[:, group].flatten(0, 1).float()
+            act_th, _, fy, fx = (aura_g > 0).nonzero().unbind(1)
+            if len(act_th) > 4096:
+                perm = torch.randperm(len(act_th), device=self.device)[:4096]
+                act_th, fy, fx = act_th[perm], fy[perm], fx[perm]
+            fpos = torch.stack((fy * CEREBRATE_CELL + CEREBRATE_CELL // 2,
+                                fx * CEREBRATE_CELL + CEREBRATE_CELL // 2), dim=-1)
+            fobs = fv_g[act_th, :, fy, fx]
+            faura = aura_g[act_th, :, fy, fx]
+            c_taken = CEREBRATE_SCALE * c_said_g[act_th, :, fy, fx].tanh() * faura
+            q_tac = self.brain.overmind.cereb_tac_q(ctx_g, ctx_s, act_th, fpos, fobs, faura, c_taken)
+            q_tgt = hive_t[act_th] + 0.5 * mood_at(reg_t, act_th, fpos, cell=REGION)[:, 0]
+            loss = loss + F.smooth_l1_loss(q_tac, q_tgt, beta=0.1)
+            n_terms += 1
+
+        if n_terms > 0:
+            self.info["cereb_q_loss"] = float(loss.detach().item() / n_terms)
+        return loss
 
     def _voice_loss(self, raw, group):
         """Make variations likelier where the drones who heard them did well."""
@@ -2096,16 +2484,23 @@ class Hive:
         # each moment once while the drones go over it again.
         group, pick, with_overmind = self.lessons.pop()
         t, world, m = self.sample_t[pick], self.sample_u[pick] // w.MAX_UNITS, self.studying
-        stats, pos, choice, old_logp, advantage, target = (a[pick] for a in self.sample)
-        # Rethink the whole rollout in order, so recall is learned through time.
+        stats, pos, choice, old_act_lp, old_sig_lp, old_logp, adv_act, adv_sig, q_target, _uid = (
+            a[pick] for a in self.sample
+        )
+        # Rethink the whole rollout in order with exact per-world reset boundaries.
         c_raw = None
         laying = None
         has_aura = False
         with torch.autocast(self.device.type, torch.bfloat16):  # about twice as fast
             if with_overmind:
                 kv_g = None if m.temporal_kv is None else m.temporal_kv[:, :, group]
-                raw_moods, laying, _ = self.brain.overmind(m.views[:, group], m.recall[group], kv_cache=kv_g)
+                kvv_g = None if m.temporal_kv_valid is None else m.temporal_kv_valid[group]
+                rm_g = self.rollout_reset_mask[:, group]
+                raw_moods, laying, _ = self.brain.overmind(
+                    m.views[:, group], m.recall[group], kv_cache=kv_g, kv_valid=kvv_g, reset_mask=rm_g,
+                )
                 thought = t // THOUGHT_EVERY * len(group) + torch.searchsorted(group, world)
+                ctx_g, ctx_s = laying[10].float(), laying[11].float()
                 aura = m.aura[:, group].flatten(0, 1).float()
                 has_aura = bool(self.overmind_on and self.cerebrates_on and aura.any())
                 raw_moods = raw_moods.float()
@@ -2119,66 +2514,70 @@ class Hive:
                 scatter = m.scatter[:, group].flatten(0, 1)
                 macro_voice = self._voice(raw_moods + scatter)
             else:
-                if self.settled_moods is None:
-                    with torch.no_grad():
-                        n_w = len(self.worlds)
-                        chunk_w = min(32, 3 * max(1, (w.SIZE // self.map_size) ** 2))
-                        if n_w > chunk_w:
-                            chunks = []
-                            for s_i in range(0, n_w, chunk_w):
-                                e_i = min(n_w, s_i + chunk_w)
-                                kv_c = None if m.temporal_kv is None else m.temporal_kv[:, :, s_i:e_i]
-                                rm, _, _ = self.brain.overmind(m.views[:, s_i:e_i], m.recall[s_i:e_i], kv_cache=kv_c)
-                                chunks.append(rm.float().view(THOUGHTS, e_i - s_i, *rm.shape[1:]))
-                            settled_macro = torch.cat(chunks, dim=1).flatten(0, 1)
-                        else:
-                            settled_macro, _, _ = self.brain.overmind(m.views, m.recall, kv_cache=m.temporal_kv)
-                            settled_macro = settled_macro.float()
-                        self.settled_moods = self._voice(settled_macro + m.scatter.flatten(0, 1))
-                        aura_all = m.aura.flatten(0, 1).float()
-                        if self.overmind_on and self.cerebrates_on and aura_all.any():
-                            fv_all = m.fine_views.flatten(0, 1).float()
-                            settled_c = self.brain.cerebrate(fv_all, aura_all, settled_macro).float()
-                            c_sc_all = m.c_scatter.flatten(0, 1).float()
-                            self.settled_c_moods = self._cerebrate_voice(settled_c + c_sc_all, aura_all)
-                        else:
-                            self.settled_c_moods = None
+                if self.settled_moods is None or self.settled_ctx_g is None:
+                    (self.settled_raw, self.settled_moods, self.settled_c_raw,
+                     self.settled_c_moods, self.settled_ctx_g, self.settled_ctx_s) = self._compute_settled_context(m)
                 macro_voice, c_voice = self.settled_moods, self.settled_c_moods
+                ctx_g, ctx_s = self.settled_ctx_g, self.settled_ctx_s
                 thought = t // THOUGHT_EVERY * len(self.worlds) + world
                 raw_moods = None
-            act_logp, sig_logp = self.brain(
-                stats, voice_at(macro_voice, c_voice, thought, pos, stats[:, w.LINK], stats[:, w.CEREB_AURA]))
+            msg = voice_at(macro_voice, c_voice, thought, pos, stats[:, w.LINK], stats[:, w.CEREB_AURA])
+            act_logp, sig_logp = self.brain(stats, msg)
             value = self.brain.judge(stats)
+            q_act, q_sig = self.brain.overmind.drone_q(ctx_g, ctx_s, thought, pos, stats, msg.detach())
         act_logp, sig_logp, value = act_logp.float(), sig_logp.float(), value.float()
-        logp = act_logp.gather(1, choice[:, :1])[:, 0] + sig_logp.gather(1, choice[:, 1:])[:, 0]
+        q_act, q_sig = q_act.float(), q_sig.float()
+        a_lp = act_logp.gather(1, choice[:, :1])[:, 0]
+        s_lp = sig_logp.gather(1, choice[:, 1:])[:, 0]
+        logp = a_lp + s_lp
+        q_taken_act = q_act.gather(1, choice[:, :1])[:, 0]
+        q_taken_sig = q_sig.gather(1, choice[:, 1:])[:, 0]
         fighter = stats[:, w.KIND] > 0.5
         share = fighter.float().mean()
         boosted = share.clamp(min=FIGHTER_SHARE) * (share > 0)
         weight = torch.where(fighter, boosted / share.clamp(min=1e-6), (1 - boosted) / (1 - share).clamp(min=1e-6))
         weight = weight.clamp(max=10.0)
-        # Each kind is compared with its own kind.
+        # Normalize individual counterfactual action & signal advantages per caste.
         for mine in (fighter, ~fighter):
-            count = mine.sum().clamp(min=1)
-            mean = (advantage * mine).sum() / count
-            spread = ((advantage - mean).square() * mine).sum() / count
-            advantage = torch.where(mine, (advantage - mean) / (spread.sqrt() + 1e-6), advantage)
-        change = logp - old_logp
-        ratio = change.exp()
-        policy_loss = -(torch.min(ratio * advantage, ratio.clamp(1 - CLIP, 1 + CLIP) * advantage) * weight).mean()
-        value_loss = (F.smooth_l1_loss(value, target, reduction="none") * weight).mean()
+            cnt = mine.sum().clamp(min=1)
+            m_a = (adv_act * mine).sum() / cnt
+            s_a = ((adv_act - m_a).square() * mine).sum() / cnt
+            adv_act = torch.where(mine, (adv_act - m_a) / (s_a.sqrt() + 1e-5), adv_act)
+            m_s = (adv_sig * mine).sum() / cnt
+            s_s = ((adv_sig - m_s).square() * mine).sum() / cnt
+            adv_sig = torch.where(mine, (adv_sig - m_s) / (s_s.sqrt() + 1e-5), adv_sig)
+        ratio_a = (a_lp - old_act_lp).clamp(-5, 5).exp()
+        ratio_s = (s_lp - old_sig_lp).clamp(-5, 5).exp()
+        policy_a = -(torch.min(ratio_a * adv_act, ratio_a.clamp(1 - CLIP, 1 + CLIP) * adv_act) * weight).mean()
+        policy_s = -(torch.min(ratio_s * adv_sig, ratio_s.clamp(1 - CLIP, 1 + CLIP) * adv_sig) * weight).mean()
+        policy_loss = policy_a + 0.5 * policy_s
+        drone_q_loss = (
+            (F.smooth_l1_loss(q_taken_act, q_target, beta=0.1, reduction="none")
+             + F.smooth_l1_loss(q_taken_sig, q_target, beta=0.1, reduction="none")) * weight
+        ).mean()
+        value_loss = (F.smooth_l1_loss(value, q_target, reduction="none") * weight).mean()
         act_entropy = -(act_logp.exp() * act_logp).sum(1).mean()
         sig_entropy = -(sig_logp.exp() * sig_logp).sum(1).mean()
-        loss = policy_loss + VALUE_WEIGHT * value_loss - ENTROPY_WEIGHT * (act_entropy + sig_entropy)
+        loss = (
+            policy_loss
+            + IND_Q_WEIGHT * drone_q_loss
+            + 0.1 * VALUE_WEIGHT * value_loss
+            - ENTROPY_WEIGHT * (act_entropy + sig_entropy)
+        )
         if with_overmind and self.overmind_on:
             loss = loss + HIVE_LOSS_WEIGHT * self._hive_ppo_loss(laying, group)
+            loss = loss + IND_Q_WEIGHT * self._cereb_q_loss(ctx_g, ctx_s, group)
             loss = loss + VOICE_WEIGHT * self._voice_loss(raw_moods, group) + CALM * raw_moods.square().mean()
             if has_aura and c_raw is not None:
                 loss = loss + VOICE_WEIGHT * self._cerebrate_voice_loss(c_raw, group) + CALM * c_raw.square().mean()
         self._improve(loss)
+        self.info["drone_q_loss"] = float(drone_q_loss.detach().item())
 
+        change = logp - old_logp
+        ratio = change.clamp(-5, 5).exp()
         if not self.lessons or len(self.lessons) % 4 == 0:  # reading values back stalls the GPU
             kl, vl, ae, se = torch.stack(
-                [((ratio - 1) - change).mean(), value_loss, act_entropy, sig_entropy]
+                [((ratio - 1) - change).mean(), drone_q_loss, act_entropy, sig_entropy]
             ).tolist()
             self.info.update(
                 kl=kl, value_loss=vl,
@@ -2211,6 +2610,7 @@ class Hive:
         self.learning = on
         if on and self.temporal_kv is not None and self.temporal_kv.shape[2] != len(self.worlds):
             self.temporal_kv = None
+            self.temporal_kv_valid = None
         self.t = 0
         self.lessons.clear()
         self.thoughts = 0
@@ -2289,11 +2689,21 @@ class Hive:
                 "known": self.all_known,
                 "recall": self.recall,
                 **({"temporal_kv": self.temporal_kv} if self.temporal_kv is not None else {}),
+                **({"temporal_kv_valid": self.temporal_kv_valid} if self.temporal_kv_valid is not None else {}),
                 "moods": self.all_moods,
                 "forecast": torch.from_numpy(self.forecast),
                 "surprise": torch.from_numpy(self.surprise),
                 "rounds": self.rounds,
                 "episodes_done": self.episodes_done,
+                "defeats": self.defeats,
+                "completed_gains": list(self.completed_gains),
+                "completed_net_gains": list(self.completed_net_gains),
+                "ep_start_bio": torch.from_numpy(self.ep_start_bio),
+                "ep_start_acq": torch.from_numpy(self.ep_start_acq),
+                "ep_limits": list(self._ep_limits),
+                "ep_warmup": list(self._ep_warmup),
+                "next_seed": int(self._next_seed),
+                "trainer_meta": dict(self.trainer_meta),
                 "broods": self.broods,
                 "last_laid": torch.from_numpy(self.last_laid),
                 "last_losses": torch.from_numpy(self.last_losses),
@@ -2309,15 +2719,14 @@ class Hive:
         torch.save({"version": SAVE_VERSION, "map_size": self.map_size,
                     "brain": self.brain.state_dict(), "rounds": self.rounds}, path)
 
-    def load(self, path):
-        """Load a full save, or just a brain snapshot dropped into the current world (any curriculum map_size)."""
+    def load(self, path, *, weights_only=False):
+        """Load a full save (same-run resume) or brain-only transfer onto a new/different map."""
         data = read_checkpoint(path, self.device)
         size = _brain_size(data["brain"])
         if size != self.size:
             raise ValueError(f"{path} requires a {size} hive, got {self.size}")
         self.brain.load_state_dict(data["brain"])
         self.rounds = data["rounds"]
-        self.episodes_done = int(data.get("episodes_done", 0))
         self._new_optimizers()
         self.all_moods.zero_()
         self.heard.zero_()
@@ -2327,8 +2736,15 @@ class Hive:
         self.c_scatter.zero_()
         self.recall = torch.zeros_like(self.recall)
         self.temporal_kv = None
-        if "worlds" in data and int(data.get("map_size", w.SIZE)) == self.map_size:
-            n = min(len(self.worlds), len(data["worlds"]))
+        self.temporal_kv_valid = None
+        same_run = (
+            (not weights_only)
+            and ("worlds" in data)
+            and (int(data.get("map_size", w.SIZE)) == self.map_size)
+            and (len(data["worlds"]) == len(self.worlds))
+        )
+        if same_run:
+            n = len(self.worlds)
             version = data["version"]
             legacy = version < 16
             pre_v15 = version < 15
@@ -2351,6 +2767,11 @@ class Hive:
                 saved_kv = data["temporal_kv"]
                 if saved_kv.shape[2] >= n:
                     self.temporal_kv = saved_kv[:, :, :n].to(self.device).float()
+                    if data.get("temporal_kv_valid") is not None:
+                        self.temporal_kv_valid = data["temporal_kv_valid"][:n].to(self.device).bool()
+                    else:
+                        self.temporal_kv_valid = torch.ones(
+                            (n, self.temporal_kv.shape[4]), device=self.device, dtype=torch.bool)
             for optimizer in self.optimizers:
                 stale = [param for param, st in optimizer.state.items()
                          if any(k in st and st[k].shape != param.shape for k in ("exp_avg", "exp_avg_sq"))]
@@ -2368,11 +2789,25 @@ class Hive:
             self.last_laid[:n] = data["last_laid"][:n].cpu().numpy()
             self.brood_rounds = data["brood_rounds"]
             self.payback = list(data.get("payback", [None] * w.N_BROODS))
+            self.episodes_done = int(data.get("episodes_done", 0))
+            self.defeats = int(data.get("defeats", 0))
+            self.completed_gains = [float(x) for x in data.get("completed_gains", [])]
+            self.completed_net_gains = [float(x) for x in data.get("completed_net_gains", [])]
+            self.trainer_meta = dict(data.get("trainer_meta", {}))
+            if "ep_limits" in data and len(data["ep_limits"]) == n:
+                self._ep_limits = [int(x) for x in data["ep_limits"]]
+            if "ep_warmup" in data and len(data["ep_warmup"]) == n:
+                self._ep_warmup = [bool(x) for x in data["ep_warmup"]]
+            if "next_seed" in data:
+                self._next_seed = int(data["next_seed"])
             for index, (s, saved) in enumerate(zip(self.worlds, data["worlds"])):
                 for k, v in saved.items():
                     if k == "counters" and v.shape[0] < len(w.COUNTER_NAMES):
                         s.counters.fill(0)
                         s.counters[:v.shape[0]] = v.cpu().numpy()
+                    elif k == "clock" and v.shape[0] < s.clock.shape[0]:
+                        s.clock.fill(0)
+                        s.clock[:v.shape[0]] = v.cpu().numpy()
                     elif pre_v15 and k == "losses":
                         s.losses.fill(0)
                         old_l = v.cpu().numpy()
@@ -2393,8 +2828,17 @@ class Hive:
                             s.e_mass[ei] = w.BASE_EGG_COST[w.OUTPOST] + fed
                         else:
                             s.e_mass[ei] = w.trait_egg_cost(int(s.e_kind[ei]), *map(float, s.e_traits[ei]))
+                if "u_uid" not in saved:
+                    s.u_uid.fill(0)
+                    uid_c = 0
+                    for ui in np.flatnonzero(s.u_alive):
+                        uid_c += 1
+                        s.u_uid[ui] = uid_c
+                    s.next_uid[0] = uid_c
                 s.bio_delta.fill(0.0)
-                if s.n_hp[0] <= 1.05:
+                s.bio_acquired.fill(0.0)
+                s.clock[w.STRICT_EPISODE] = 1 if self.episode_ticks > 0 else 0
+                if s.n_hp[0] <= 1.05 and s.clock[w.DEFEATED] == 0:
                     s.n_hp[0] = w.CORE_HP
                 if legacy:
                     s.n_pull.fill(0.0)
@@ -2402,7 +2846,14 @@ class Hive:
                     s.n_moving.fill(False)
                 w.sanitize_colonies(s)
                 w.update_weather(s)
-                self.ep_start_bio[index] = swarm_biomass(s)
+            if "ep_start_bio" in data and len(data["ep_start_bio"]) == n:
+                self.ep_start_bio[:] = data["ep_start_bio"].cpu().numpy()
+            else:
+                self.ep_start_bio[:] = [swarm_biomass(s) for s in self.worlds]
+            if "ep_start_acq" in data and len(data["ep_start_acq"]) == n:
+                self.ep_start_acq[:] = data["ep_start_acq"].cpu().numpy()
+            else:
+                self.ep_start_acq[:] = [w.total_acquired(s) for s in self.worlds]
             for c in self.caches:
                 w.invalidate_cache(c)
             self._cpu_reflex_ver = None
@@ -2413,6 +2864,15 @@ class Hive:
                 self.last_losses[:n] = np.stack([s.losses for s in self.worlds[:n]])
             else:
                 self.last_losses[:n] = data["last_losses"][:n].cpu().numpy()
+        else:
+            # Map transfer or brain-only snapshot load: keep fresh map state & fresh episode counters.
+            self.episodes_done = 0
+            self.defeats = 0
+            self.completed_gains = []
+            self.completed_net_gains = []
+            self.trainer_meta = {}
+            self.ep_start_bio[:] = [swarm_biomass(s) for s in self.worlds]
+            self.ep_start_acq[:] = [w.total_acquired(s) for s in self.worlds]
         self.since_thought = THOUGHT_EVERY
         self.set_learning(self.learning)
 
@@ -2593,7 +3053,13 @@ def read_checkpoint(path, device):
         b["overmind.region_worth.bias"] = torch.zeros((1,), dtype=dtype, device=dev)
     if "overmind.forecast_head.weight" not in b:
         b["overmind.forecast_head.weight"] = torch.zeros((len(HORIZONS), width), dtype=dtype, device=dev)
-        b["overmind.forecast_head.bias"] = torch.full((len(HORIZONS),), w.START_STORE / CROWD, dtype=dtype, device=dev)
+        b["overmind.forecast_head.bias"] = torch.zeros((len(HORIZONS),), dtype=dtype, device=dev)
+    if "overmind.critic_global_proj.weight" not in b:
+        fresh_om = Overmind(_brain_size(b)).to(device=dev, dtype=dtype).state_dict()
+        for k, v in fresh_om.items():
+            full_k = f"overmind.{k}"
+            if full_k not in b:
+                b[full_k] = v
     return data
 
 
