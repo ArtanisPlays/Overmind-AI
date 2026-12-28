@@ -2082,7 +2082,24 @@ def test_conserved_living_biomass_has_zero_arbitrage():
     paid = before - float(s.store[0])
     assert paid >= c_ultra - 1e-6
 
+    # Paid incubating Ultralisk egg already counts for its exact invested biomass (zero hatch discontinuity).
+    assert abs(b.swarm_biomass(s) * 100.0 - c_ultra) < 1e-5
+
+    # Paid incubating Outpost egg ramps smoothly from BASE_EGG_COST[OUTPOST] -> OUTPOST_TOTAL_COST.
+    s.e_alive[:] = False
+    s.e_alive[0] = True
+    s.e_brood[0] = 2
+    s.e_kind[0] = w.OUTPOST
+    s.e_left[0] = w.EGG_TICKS[w.OUTPOST]
+    assert abs(b.swarm_biomass(s) * 100.0 - w.BASE_EGG_COST[w.OUTPOST]) < 1e-5
+    s.e_left[0] = 0.0
+    assert abs(b.swarm_biomass(s) * 100.0 - b.OUTPOST_TOTAL_COST) < 1e-5
+    # Emergency spore eggs (brood == 0) do not inflate biomass before hatching.
+    s.e_brood[0] = 0
+    assert b.swarm_biomass(s) == 0.0
+
     # Check exact conservation for 1 living Ultralisk and 1 living Cerebrate
+    s.e_alive[:] = False
     s.u_alive[0] = True
     s.u_kind[0] = w.FIGHTER
     s.u_traits[0] = tr_ultra

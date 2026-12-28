@@ -923,9 +923,9 @@ def swarm_biomass(s):
     """Exact Conserved Living Biomass (hundreds of food-equivalents embodied in the living Swarm).
 
     Strict conservation of mass (>= 1.0 real harvested food spent per 1.0 living biomass):
-    10 food of cheap Zerglings == 10 food of heavy Ultralisks == 10 food of Creep Cerebrates.
-    Eliminates both termite-headcount bias and stat/outpost arbitrage; only quality, survival,
-    food throughput, and winning wars can grow it over the 1-year horizon.
+    10 food of cheap Zerglings == 10 food of heavy Ultralisks == 10 food of Creep Cerebrates,
+    and paid incubating eggs count for their exact food invested so laying a 300-tick Outpost
+    never creates a fake dip inside a 64-tick online PPO rollout.
     """
     alive = s.u_alive
     drone_mass = 0.0
@@ -937,8 +937,25 @@ def swarm_biomass(s):
                 + 0.45 * (tr[:, 2] ** 1.6) + 0.10 * (tr[:, 3] ** 1.6))
         synergy = 0.12 * (tr[:, 0] + tr[:, 1] + tr[:, 2]) ** 2
         drone_mass = float((base + load + synergy).sum())
+    egg_mass = 0.0
+    paid_eggs = s.e_alive & (s.e_brood > 0)
+    if paid_eggs.any():
+        ek = s.e_kind[paid_eggs]
+        is_out = ek == w.OUTPOST
+        if (~is_out).any():
+            dk = ek[~is_out]
+            etr = s.e_traits[paid_eggs][~is_out]
+            ebase = np.where(dk == w.FIGHTER, w.BASE_EGG_COST[w.FIGHTER], w.BASE_EGG_COST[w.WORKER])
+            eload = (0.55 * (etr[:, 0] ** 1.6) + 0.50 * (etr[:, 1] ** 1.6)
+                     + 0.45 * (etr[:, 2] ** 1.6) + 0.10 * (etr[:, 3] ** 1.6))
+            esyn = 0.12 * (etr[:, 0] + etr[:, 1] + etr[:, 2]) ** 2
+            egg_mass += float((ebase + eload + esyn).sum())
+        if is_out.any():
+            eleft = np.clip(s.e_left[paid_eggs][is_out], 0.0, w.EGG_TICKS[w.OUTPOST])
+            fed = (w.EGG_TICKS[w.OUTPOST] - eleft) * w.OUTPOST_FEED
+            egg_mass += float((w.BASE_EGG_COST[w.OUTPOST] + fed).sum())
     cer_mass = float(s.n_alive[1:].sum()) * OUTPOST_TOTAL_COST
-    return (drone_mass + cer_mass) / 100.0
+    return (drone_mass + egg_mass + cer_mass) / 100.0
 
 
 class Memory:
