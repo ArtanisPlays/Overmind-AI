@@ -498,30 +498,43 @@ class ReplayArchive:
             d["v_ref"] = torch.zeros_like(d["returns"])
             d["adv"] = torch.zeros_like(d["returns"])
             self.shards.append(d)
+            v_ep = d.get("valid_ep")
             for wi in range(n_w):
-                self.windows.append((si, wi, max_start))
+                if v_ep is not None and bool(v_ep[:usable, wi].any()):
+                    last_v = int(v_ep[:usable, wi].nonzero()[-1].item()) + 1
+                    w_max_start = max(0, min(max_start, last_v - chunk_len))
+                    w_live = max(1, int(v_ep[:usable, wi].sum().item()))
+                else:
+                    w_max_start = max_start
+                    w_live = usable
+                self.windows.append((si, wi, w_max_start, w_live))
             total_thoughts += usable * n_w
         self.total_usable_thoughts = total_thoughts
+        win_w = np.array([w_live for (_, _, _, w_live) in self.windows], dtype=np.float64)
+        self._win_probs = win_w / win_w.sum()
 
     def sample_batch(self, batch_size: int | None, rng: np.random.Generator, device: torch.device,
                      cold_start_prob: float = 0.25):
         """Sample (T=chunk_len, B=batch_size) causal chunks (same map_size within a microbatch)."""
         t_len = self.chunk_len
-        first_idx = int(rng.integers(0, len(self.windows)))
+        first_idx = int(rng.choice(len(self.windows), p=self._win_probs))
         target_reg = self.shards[self.windows[first_idx][0]]["n_reg"]
         if batch_size is None:
             batch_size = 8 if target_reg <= 4 else (4 if target_reg <= 8 else (2 if target_reg <= 12 else 1))
         if batch_size == 1:
             picks = [first_idx]
         else:
-            same = [i for i, (si, _, _) in enumerate(self.windows) if self.shards[si]["n_reg"] == target_reg]
-            picks = [first_idx] + [same[int(rng.integers(0, len(same)))] for _ in range(batch_size - 1)]
+            same = [i for i, (si, _, _, _) in enumerate(self.windows) if self.shards[si]["n_reg"] == target_reg]
+            same_p = self._win_probs[same]
+            same_p = same_p / same_p.sum()
+            extra = rng.choice(same, size=batch_size - 1, replace=True, p=same_p).tolist()
+            picks = [first_idx] + extra
 
         nears, globs, raws = [], [], []
         act_l, knd_l, reg_l, stn_l, mph_l, tz_l, leg_l, mw_l = [], [], [], [], [], [], [], []
         rets, reg_rets, h_targs, advs, masks = [], [], [], [], []
         for idx in picks:
-            si, wi, max_start = self.windows[int(idx)]
+            si, wi, max_start, _ = self.windows[int(idx)]
             d = self.shards[si]
             if max_start == 0 or rng.random() < cold_start_prob:
                 start = 0
@@ -590,8 +603,8 @@ class ReplayArchive:
             n_tok = 1 + n_reg * n_reg
             usable = max(1, t_len - self.tail_guard)
             v_pred = torch.zeros((t_len, n_w), dtype=torch.float32)
-            # Smaller maps fit more worlds per pass cleanly within VRAM.
-            step_w = 64 if n_reg <= 4 else (8 if n_reg <= 8 else 2)
+            # Smaller maps fit more worlds per pass cleanly within VRAM (32 keeps XXL < 4.2GB).
+            step_w = 32 if n_reg <= 4 else (8 if n_reg <= 8 else 2)
             v_ep = d.get("valid_ep")
             if v_ep is not None:
                 # Group worlds by survival length so early-defeat batches stop early (exact, 2-4x faster).
@@ -699,15 +712,17 @@ def awr_loss(
     n_valid = valid.sum().clamp_min(1)
 
     # 1. Critics + absorbed Seer head: ALWAYS trained unweighted on 100% of valid frames.
+    # Use wide Huber betas (15.0 / 2.0 in /100 units) so heavy-tailed 5-yr booms fit the
+    # conditional MEAN instead of getting pinned to the L1 median.
     target_g = batch["returns"].flatten()
-    val_loss = (F.smooth_l1_loss(worth, target_g, reduction="none", beta=0.1) * valid).sum() / n_valid
+    val_loss = (F.smooth_l1_loss(worth, target_g, reduction="none", beta=15.0) * valid).sum() / n_valid
 
     target_r = batch["reg_returns"].flatten(0, 1)
-    reg_err = F.smooth_l1_loss(reg_worth, target_r, reduction="none", beta=0.05).mean(dim=(1, 2))
+    reg_err = F.smooth_l1_loss(reg_worth, target_r, reduction="none", beta=2.0).mean(dim=(1, 2))
     reg_loss = (reg_err * valid).sum() / n_valid
 
     target_fc = batch["horizon_targets"].flatten(0, 1)
-    fc_err = F.smooth_l1_loss(fc_pred, target_fc, reduction="none", beta=0.1).mean(dim=1)
+    fc_err = F.smooth_l1_loss(fc_pred, target_fc, reduction="none", beta=15.0).mean(dim=1)
     fc_loss = (fc_err * valid).sum() / n_valid
 
     # 2. Global advantage weights for policy heads.
@@ -927,7 +942,7 @@ def train_xxl_awr(
         sched.step()
         if step % 16 == 0:
             stabilize_gru()
-        if recalibrate_mid and phase1_steps > 0 and phase2_steps >= 200 and step == phase2_steps // 2:
+        if recalibrate_mid and phase2_steps >= 200 and step == phase2_steps // 2:
             print("  [Mid-Phase-2 Advantage Recalibration]", flush=True)
             cal = archive.calibrate_advantages(om, dev, chunk_len=chunk_len, beta=beta, max_weight=max_weight)
             om.train()
