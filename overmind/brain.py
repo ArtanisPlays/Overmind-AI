@@ -1014,7 +1014,8 @@ class Hive:
     """
 
     def __init__(self, seed=0, device=None, dreams=DREAMS, size="standard", *,
-                 islands=None, map_size=w.SIZE, episode_ticks=EPISODE_TICKS):
+                 islands=None, map_size=w.SIZE, episode_ticks=EPISODE_TICKS,
+                 stagger_episodes=False):
         self.size = size
         self.map_size = int(map_size)
         if self.map_size < 64 or self.map_size > w.SIZE or self.map_size % REGION != 0:
@@ -1050,6 +1051,16 @@ class Hive:
         self.learning = True
         self.rounds = 0
         self.episodes_done = 0
+        self.completed_gains = []
+        n_w = len(self.worlds)
+        if stagger_episodes and self.episode_ticks > 0 and n_w > 1:
+            # Phase-decorrelate parallel islands after their initial staggered partial warm-up episode
+            # so every PPO batch covers Year 1 openings, winters, and Year 5 endgames simultaneously.
+            self._ep_limits = [max(ROLLOUT, int(self.episode_ticks * (k + 1) / n_w)) for k in range(n_w)]
+            self._ep_warmup = [k < n_w - 1 for k in range(n_w)]
+        else:
+            self._ep_limits = [self.episode_ticks] * n_w
+            self._ep_warmup = [False] * n_w
         self.overmind_on = True
         self.cerebrates_on = True
         self.info = {"influence": 0.0, "reward": 0.0, "act_entropy": 1.0, "signal_entropy": 1.0,
@@ -1612,11 +1623,15 @@ class Hive:
                 # Finite 5-year episode termination: record total biomass gained and reset cleanly.
                 if self.episode_ticks > 0:
                     for wi, s in enumerate(self.worlds):
-                        if int(s.clock[w.TICK]) >= self.episode_ticks:
+                        if int(s.clock[w.TICK]) >= self._ep_limits[wi]:
                             self.recording.hive_done[k_done, wi] = True
-                            gain = (swarm_biomass(s) - self.ep_start_bio[wi]) * 100.0
-                            self.info["ep_biomass_gain"] = float(gain)
-                            self.episodes_done += 1
+                            if not self._ep_warmup[wi]:
+                                gain = (swarm_biomass(s) - self.ep_start_bio[wi]) * 100.0
+                                self.info["ep_biomass_gain"] = float(gain)
+                                self.completed_gains.append(float(gain))
+                                self.episodes_done += 1
+                            self._ep_limits[wi] = self.episode_ticks
+                            self._ep_warmup[wi] = False
                             self._reset_world(wi)
             self.lesson_credit += self.lessons_per_tick
             while self.lesson_credit >= 1:
@@ -1880,8 +1895,10 @@ class Hive:
             drone_adv = s_val.new_zeros(0)
         self.sample = [s_stats, s_pos, s_choice, s_logp, drone_adv, drone_target]
 
-        # Keep Overmind backward batch capped at 3 worlds so 6 GB GPUs never spill over PCIe under WDDM.
-        per_lesson = min(3, max(WORLDS_PER_LESSON, len(self.worlds) // 4))
+        # Scale Overmind backward world-chunk cap inversely with token area so 6 GB GPUs stay under WDDM
+        # at 256x256 (3 worlds) while small curriculum islands (e.g. 64x64) saturate the GPU in 1-2 passes.
+        world_cap = min(32, 3 * max(1, (w.SIZE // self.map_size) ** 2))
+        per_lesson = min(world_cap, max(WORLDS_PER_LESSON, len(self.worlds) // 2))
         self.lessons = []
         self.settled_moods = None
         self.settled_c_moods = None
@@ -2105,10 +2122,11 @@ class Hive:
                 if self.settled_moods is None:
                     with torch.no_grad():
                         n_w = len(self.worlds)
-                        if n_w > 3:
+                        chunk_w = min(32, 3 * max(1, (w.SIZE // self.map_size) ** 2))
+                        if n_w > chunk_w:
                             chunks = []
-                            for s_i in range(0, n_w, 3):
-                                e_i = min(n_w, s_i + 3)
+                            for s_i in range(0, n_w, chunk_w):
+                                e_i = min(n_w, s_i + chunk_w)
                                 kv_c = None if m.temporal_kv is None else m.temporal_kv[:, :, s_i:e_i]
                                 rm, _, _ = self.brain.overmind(m.views[:, s_i:e_i], m.recall[s_i:e_i], kv_cache=kv_c)
                                 chunks.append(rm.float().view(THOUGHTS, e_i - s_i, *rm.shape[1:]))
