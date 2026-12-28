@@ -1992,7 +1992,7 @@ def test_overmind_whole_preserves_world_state_variance():
 
 
 def test_rooted_cerebrate_creep_harvests_grass_and_pauses_while_moving():
-    """Rooted Cerebrates siphon grass above CREEP_STUBBLE into store & n_inflow, and pause when crawling."""
+    """Rooted Cerebrates siphon grass uniformly across full CREEP_RADIUS, dissolve meat first, and pause when crawling."""
     s = w.new_world(13)
     s.terrain[:, :] = w.LAND
     s.food[:, :] = 0.80
@@ -2005,21 +2005,39 @@ def test_rooted_cerebrate_creep_harvests_grass_and_pauses_while_moving():
     s.n_inflow[1] = 0.0
     s.n_pull[1] = (0.0, 0.0)
 
-    # Rooted: should harvest grass into store & n_inflow, respecting CREEP_CAP.
-    food_before = float(s.food[114:127, 114:127].sum())
+    assert w.CREEP_RADIUS == w.CEREBRATE_RADIUS == 32
+    assert b.OUTPOST_TOTAL_COST == pytest.approx(7.0)
+
+    # Rooted: should harvest grass uniformly across center AND outer south rim, respecting CREEP_CAP.
+    center_before = float(s.food[114:127, 114:127].sum())
+    south_before = float(s.food[142:150, 114:127].sum())
     w._outposts_live(s)
     assert s.n_moving[1] == False
-    assert s.store[0] > 2.0 + 0.02 - w.OUTPOST_UPKEEP
-    assert s.n_inflow[1] > 0.02
-    assert float(s.food[114:127, 114:127].sum()) < food_before
+    assert s.store[0] > 2.0 + 0.10 - w.OUTPOST_UPKEEP
+    assert s.n_inflow[1] <= w.CREEP_CAP + 1e-6
+    assert s.n_inflow[1] > 0.10
+    assert float(s.food[114:127, 114:127].sum()) < center_before
+    assert float(s.food[142:150, 114:127].sum()) < south_before  # full r=32 reach, no north-edge bias
+
+    # Carcasses anywhere inside CREEP_RADIUS dissolve first into hive store up to CREEP_MEAT_CAP.
+    s.meat[146, 120] = 2.0  # 26 tiles south of Cerebrate
+    s.meat[94, 120] = 2.0   # 26 tiles north of Cerebrate
+    meat_before = float(s.meat.sum())
+    g1_before = float(s.gathered[1])
+    for _ in range(4):
+        s.clock[w.TICK] += 1
+        w._outposts_live(s)
+    assert float(s.meat.sum()) < meat_before
+    assert float(s.gathered[1]) > g1_before
 
     # Moving: should pause Creep harvesting and spend move upkeep instead.
+    s.meat[:, :] = 0.0
     store_mid = float(s.store[0])
-    food_mid = float(s.food[114:127, 114:127].sum())
+    food_mid = float(s.food[88:153, 88:153].sum())
     s.n_pull[1] = (1.0, 0.0)
     w._outposts_live(s)
     assert s.n_moving[1] == True
-    assert float(s.food[114:127, 114:127].sum()) == food_mid
+    assert float(s.food[88:153, 88:153].sum()) == food_mid
     assert s.store[0] < store_mid
 
     # Stubble floor: grass below CREEP_STUBBLE is never stripped.

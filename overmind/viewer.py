@@ -416,24 +416,32 @@ class Viewer:
             frame, events = self.frame, self.effects
         self.ground = frame.ground.copy()
         if not self.clip:
-            r = w.CREEP_RADIUS
-            creep_rgb = np.array([152.0, 48.0, 188.0], dtype=np.float32)
-            rim_rgb = np.array([212.0, 108.0, 245.0], dtype=np.float32)
-            for node in np.flatnonzero(s.n_alive[1:] & ~s.n_moving[1:]) + 1:
-                cy, cx = int(s.n_y[node]), int(s.n_x[node])
-                y_a, y_b = max(0, cy - r), min(w.SIZE, cy + r + 1)
-                x_a, x_b = max(0, cx - r), min(w.SIZE, cx + r + 1)
-                yy, xx = np.ogrid[y_a:y_b, x_a:x_b]
-                d2 = (yy - cy) ** 2 + (xx - cx) ** 2
-                land = (s.terrain[y_a:y_b, x_a:x_b] == w.LAND) & (d2 <= r * r)
-                if land.any():
-                    dist = np.sqrt(d2)
-                    core_a = (0.62 * np.clip(1.0 - (dist / (r + 0.6)) ** 2, 0.0, 1.0) * land).T[:, :, None]
-                    rim_a = (0.30 * np.exp(-((dist - (r - 0.5)) / 0.85) ** 2) * land).T[:, :, None]
-                    patch = self.ground[x_a:x_b, y_a:y_b].astype(np.float32)
+            rooted = np.flatnonzero(s.n_alive[1:] & ~s.n_moving[1:]) + 1
+            if rooted.size:
+                r = float(w.CREEP_RADIUS)
+                r2 = r * r
+                min_d2 = np.full((w.SIZE, w.SIZE), 1e9, dtype=np.float32)
+                for node in rooted:
+                    cy, cx = int(s.n_y[node]), int(s.n_x[node])
+                    y_a, y_b = max(0, cy - w.CREEP_RADIUS), min(w.SIZE, cy + w.CREEP_RADIUS + 1)
+                    x_a, x_b = max(0, cx - w.CREEP_RADIUS), min(w.SIZE, cx + w.CREEP_RADIUS + 1)
+                    yy, xx = np.ogrid[y_a:y_b, x_a:x_b]
+                    d2 = ((yy - cy) ** 2 + (xx - cx) ** 2).astype(np.float32)
+                    np.minimum(min_d2[y_a:y_b, x_a:x_b], d2, out=min_d2[y_a:y_b, x_a:x_b])
+                mask = (s.terrain == w.LAND) & (min_d2 <= r2)
+                if mask.any():
+                    ys, xs = np.nonzero(mask)
+                    dist = np.sqrt(min_d2[ys, xs])
+                    u = dist / max(1.0, r)
+                    # Translucent unified Zerg Creep carpet: rich core glow + readable outer territory + merged frontier rim
+                    core_a = (0.18 + 0.34 * np.clip(1.0 - u, 0.0, 1.0) ** 1.8)[:, None]
+                    rim_a = (0.28 * np.exp(-((dist - (r - 0.6)) / 1.1) ** 2))[:, None]
+                    creep_rgb = np.array([142.0, 44.0, 182.0], dtype=np.float32)
+                    rim_rgb = np.array([216.0, 112.0, 248.0], dtype=np.float32)
+                    patch = self.ground[xs, ys].astype(np.float32)
                     blended = patch * (1.0 - core_a) + creep_rgb * core_a
                     blended = blended * (1.0 - rim_a) + rim_rgb * rim_a
-                    self.ground[x_a:x_b, y_a:y_b] = np.clip(blended, 0, 255).astype(np.uint8)
+                    self.ground[xs, ys] = np.clip(blended, 0, 255).astype(np.uint8)
             self.apply_overlay()
 
         size, scale = self.map_size, self.scale
@@ -780,7 +788,7 @@ class Viewer:
                 return [
                     f"Cerebrate #{n}   /   {banner}",
                     f"Brood {brood_pop} drones    Health {s.n_hp[n] / w.OUTPOST_HP:.0%}    Age {s.n_age[n]:,}t",
-                    f"{'Crawling' if crawling else 'Rooted'} ({upkeep:.3f}/t)    Aura {w.CEREBRATE_RADIUS}t    "
+                    f"{'Crawling' if crawling else 'Rooted'} ({upkeep:.3f}/t)    Aura/Creep {w.CEREBRATE_RADIUS}t    "
                     f"{'Active' if self.hive.cerebrates_on else 'Muted'}",
                     f"Recent deposits {s.n_inflow[n]:.1f}",
                 ]

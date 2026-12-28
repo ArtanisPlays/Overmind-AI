@@ -56,12 +56,12 @@ START_STORE = 6.0
 STORE_CAP = 80.0
 RESERVE = 0.5  # emergency floor, even a starving drone leaves this much
 BROOD_RESERVE = RESERVE + 1.0
-SAVING_RESERVE = RESERVE + 3.5
+SAVING_RESERVE = RESERVE + 5.5
 
 # --- eggs --------------------------------------------------------------------
 MAX_EGGS = 160
-BASE_EGG_COST = (0.70, 0.95, 1.30)  # worker base, fighter base, outpost (unblocks frontier Cerebrates)
-OUTPOST_FEED = 0.004  # an outpost egg also eats this much per tick while it grows (~2.50 total food)
+BASE_EGG_COST = (0.70, 0.95, 2.50)  # worker base, fighter base, high-stakes territorial Cerebrate
+OUTPOST_FEED = 0.015  # an outpost egg also eats this much per tick while it grows (7.00 total biomass)
 EGG_TICKS = (150.0, 200.0, 300.0)
 CLUTCH = 4  # eggs per laying decision; outposts come one at a time
 DISTANCE_COST = 1 / 55  # an egg 55 tiles from the nearest nest costs twice as much
@@ -70,23 +70,24 @@ CROWDING = 0.15  # each egg this close slows hatching by 15%
 
 # --- cerebrates (outposts) ----------------------------------------------------
 MAX_NODES = 10  # slot 0 is the Overmind itself; slots 1..9 are grown Cerebrates
-OUTPOST_HP = 12.0
+OUTPOST_HP = 18.0
 CORE_HP = 25.0  # Hive Core health; raiders can siege, loot food, and collapse the Core
 CORE_REGEN = 0.015  # slow recovery when unattacked
 CORE_LOOT = 0.6  # stored food looted per raid blow on the Hive Core
-OUTPOST_UPKEEP = 0.004  # stored food per tick while rooted; an unpaid Cerebrate withers
-CEREBRATE_MOVE_UPKEEP = 0.012  # 3x upkeep while uprooted & crawling (and HP regen pauses)
+OUTPOST_UPKEEP = 0.010  # stored food per tick while rooted; an unpaid Cerebrate withers
+CEREBRATE_MOVE_UPKEEP = 0.030  # 3x upkeep while uprooted & crawling (and HP regen pauses)
 CEREBRATE_SPEED = 0.14  # tiles/tick at full pull (~7 ticks/tile: moves 1+ tile per 8-tick thought, ~8 per rollout)
 CEREBRATE_DEADZONE = 0.60  # pull below this keeps Cerebrate rooted (immune to SCATTER=0.3 noise so Creep harvests cleanly)
 CEREBRATE_MIN_SEP = 18  # minimum tile spacing between migrating nodes
 OUTPOST_SPACING = 32
 OUTPOST_HIVE_SIZE = 32
 CEREBRATE_RADIUS = 32  # tiles of sharp local tactical aura around each grown Cerebrate
-CREEP_RADIUS = 6  # rooted Cerebrate mycelium radius (< CEREBRATE_MIN_SEP/2 so patches never overlap)
+CREEP_RADIUS = CEREBRATE_RADIUS  # rooted Cerebrate mycelium spans its full control aura
 CREEP_STUBBLE = 0.12  # Creep thins meadows instead of stripping bare dirt
-CREEP_PLANT_RATE = 0.0005  # raw grass siphoned per lush tile per tick (~0.045 stored food/tick on full meadow)
-CREEP_MEAT_RATE = 0.008  # raw meat dissolved per tile per tick directly under Creep
-CREEP_CAP = 0.05  # max stored food/tick a single rooted Cerebrate can siphon
+CREEP_PLANT_RATE = 0.00040  # raw grass siphoned per visited tile (4-phase sweep -> ~0.00010/tile/tick, ~0.20/t on full meadow)
+CREEP_MEAT_RATE = 0.032  # raw meat dissolved per visited tile (4-phase sweep -> ~0.008/tile/tick)
+CREEP_CAP = 0.20  # max stored grass food/tick a single lush rooted Cerebrate siphons (replaces local grass workers)
+CREEP_MEAT_CAP = 0.35  # max stored food/tick when dissolving battlefield carcasses on Creep
 
 # --- the ledger: every clutch is judged by what came out of it ----------------
 LEDGER = 4096
@@ -1594,39 +1595,72 @@ def _step_cerebrate(s, n, py, px):
 
 @njit(cache=True)
 def _creep_harvest(s, n):
-    """Rooted Cerebrate mycelium siphons ripe grass & carcasses within CREEP_RADIUS straight into hive store."""
+    """Rooted Cerebrate mycelium dissolves carcasses & siphons ripe grass uniformly across CREEP_RADIUS."""
     cy, cx = int(s.n_y[n]), int(s.n_x[n])
     r = CREEP_RADIUS
     r2 = r * r
-    gained = 0.0
+    phase = (int(s.clock[TICK]) + n) & 3
+    y_off = phase & 1
+    x_off = (phase >> 1) & 1
     y0, y1 = max(0, cy - r), min(SIZE, cy + r + 1)
     x0, x1 = max(0, cx - r), min(SIZE, cx + r + 1)
-    for y in range(y0, y1):
-        dy = y - cy
-        for x in range(x0, x1):
+    if (y0 & 1) != y_off:
+        y0 += 1
+    if (x0 & 1) != x_off:
+        x0 += 1
+
+    gained = 0.0
+    # Pass 1: dissolve fallen meat anywhere on Creep first (defensive wins fuel immediate counter-waves)
+    for y in range(y0, y1, 2):
+        dy2 = (y - cy) * (y - cy)
+        for x in range(x0, x1, 2):
             dx = x - cx
-            if dy * dy + dx * dx > r2 or s.terrain[y, x] != LAND:
+            if dy2 + dx * dx > r2 or s.terrain[y, x] != LAND:
                 continue
-            rem = CREEP_CAP - gained
-            if rem <= 1e-6:
-                break
-            if s.meat[y, x] > 0.02:
-                take = min(s.meat[y, x], CREEP_MEAT_RATE, rem / MEAT_VALUE)
+            m = s.meat[y, x]
+            if m > 0.02:
+                rem = CREEP_MEAT_CAP - gained
+                if rem <= 1e-6:
+                    break
+                take = min(m, CREEP_MEAT_RATE, rem / MEAT_VALUE)
                 if take > 0.0:
-                    s.meat[y, x] -= take
+                    s.meat[y, x] = m - take
                     val = take * MEAT_VALUE
                     gained += val
                     s.gathered[1] += val
-                    rem = CREEP_CAP - gained
-            if rem > 1e-6 and s.food[y, x] > CREEP_STUBBLE:
-                take = min(s.food[y, x] - CREEP_STUBBLE, CREEP_PLANT_RATE, rem / PLANT_VALUE)
-                if take > 0.0:
-                    s.food[y, x] -= take
-                    val = take * PLANT_VALUE
-                    gained += val
-                    s.gathered[0] += val
-        if gained >= CREEP_CAP - 1e-6:
+        if gained >= CREEP_MEAT_CAP - 1e-6:
             break
+
+    # Pass 2: uniform gentle grass siphon across the whole disk up to CREEP_CAP (no north-edge bias)
+    plant_room = CREEP_CAP - gained
+    if plant_room > 1e-6:
+        avail_val = 0.0
+        for y in range(y0, y1, 2):
+            dy2 = (y - cy) * (y - cy)
+            for x in range(x0, x1, 2):
+                dx = x - cx
+                if dy2 + dx * dx > r2 or s.terrain[y, x] != LAND:
+                    continue
+                f = s.food[y, x] - CREEP_STUBBLE
+                if f > 0.0:
+                    avail_val += (f if f < CREEP_PLANT_RATE else CREEP_PLANT_RATE) * PLANT_VALUE
+        if avail_val > 1e-6:
+            scale = 1.0 if avail_val <= plant_room else (plant_room / avail_val)
+            plant_gained = 0.0
+            for y in range(y0, y1, 2):
+                dy2 = (y - cy) * (y - cy)
+                for x in range(x0, x1, 2):
+                    dx = x - cx
+                    if dy2 + dx * dx > r2 or s.terrain[y, x] != LAND:
+                        continue
+                    f = s.food[y, x] - CREEP_STUBBLE
+                    if f > 0.0:
+                        take = (f if f < CREEP_PLANT_RATE else CREEP_PLANT_RATE) * scale
+                        s.food[y, x] -= take
+                        plant_gained += take * PLANT_VALUE
+            gained += plant_gained
+            s.gathered[0] += plant_gained
+
     if gained > 0.0:
         space = max(0.0, STORE_CAP - s.store[0])
         stored = min(gained, space)

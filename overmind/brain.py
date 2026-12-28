@@ -139,7 +139,7 @@ VOICE_WEIGHT = 0.15  # strong enough for Overmind moods/calls to actually train 
 FORGETTING = 0.97  # how fast remembered places go stale, per thought
 
 WAIT = w.N_BROODS  # the fourth laying choice: save up, until the next thought
-STORE_FULL = 6.0  # with this much saved (enough for any clutch/outpost + pantry)...
+STORE_FULL = 8.5  # with this much saved (enough for any clutch or frontier Cerebrate + pantry)...
 LONGEST_FAST = ROLLOUT  # ...and no egg laid for one rollout, waiting isn't an option anymore (prevents WAIT-lock spirals)
 JUDGE_AFTER = 800  # ticks until a clutch is judged: time to hatch, plus JUDGE_TICKS
 OUTPOST_DEADLINE = JUDGE_AFTER + w.OUTPOST_JUDGE_TICKS  # cap the wait for stalled eggs
