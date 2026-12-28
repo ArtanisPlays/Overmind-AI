@@ -386,7 +386,18 @@ def test_strict_episode_genuine_extinction_and_fatal_core_breach_vs_sandbox():
     finally:
         h.pool.shutdown()
 
-    # 2. Strict Core breach is fatal (no 20% HP restore).
+    # 2. Stalled unhatchable OUTPOST egg with 0 drones & 0 Cerebrates triggers immediate defeat (no zombie stall).
+    s_stall = w.new_world(22, map_size=64)
+    s_stall.clock[w.STRICT_EPISODE] = 1
+    s_stall.u_alive[:] = False
+    s_stall.n_alive[1:] = False
+    s_stall.e_alive[:] = False
+    s_stall.store[0] = 0.2  # < BASE_EGG_COST[WORKER] and < e_left * OUTPOST_FEED
+    assert w._add_egg(s_stall, w.OUTPOST, int(s_stall.core[0]) + 1, int(s_stall.core[1]), 100.0, 1, 1)
+    w._check_defeat(s_stall)
+    assert int(s_stall.clock[w.DEFEATED]) == 1
+
+    # 3. Strict Core breach is fatal (no 20% HP restore).
     s_strict = w.new_world(21, map_size=64)
     s_strict.clock[w.STRICT_EPISODE] = 1
     r, d = np.zeros(w.MAX_UNITS, np.float32), np.zeros(w.MAX_UNITS, np.bool_)

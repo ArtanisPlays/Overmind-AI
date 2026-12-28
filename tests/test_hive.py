@@ -1385,6 +1385,7 @@ def test_cerebrate_hierarchy_bottleneck_and_ablation():
             w._place_unit(s, np.zeros(w.MAX_UNITS, bool), ny + dy, nx + dx, w.WORKER, 0, 1, owner=1)
     hive.set_overmind(True)
     hive.set_cerebrates(True)
+    hive.rounds = b.HIVE_CRITIC_WARMUP
     before = hive.brain.cerebrate.head.weight.detach().clone()
     for _ in range(b.ROLLOUT + 20):
         hive.tick()
@@ -1574,6 +1575,7 @@ def test_nomadic_cerebrate_crawling_spacing_and_ppo_credit(hive):
     for dy, dx in ((1, 0), (-1, 0), (0, 1), (0, -1)):
         w._place_unit(s, np.zeros(w.MAX_UNITS, bool), int(s.n_y[1]) + dy, int(s.n_x[1]) + dx, w.WORKER, 0, 2, owner=1)
     before = hive.brain.overmind.node_micro.weight.detach().clone()
+    hive.rounds = b.HIVE_CRITIC_WARMUP
     hive.set_learning(True)
     for _ in range(b.ROLLOUT + 20):
         hive.tick()

@@ -535,9 +535,17 @@ def _check_defeat(s):
     if (not s.n_alive[0]) or s.n_hp[0] <= 0.0:
         s.clock[DEFEATED] = 1
         return
-    if s.u_alive.sum() == 0 and s.e_alive.sum() == 0 and s.n_alive[1:].sum() == 0:
-        if s.store[0] < BASE_EGG_COST[WORKER]:
-            s.clock[DEFEATED] = 1
+    if s.u_alive.sum() == 0 and s.n_alive[1:].sum() == 0:
+        if s.store[0] >= BASE_EGG_COST[WORKER]:
+            return
+        # Survives only if a drone egg is incubating or an OUTPOST egg can actually finish with remaining store.
+        for e in range(MAX_EGGS):
+            if s.e_alive[e]:
+                if s.e_kind[e] != OUTPOST:
+                    return
+                if float(s.e_left[e]) * OUTPOST_FEED <= s.store[0] + 1e-6:
+                    return
+        s.clock[DEFEATED] = 1
 
 
 def total_acquired(s) -> float:

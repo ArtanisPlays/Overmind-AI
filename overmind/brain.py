@@ -84,9 +84,9 @@ CRITIC_CTX = 64  # projected global & spatial Overmind representation width for 
 CRITIC_HIDDEN = 128  # hidden width of Overmind action-conditioned individual critics
 CEREB_ALT_K = 8  # number of counterfactual policy alternatives for Cerebrate migration & tactical credit
 CEREB_STATE_DIM = 4 + w.CEREBRATE_BROODS  # hp_frac, age_frac, log1p_inflow, moving, role_onehot
-HIVE_CRITIC_WARMUP = 8  # brief critic warmup before policy heads rely heavily on centralized value
+HIVE_CRITIC_WARMUP = 16  # critic warmup (~1k ticks) so Overmind & COMA Q-critics calibrate before actor updates
 HIVE_VOICE_BLEND = 0.5  # balance between global 5-year advantage and regional spatial advantage in centralized credit
-ENTROPY_WEIGHT = 0.01  # keeps the hive a little restless
+ENTROPY_WEIGHT = 0.025  # keeps the hive exploring while COMA Q-critics sharpen
 TARGET_KL = 0.03  # abandon a round once the brain has moved this far
 SHRINK_EVERY = 50  # gentle continual plasticity without erasing Transformer embeddings
 SHRINK = 0.0005
@@ -2159,7 +2159,9 @@ class Hive:
             adv_sig = s_logp.new_zeros(0)
 
         # 5. Route Overmind individual counterfactual credit to macro voice & Cerebrate tactical/migration heads.
-        self._credit_voice(s_stats, s_pos, adv_act, adv_sig)
+        q_scale = float(q_target.std().item()) if len(q_target) > 1 else 0.0
+        self.q_adv_scale = max(0.05, q_scale)
+        self._credit_voice(s_stats, s_pos, adv_act, adv_sig, self.q_adv_scale)
 
         self.sample = [s_stats, s_pos, s_choice, s_act_lp, s_sig_lp, s_logp, adv_act, adv_sig, q_target, s_uid]
 
@@ -2196,7 +2198,7 @@ class Hive:
             self._stay_young()
 
     @torch.no_grad()
-    def _credit_voice(self, all_stats, all_pos, sample_adv_act, sample_adv_sig):
+    def _credit_voice(self, all_stats, all_pos, sample_adv_act, sample_adv_sig, adv_scale=0.1):
         """Route Overmind individual counterfactual credit to macro voice & Cerebrate tactical/migration heads.
 
         Uses zero independent drone rewards:
@@ -2210,6 +2212,7 @@ class Hive:
         n_reg, n_fine = self.n_regions, self.n_fine
         n_w = len(self.worlds)
         count = THOUGHTS * n_w
+        inv_scale = 1.0 / max(0.05, float(adv_scale))
 
         # 1. Individual listening drone credit at thought boundaries (t % THOUGHT_EVERY == 0).
         at_th = (self.sample_t % THOUGHT_EVERY) == 0
@@ -2221,9 +2224,7 @@ class Hive:
             th_flat = th_k * n_w + w_id
             pos = all_pos[idx_th]
             stats = all_stats[idx_th]
-            drone_c = sample_adv_act[idx_th] + 0.25 * sample_adv_sig[idx_th]
-            if len(drone_c) > 1:
-                drone_c = ((drone_c - drone_c.mean()) / (drone_c.std() + 1e-4)).clamp(-3.0, 3.0)
+            drone_c = ((sample_adv_act[idx_th] + 0.25 * sample_adv_sig[idx_th]) * inv_scale).clamp(-2.0, 2.0)
             call = call_for(stats)
             group = th_flat * CALLS + call
             linked_idx = (stats[:, w.LINK] > 0.5).nonzero().flatten()
@@ -2264,9 +2265,7 @@ class Hive:
                 self.settled_ctx_g, self.settled_ctx_s,
                 nth.repeat(k_n), ncoords.repeat(k_n, 1), c_feat.repeat(k_n, 1), alt_cmd.flatten(0, 1),
             ).view(k_n, -1).mean(dim=0)
-            ncred = q_taken - q_alt
-            if len(ncred) > 1:
-                ncred = ((ncred - ncred.mean()) / (ncred.std() + 1e-4)).clamp(-3.0, 3.0)
+            ncred = ((q_taken - q_alt) * inv_scale).clamp(-2.0, 2.0)
             ngrp = nth * CALLS + (DRONE_CALLS + nrole - 1)
             nboth = credit_regions(ncred, ngrp, ncoords, count * CALLS, REGION, n_reg).unflatten(1, (count, CALLS))
             both[:, :, DRONE_CALLS:] = both[:, :, DRONE_CALLS:] + nboth[:, :, DRONE_CALLS:]
@@ -2309,9 +2308,7 @@ class Hive:
                 act_th.repeat(k_t), fpos.repeat(k_t, 1), fobs.repeat(k_t, 1),
                 faura.repeat(k_t, 1), alt_tac.flatten(0, 1),
             ).view(k_t, -1).mean(dim=0)
-            tac_adv = q_tac_taken - q_tac_alt
-            if len(tac_adv) > 1:
-                tac_adv = ((tac_adv - tac_adv.mean()) / (tac_adv.std() + 1e-4)).clamp(-3.0, 3.0)
+            tac_adv = ((q_tac_taken - q_tac_alt) * inv_scale).clamp(-2.0, 2.0)
             tac_map = torch.zeros((count, 1, n_fine, n_fine), device=self.device)
             tac_mask = torch.zeros((count, 1, n_fine, n_fine), device=self.device, dtype=torch.bool)
             tac_map[act_th, 0, fy, fx] = tac_adv
@@ -2537,20 +2534,20 @@ class Hive:
         boosted = share.clamp(min=FIGHTER_SHARE) * (share > 0)
         weight = torch.where(fighter, boosted / share.clamp(min=1e-6), (1 - boosted) / (1 - share).clamp(min=1e-6))
         weight = weight.clamp(max=10.0)
-        # Normalize individual counterfactual action & signal advantages per caste.
-        for mine in (fighter, ~fighter):
-            cnt = mine.sum().clamp(min=1)
-            m_a = (adv_act * mine).sum() / cnt
-            s_a = ((adv_act - m_a).square() * mine).sum() / cnt
-            adv_act = torch.where(mine, (adv_act - m_a) / (s_a.sqrt() + 1e-5), adv_act)
-            m_s = (adv_sig * mine).sum() / cnt
-            s_s = ((adv_sig - m_s).square() * mine).sum() / cnt
-            adv_sig = torch.where(mine, (adv_sig - m_s) / (s_s.sqrt() + 1e-5), adv_sig)
+        # Scale COMA individual counterfactual advantages by the realized return scale (NEVER by tiny
+        # adv.std(), which amplifies random critic noise and triggers positive-feedback entropy collapse!).
+        inv_q = 1.0 / max(0.05, float(getattr(self, "q_adv_scale", 0.1)))
+        adv_a_scaled = (adv_act * inv_q).clamp(-2.0, 2.0)
+        adv_s_scaled = (adv_sig * inv_q).clamp(-2.0, 2.0)
         ratio_a = (a_lp - old_act_lp).clamp(-5, 5).exp()
         ratio_s = (s_lp - old_sig_lp).clamp(-5, 5).exp()
-        policy_a = -(torch.min(ratio_a * adv_act, ratio_a.clamp(1 - CLIP, 1 + CLIP) * adv_act) * weight).mean()
-        policy_s = -(torch.min(ratio_s * adv_sig, ratio_s.clamp(1 - CLIP, 1 + CLIP) * adv_sig) * weight).mean()
-        policy_loss = policy_a + 0.5 * policy_s
+        actor_ready = self.rounds >= HIVE_CRITIC_WARMUP
+        if actor_ready:
+            policy_a = -(torch.min(ratio_a * adv_a_scaled, ratio_a.clamp(1 - CLIP, 1 + CLIP) * adv_a_scaled) * weight).mean()
+            policy_s = -(torch.min(ratio_s * adv_s_scaled, ratio_s.clamp(1 - CLIP, 1 + CLIP) * adv_s_scaled) * weight).mean()
+            policy_loss = policy_a + 0.5 * policy_s
+        else:
+            policy_loss = a_lp.sum() * 0.0
         drone_q_loss = (
             (F.smooth_l1_loss(q_taken_act, q_target, beta=0.1, reduction="none")
              + F.smooth_l1_loss(q_taken_sig, q_target, beta=0.1, reduction="none")) * weight
@@ -2562,14 +2559,15 @@ class Hive:
             policy_loss
             + IND_Q_WEIGHT * drone_q_loss
             + 0.1 * VALUE_WEIGHT * value_loss
-            - ENTROPY_WEIGHT * (act_entropy + sig_entropy)
+            - (ENTROPY_WEIGHT if actor_ready else 0.0) * (act_entropy + sig_entropy)
         )
         if with_overmind and self.overmind_on:
             loss = loss + HIVE_LOSS_WEIGHT * self._hive_ppo_loss(laying, group)
             loss = loss + IND_Q_WEIGHT * self._cereb_q_loss(ctx_g, ctx_s, group)
-            loss = loss + VOICE_WEIGHT * self._voice_loss(raw_moods, group) + CALM * raw_moods.square().mean()
-            if has_aura and c_raw is not None:
-                loss = loss + VOICE_WEIGHT * self._cerebrate_voice_loss(c_raw, group) + CALM * c_raw.square().mean()
+            if actor_ready:
+                loss = loss + VOICE_WEIGHT * self._voice_loss(raw_moods, group) + CALM * raw_moods.square().mean()
+                if has_aura and c_raw is not None:
+                    loss = loss + VOICE_WEIGHT * self._cerebrate_voice_loss(c_raw, group) + CALM * c_raw.square().mean()
         self._improve(loss)
         self.info["drone_q_loss"] = float(drone_q_loss.detach().item())
 
