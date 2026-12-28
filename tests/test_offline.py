@@ -80,6 +80,8 @@ def test_record_shard_and_awr_end_to_end_curriculum(tmp_path):
     )
     assert out_ckpt.exists()
     assert b.save_size(out_ckpt) == "standard"
+    ckpt = b.read_checkpoint(out_ckpt, "cpu")
+    assert ckpt["map_size"] == 96
     # Verify zero-shot loading onto a full 256x256 continent!
     loaded = b.Hive(99, dreams=0, size="standard", map_size=256, device="cpu")
     try:
@@ -87,3 +89,46 @@ def test_record_shard_and_awr_end_to_end_curriculum(tmp_path):
         loaded.tick()
     finally:
         loaded.pool.shutdown()
+
+
+def test_calibrate_advantages_ignores_post_defeat_frames(tmp_path):
+    """Post-defeat valid_ep=False padding frames must not skew mean_G, adv_mean, or adv_std."""
+    shard = tmp_path / "defeat_mask.pt"
+    t_len, n_w, n_reg = 16, 2, 4
+    near = torch.zeros((t_len, n_w, b.KNOWN + 2, n_reg, n_reg), dtype=torch.float16)
+    glob = torch.zeros((t_len, n_w, b.GLOBALS), dtype=torch.float16)
+    bio_acq = torch.zeros((t_len, n_w, n_reg, n_reg), dtype=torch.float16)
+    bio_acq[:4, :, 0, 0] = 1.0  # active frames have positive returns
+    valid_ep = torch.zeros((t_len, n_w), dtype=torch.bool)
+    valid_ep[:4, :] = True  # ticks 4..15 are post-defeat padding
+    returns = off.compute_regional_returns(bio_acq, gamma=1.0).sum(dim=(2, 3))
+    torch.save({
+        "version": b.SAVE_VERSION,
+        "map_size": 64,
+        "near": near,
+        "globals": glob,
+        "raw_voice": torch.zeros((t_len, n_w, b.MESSAGES, n_reg, n_reg), dtype=torch.float16),
+        "lay_active": torch.zeros((t_len, n_w), dtype=torch.bool),
+        "lay_kind": torch.zeros((t_len, n_w), dtype=torch.int8),
+        "lay_region": torch.zeros((t_len, n_w), dtype=torch.int16),
+        "lay_strain": torch.zeros((t_len, n_w), dtype=torch.int8),
+        "lay_morph": torch.zeros((t_len, n_w), dtype=torch.int8),
+        "lay_trait_z": torch.zeros((t_len, n_w, b.w.N_TRAITS), dtype=torch.float16),
+        "lay_legal": torch.zeros((t_len, n_w, b.w.N_BROODS, n_reg * n_reg), dtype=torch.bool),
+        "lay_may_wait": torch.ones((t_len, n_w), dtype=torch.bool),
+        "acquired": torch.zeros((t_len, n_w), dtype=torch.float32),
+        "bio_acquired": bio_acq,
+        "biomass": torch.zeros((t_len, n_w), dtype=torch.float32),
+        "valid_ep": valid_ep,
+        "returns": returns,
+        "reg_returns": off.compute_regional_returns(bio_acq, gamma=1.0),
+        "horizon_targets": torch.zeros((t_len, n_w, len(b.HORIZONS)), dtype=torch.float32),
+    }, shard)
+
+    arch = off.ReplayArchive([shard], chunk_len=8)
+    om = b.Overmind("standard").eval()
+    cal = arch.calibrate_advantages(om, torch.device("cpu"), chunk_len=8)
+    sinfo = cal["shards"]["defeat_mask"]
+    assert sinfo["valid_frac"] == 0.25
+    # Valid frames have returns [4, 3, 2, 1] -> mean = 2.5 -> 250.0 (unmasked would be 62.5)
+    assert abs(sinfo["mean_G"] - 250.0) < 1e-2

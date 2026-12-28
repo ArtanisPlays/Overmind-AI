@@ -432,12 +432,14 @@ class ReplayArchive:
             total_thoughts += usable * n_w
         self.total_usable_thoughts = total_thoughts
 
-    def sample_batch(self, batch_size: int, rng: np.random.Generator, device: torch.device,
+    def sample_batch(self, batch_size: int | None, rng: np.random.Generator, device: torch.device,
                      cold_start_prob: float = 0.25):
         """Sample (T=chunk_len, B=batch_size) causal chunks (same map_size within a microbatch)."""
         t_len = self.chunk_len
         first_idx = int(rng.integers(0, len(self.windows)))
         target_reg = self.shards[self.windows[first_idx][0]]["n_reg"]
+        if batch_size is None:
+            batch_size = 8 if target_reg <= 4 else (4 if target_reg <= 8 else (2 if target_reg <= 12 else 1))
         if batch_size == 1:
             picks = [first_idx]
         else:
@@ -518,7 +520,7 @@ class ReplayArchive:
             usable = max(1, t_len - self.tail_guard)
             v_pred = torch.zeros((t_len, n_w), dtype=torch.float32)
             # Smaller maps fit more worlds per pass cleanly within VRAM.
-            step_w = 8 if n_reg <= 4 else (4 if n_reg <= 8 else 2)
+            step_w = 32 if n_reg <= 4 else (8 if n_reg <= 8 else 2)
             for w0 in range(0, n_w, step_w):
                 w1 = min(n_w, w0 + step_w)
                 bw = w1 - w0
@@ -538,15 +540,20 @@ class ReplayArchive:
             d["v_ref"] = v_pred
             raw_adv = d["returns"] - v_pred
             d["adv"] = raw_adv
-            all_adv.append(raw_adv[:usable].flatten())
-            ret_u = d["returns"][:usable].flatten()
-            vp_u = v_pred[:usable].flatten()
+            v_mask = d["valid_ep"][:usable] if "valid_ep" in d else torch.ones((usable, n_w), dtype=torch.bool)
+            if not bool(v_mask.any()):
+                v_mask = torch.ones((usable, n_w), dtype=torch.bool)
+            adv_u = raw_adv[:usable][v_mask]
+            all_adv.append(adv_u)
+            ret_u = d["returns"][:usable][v_mask]
+            vp_u = v_pred[:usable][v_mask]
             corr = float(torch.corrcoef(torch.stack((ret_u, vp_u)))[0, 1].item()) if ret_u.numel() > 1 and ret_u.std() > 1e-6 else 0.0
             per_shard[d["name"]] = {
                 "map_size": n_reg * b.REGION,
+                "valid_frac": round(float(v_mask.float().mean().item()), 3),
                 "mean_G": round(float(ret_u.mean().item() * 100.0), 1),
                 "mean_V": round(float(vp_u.mean().item() * 100.0), 1),
-                "mean_adv": round(float(raw_adv[:usable].mean().item() * 100.0), 2),
+                "mean_adv": round(float(adv_u.mean().item() * 100.0), 2),
                 "corr_GV": round(corr, 3),
             }
         cat_adv = torch.cat(all_adv)
@@ -556,10 +563,14 @@ class ReplayArchive:
         for d in self.shards:
             d["adv"] = (d["adv"] - mean_a) / std_a
             usable = max(1, d["biomass"].shape[0] - self.tail_guard)
-            w_u = torch.exp((beta * d["adv"][:usable]).clamp(-6.0, 6.0)).clamp(0.02, max_weight)
-            all_w.append(w_u.flatten())
-            per_shard[d["name"]]["norm_adv"] = round(float(d["adv"][:usable].mean().item()), 3)
-            per_shard[d["name"]]["pos_frac"] = round(float((d["adv"][:usable] > 0).float().mean().item()), 3)
+            v_mask = d["valid_ep"][:usable] if "valid_ep" in d else torch.ones((usable, d["biomass"].shape[1]), dtype=torch.bool)
+            if not bool(v_mask.any()):
+                v_mask = torch.ones((usable, d["biomass"].shape[1]), dtype=torch.bool)
+            adv_n = d["adv"][:usable][v_mask]
+            w_u = torch.exp((beta * adv_n).clamp(-6.0, 6.0)).clamp(0.02, max_weight)
+            all_w.append(w_u)
+            per_shard[d["name"]]["norm_adv"] = round(float(adv_n.mean().item()), 3)
+            per_shard[d["name"]]["pos_frac"] = round(float((adv_n > 0).float().mean().item()), 3)
             per_shard[d["name"]]["raw_w"] = float(w_u.mean().item())
         self.global_w_mean = max(float(torch.cat(all_w).mean().item()), 1e-4)
         for d in self.shards:
@@ -689,6 +700,7 @@ def train_xxl_awr(
     phase1_steps: int = 240,
     phase2_steps: int = 960,
     grad_accum: int = 2,
+    batch_size: int | None = None,
     lr: float = 2.5e-4,
     beta: float = 2.0,
     max_weight: float = 20.0,
@@ -782,7 +794,7 @@ def train_xxl_awr(
         for step in range(1, phase1_steps + 1):
             opt.zero_grad(set_to_none=True)
             for _ in range(grad_accum):
-                batch = archive.sample_batch(1, rng, dev)
+                batch = archive.sample_batch(batch_size, rng, dev)
                 loss, m = awr_loss(om, batch, use_awr=False, policy_scale=0.35)
                 (loss / grad_accum).backward()
                 for k in acc:
@@ -818,7 +830,7 @@ def train_xxl_awr(
     for step in range(1, phase2_steps + 1):
         opt.zero_grad(set_to_none=True)
         for _ in range(grad_accum):
-            batch = archive.sample_batch(1, rng, dev)
+            batch = archive.sample_batch(batch_size, rng, dev)
             loss, m = awr_loss(om, batch, beta=beta, max_weight=max_weight,
                                global_w_mean=archive.global_w_mean, use_awr=True, policy_scale=1.0)
             (loss / grad_accum).backward()
@@ -851,6 +863,7 @@ def train_xxl_awr(
     partial = out_path.with_suffix(".partial")
     torch.save({
         "version": b.SAVE_VERSION,
+        "map_size": max(d["n_reg"] * b.REGION for d in archive.shards),
         "brain": brain.state_dict(),
         "rounds": rounds_base,
         "awr_meta": {
