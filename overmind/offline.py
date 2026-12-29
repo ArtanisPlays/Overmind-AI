@@ -23,6 +23,9 @@ from torch import nn
 from . import brain as b
 from . import world as w
 
+_FC_SLICE = slice(14, 14 + len(b.HORIZONS))
+_FC_ALL_SLICE = slice(14, 14 + 2 * len(b.HORIZONS))
+
 
 def compute_realized_returns(biomass: torch.Tensor, gamma: float = 1.0,
                              tail_window: int = 0) -> torch.Tensor:
@@ -709,13 +712,28 @@ def awr_loss(
     voice_weight: float = 2.0,
     teacher_overmind: b.Overmind | None = None,
     kl_weight: float = 0.0,
+    fc_input_dropout: float = 0.5,
 ) -> tuple[torch.Tensor, dict[str, float]]:
     """Compute unified v21 AWR loss (+ optional frozen teacher KL distillation) across all Overmind heads."""
-    views = reconstruct_views(batch["near"], batch["globals"])
-    t_len, b_sz = views.shape[:2]
-    n_reg = views.shape[-1]
+    views_clean = reconstruct_views(batch["near"], batch["globals"])
+    t_len, b_sz = views_clean.shape[:2]
+    n_reg = views_clean.shape[-1]
     n_tok = 1 + n_reg * n_reg
-    device = views.device
+    device = views_clean.device
+
+    # Break autoregressive forecast_head -> globals[14:20] shortcut during offline training
+    # so closed-loop live rollouts cannot suffer positive-feedback forecast explosions.
+    if overmind.training and fc_input_dropout > 0.0 and batch["globals"].shape[-1] >= _FC_ALL_SLICE.stop:
+        glob_s = batch["globals"].clone()
+        drop = torch.rand((1, b_sz, 1), device=device) < fc_input_dropout
+        scale = 0.7 + 0.6 * torch.rand((t_len, b_sz, len(b.HORIZONS)), device=device)
+        jitter = 0.2 * torch.randn((t_len, b_sz, len(b.HORIZONS)), device=device)
+        glob_s[..., _FC_SLICE] = glob_s[..., _FC_SLICE] * scale + jitter
+        glob_s[..., _FC_ALL_SLICE] = glob_s[..., _FC_ALL_SLICE].masked_fill(drop, 0.0)
+        views = reconstruct_views(batch["near"], glob_s)
+    else:
+        views = views_clean
+
     recall0 = torch.zeros((b_sz, n_tok, overmind.recall.hidden_size), device=device)
 
     with torch.autocast(device.type, torch.bfloat16, enabled=device.type == "cuda"):
@@ -726,7 +744,7 @@ def awr_loss(
     if teacher_overmind is not None and kl_weight > 0.0:
         t_rec0 = torch.zeros((b_sz, n_tok, teacher_overmind.recall.hidden_size), device=device)
         with torch.no_grad(), torch.autocast(device.type, torch.bfloat16, enabled=device.type == "cuda"):
-            t_raw, t_laying, _ = teacher_overmind(views, t_rec0)
+            t_raw, t_laying, _ = teacher_overmind(views_clean, t_rec0)
         t_raw = t_raw.float()
 
     raw = raw.float()
@@ -736,19 +754,30 @@ def awr_loss(
     valid = batch["valid"].flatten()
     n_valid = valid.sum().clamp_min(1)
 
-    # 1. Critics + absorbed Seer head: ALWAYS trained unweighted on 100% of valid frames.
-    # Use wide Huber betas (15.0 / 2.0 in /100 units) so heavy-tailed 5-yr booms fit the
-    # conditional MEAN instead of getting pinned to the L1 median.
-    target_g = batch["returns"].flatten()
-    val_loss = (F.smooth_l1_loss(worth, target_g, reduction="none", beta=15.0) * valid).sum() / n_valid
+    # 1. Critics + absorbed Seer head:
+    #    In pure Teacher-KL distillation (policy_scale == 0), match the frozen teacher's
+    #    worth / reg_worth / forecast directly so closed-loop forecast feedback stays exact.
+    #    Otherwise train on exact 5-year ground truth with wide Huber betas (conditional mean).
+    if t_laying is not None and policy_scale == 0.0 and kl_weight > 0.0:
+        target_g = t_laying[2].float().detach()
+        val_loss = (F.smooth_l1_loss(worth, target_g, reduction="none", beta=0.5) * valid).sum() / n_valid
+        target_r = t_laying[8].float().detach()
+        reg_err = F.smooth_l1_loss(reg_worth, target_r, reduction="none", beta=0.25).mean(dim=(1, 2))
+        reg_loss = (reg_err * valid).sum() / n_valid
+        target_fc = t_laying[9].float().detach()
+        fc_err = F.smooth_l1_loss(fc_pred, target_fc, reduction="none", beta=0.5).mean(dim=1)
+        fc_loss = (fc_err * valid).sum() / n_valid
+    else:
+        target_g = batch["returns"].flatten()
+        val_loss = (F.smooth_l1_loss(worth, target_g, reduction="none", beta=15.0) * valid).sum() / n_valid
 
-    target_r = batch["reg_returns"].flatten(0, 1)
-    reg_err = F.smooth_l1_loss(reg_worth, target_r, reduction="none", beta=2.0).mean(dim=(1, 2))
-    reg_loss = (reg_err * valid).sum() / n_valid
+        target_r = batch["reg_returns"].flatten(0, 1)
+        reg_err = F.smooth_l1_loss(reg_worth, target_r, reduction="none", beta=2.0).mean(dim=(1, 2))
+        reg_loss = (reg_err * valid).sum() / n_valid
 
-    target_fc = batch["horizon_targets"].flatten(0, 1)
-    fc_err = F.smooth_l1_loss(fc_pred, target_fc, reduction="none", beta=15.0).mean(dim=1)
-    fc_loss = (fc_err * valid).sum() / n_valid
+        target_fc = batch["horizon_targets"].flatten(0, 1)
+        fc_err = F.smooth_l1_loss(fc_pred, target_fc, reduction="none", beta=15.0).mean(dim=1)
+        fc_loss = (fc_err * valid).sum() / n_valid
 
     # 2. Global advantage weights for policy heads.
     if use_awr:
