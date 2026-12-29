@@ -193,6 +193,11 @@ This runs each save for a year on the same ten new islands with learning off, an
 of JSON per save. It doesn't change your saves. Use `--ticks 1000 --islands 101 102` for a
 shorter run. Hives vary a lot from seed to seed, so train several before trusting a difference.
 
+Add `--workers 4` to share the islands between four processes. One process keeps little more than one
+CPU core busy, so this is about three times faster. `overmind.parallel.record_shards` does the same for
+offline training data, and `evaluate.evaluate_many` for a whole list of evaluations. Scripts that call
+them need an `if __name__ == "__main__":` guard.
+
 Run the tests with `uv run pytest`. They take several minutes the first time. Most of the
 numbers worth tuning are at the top of `world.py` and `brain.py`.
 

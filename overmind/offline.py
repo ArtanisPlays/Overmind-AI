@@ -1324,11 +1324,14 @@ def train_xxl_awr(
     seed: int = 777,
     device: str | None = None,
     log_every: int = 40,
+    final_calibration: bool = True,
 ) -> dict:
     """Train a fresh (or warm-started) Overmind purely on GPU via 2-phase global 5-year AWR.
 
     freeze_kit_std keeps the Starter-Kit exploration noise fixed. It turns itself on for archives recorded with
     sample_kit=False, whose noiseless kits would otherwise collapse kit_logstd.
+    final_calibration only fills in the report's final_cal. Turning it off saves a full pass over the archive and
+    doesn't change the trained weights.
     """
     dev = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
     torch.manual_seed(seed)
@@ -1526,7 +1529,7 @@ def train_xxl_awr(
     for pname, p in om.named_parameters():
         if not bool(torch.isfinite(p).all()):
             raise RuntimeError(f"Non-finite parameter before saving checkpoint: {pname}")
-    final_cal = archive.calibrate_advantages(om, dev, chunk_len=chunk_len, beta=beta, max_weight=max_weight) if policy_scale > 0.0 else {}
+    final_cal = archive.calibrate_advantages(om, dev, chunk_len=chunk_len, beta=beta, max_weight=max_weight) if final_calibration and policy_scale > 0.0 else {}
     out_path.parent.mkdir(parents=True, exist_ok=True)
     partial = out_path.with_suffix(".partial")
     torch.save({

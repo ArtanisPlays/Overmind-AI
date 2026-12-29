@@ -9,7 +9,8 @@ from numba import njit
 import torch
 
 from overmind import world as w
-from overmind.brain import EPISODE_TICKS, Hive, read_checkpoint, save_size, swarm_biomass
+from overmind.brain import EPISODE_TICKS, KIT_BOUND, Hive, read_checkpoint, save_size, swarm_biomass
+from overmind.parallel import WORKERS, run_jobs
 from overmind.raids import FrontierRaids
 
 
@@ -63,8 +64,9 @@ def _step_island(run_seed, island_id, world, cache, actions, signals, reward, do
 
 class Trial(Hive):
     def __init__(self, path, islands, seed, device=None, map_size=None, episode_ticks=EPISODE_TICKS,
-                 *, overmind_on=True, use_starter_kits=None):
+                 *, overmind_on=True, use_starter_kits=None, kit_scale=1.0):
         self.islands = tuple(islands)
+        self.kit_scale = float(kit_scale)
         self._eval_seed = int(seed)
         self._lay_sample_stage = 0
         data = read_checkpoint(path, "cpu")
@@ -109,6 +111,11 @@ class Trial(Hive):
             noise = torch.stack(gumbels, dim=0).to(device=logp.device, dtype=logp.dtype)
             return (logp + noise).argmax(-1)
         return super()._sample(logp)
+
+    def _review_node_kits(self, n, *args):
+        super()._review_node_kits(n, *args)
+        if self.kit_scale != 1.0:
+            self.node_kit_exec[:n] = KIT_BOUND * np.tanh(self.node_kit_raw[:n] * self.kit_scale)
 
     def reveal_at_start(self):
         """Diagnostic control: initialize map memory once, then use normal visibility."""
@@ -163,12 +170,12 @@ class Trial(Hive):
         return laid
 
 
-def evaluate(path, ticks=EPISODE_TICKS, islands=ISLANDS, seed=7, device=None, *,
-             reveal=False, map_size=None, episode_ticks=EPISODE_TICKS, muted=False,
-             use_starter_kits=None, frontier_raids=False):
-    """Drones follow the checkpoint's saved drone policy unless use_starter_kits forces kits (True) or templates (False)."""
+def _run_trial(path, ticks=EPISODE_TICKS, islands=ISLANDS, seed=7, device=None, *,
+               reveal=False, map_size=None, episode_ticks=EPISODE_TICKS, muted=False,
+               use_starter_kits=None, frontier_raids=False, kit_scale=1.0):
+    """Live through some islands together and return what _summarise needs."""
     trial = Trial(path, islands, seed, device, map_size=map_size, episode_ticks=episode_ticks,
-                  overmind_on=not muted, use_starter_kits=use_starter_kits)
+                  overmind_on=not muted, use_starter_kits=use_starter_kits, kit_scale=kit_scale)
     population = np.zeros(len(trial.worlds))
     lived_ticks = np.zeros(len(trial.worlds), dtype=np.int64)
     raids = FrontierRaids(trial.worlds) if frontier_raids else None
@@ -218,27 +225,69 @@ def evaluate(path, ticks=EPISODE_TICKS, islands=ISLANDS, seed=7, device=None, *,
                             **dict(zip(w.COUNTER_NAMES, s.counters.tolist()))))
     # The last third of PyTorch's GRU recurrent weights drives the candidate state.
     candidate = trial.brain.overmind.recall.weight_hh_l0.detach().chunk(3)[2]
-    acqs = [r["acquired_biomass"] for r in results]
-    return {
+    about = {
         "checkpoint": str(path), "size": trial.size, "map_size": trial.map_size,
         "episode_ticks": trial.episode_ticks, "ticks": ticks, "seed": seed,
-        "frontier_raids": frontier_raids,
+        "frontier_raids": frontier_raids, "kit_scale": trial.kit_scale,
         "muted": bool(muted), "reveal_at_start": reveal, "drone_policy": trial.drone_policy,
         "candidate_spectral_radius": torch.linalg.eigvals(candidate.cpu().double()).abs().max().item(),
-        "regional_saturation_96": saturation_96,
-        "regional_saturation_final": trial.regional_saturation(),
-        "mean_population": float(population.mean() / ticks),
+    }
+    return dict(about=about, islands=results, genomes=trial.genomes,
+                saturation_96=saturation_96, saturation_final=trial.regional_saturation())
+
+
+def _summarise(parts):
+    """Combine the islands of one evaluation, however many processes shared them."""
+    results = [row for part in parts for row in part["islands"]]
+    genomes = [[egg for part in parts for egg in part["genomes"][kind]] for kind in range(2)]
+    acqs = [r["acquired_biomass"] for r in results]
+
+    def saturation(key):
+        known = [part for part in parts if part[key] is not None]
+        weights = [len(part["islands"]) for part in known]
+        return float(np.average([part[key] for part in known], weights=weights)) if known else None
+
+    return {
+        **parts[0]["about"],
+        "regional_saturation_96": saturation("saturation_96"),
+        "regional_saturation_final": saturation("saturation_final"),
+        "mean_population": float(np.mean([r["population"] for r in results])),
         "mean_acquired_biomass": float(np.mean(acqs)),
         "median_acquired_biomass": float(np.median(acqs)),
         "std_acquired_biomass": float(np.std(acqs)),
         "mean_net_biomass": float(np.mean([r["net_biomass"] for r in results])),
         "defeat_rate": float(np.mean([r["defeated"] for r in results])),
         "egg_traits": {name: np.mean(eggs, axis=0).tolist() if eggs else None
-                       for name, eggs in zip(w.BROOD_NAMES, trial.genomes)},
+                       for name, eggs in zip(w.BROOD_NAMES, genomes)},
         "egg_trait_std": {name: np.std(eggs, axis=0).tolist() if eggs else None
-                          for name, eggs in zip(w.BROOD_NAMES, trial.genomes)},
+                          for name, eggs in zip(w.BROOD_NAMES, genomes)},
         "islands": results,
     }
+
+
+def evaluate_many(jobs, workers=WORKERS, islands_per_job=32):
+    """Run several evaluations at once. Each job holds the arguments of `evaluate`; results keep their order.
+
+    Big evaluations are cut into pieces of `islands_per_job` islands. Every island has its own random streams, but
+    GPU rounding depends on the batch size, so only compare results that were cut the same way.
+    """
+    pieces, owners = [], []
+    for j, job in enumerate(jobs):
+        islands = list(job.get("islands", ISLANDS))
+        for i in range(0, len(islands), islands_per_job):
+            pieces.append({**job, "islands": islands[i:i + islands_per_job]})
+            owners.append(j)
+    parts = run_jobs(_run_trial, pieces, workers)
+    return [_summarise([part for part, owner in zip(parts, owners) if owner == j]) for j in range(len(jobs))]
+
+
+def evaluate(path, ticks=EPISODE_TICKS, islands=ISLANDS, seed=7, device=None, **options):
+    """Run one evaluation in this process. The options are those of `_run_trial`.
+
+    Drones follow the checkpoint's saved drone policy unless use_starter_kits forces kits (True) or templates (False).
+    kit_scale multiplies the raw Starter-Kits, so 0 shows how the drones do without them.
+    """
+    return _summarise([_run_trial(path, ticks, islands, seed, device, **options)])
 
 
 if __name__ == "__main__":
@@ -257,13 +306,21 @@ if __name__ == "__main__":
                         help="Diagnostic only: give the hive a one-time map preview before tick 1")
     parser.add_argument("--drone-policy", choices=("auto", "kit", "legacy"), default="auto",
                         help="Drones to run: the checkpoint's own (auto), Starter-Kits, or per-morph template nets")
+    parser.add_argument("--workers", type=int, default=1,
+                        help=f"Share the work between this many processes (try {WORKERS})")
     args = parser.parse_args()
     use_starter_kits = {"auto": None, "kit": True, "legacy": False}[args.drone_policy]
     if args.ticks < 1:
         parser.error("--ticks must be positive")
-    for checkpoint in args.checkpoints:
-        result = evaluate(checkpoint, args.ticks, args.islands, args.seed,
-                          reveal=args.reveal_at_start, map_size=args.map_size,
-                          episode_ticks=args.episode_ticks, muted=args.muted,
-                          use_starter_kits=use_starter_kits, frontier_raids=args.frontier_raids)
-        print(json.dumps(result), flush=True)
+    if args.workers < 1:
+        parser.error("--workers must be positive")
+    options = dict(ticks=args.ticks, islands=args.islands, seed=args.seed,
+                   reveal=args.reveal_at_start, map_size=args.map_size,
+                   episode_ticks=args.episode_ticks, muted=args.muted,
+                   use_starter_kits=use_starter_kits, frontier_raids=args.frontier_raids)
+    if args.workers == 1:
+        for checkpoint in args.checkpoints:
+            print(json.dumps(evaluate(checkpoint, **options)), flush=True)
+    else:
+        for result in evaluate_many([dict(path=checkpoint, **options) for checkpoint in args.checkpoints], args.workers):
+            print(json.dumps(result), flush=True)
