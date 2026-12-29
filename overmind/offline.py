@@ -615,8 +615,13 @@ class ReplayArchive:
             usable = max(1, t_len - self.tail_guard)
             v_pred = torch.zeros((t_len, n_w), dtype=torch.float32)
             fc_pred = torch.zeros((t_len, n_w, len(b.HORIZONS)), dtype=torch.float32) if refresh_forecasts else None
-            # Smaller maps fit more worlds per pass cleanly within VRAM (32 keeps XXL < 4.2GB).
-            step_w = 32 if n_reg <= 4 else (8 if n_reg <= 8 else 2)
+            # Smaller maps fit more worlds per pass cleanly within VRAM (keep XXL <= 4.2GB even at chunk_len=128).
+            if n_reg <= 4:
+                step_w = 16 if chunk_len > 64 else 32
+            elif n_reg <= 8:
+                step_w = 4 if chunk_len > 64 else 8
+            else:
+                step_w = 2
             v_ep = d.get("valid_ep")
             if v_ep is not None:
                 # Group worlds by survival length so early-defeat batches stop early (exact, 2-4x faster).
@@ -1040,6 +1045,13 @@ def train_xxl_awr(
                       f"reg={row['reg_val']:.4f} fc={row['fc']:.4f} voice={row['voice']:.4f} lay={row['lay']:.4f} "
                       f"lr={row['lr']:.2e} | {dt:.0f}s vram={vram:.2f}GB", flush=True)
                 acc = {k: 0.0 for k in acc}
+
+    if policy_scale == 0.0 and teacher_om is not None and refresh_forecasts:
+        print("\n=== Refreshing Archive Forecasts to Frozen Teacher Closed-Loop Scale ===", flush=True)
+        archive.calibrate_advantages(teacher_om, dev, chunk_len=min(chunk_len, b.TEMPORAL_WINDOW),
+                                     beta=beta, max_weight=max_weight, refresh_forecasts=True)
+        for d in archive.shards:
+            d["globals_orig"] = d["globals"].clone()
 
     if policy_scale > 0.0:
         print("\n=== Computing Unbiased 5-Year Episodic Advantages A_t = (G_5yr - V_ref) / std ===", flush=True)
