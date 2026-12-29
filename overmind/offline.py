@@ -1063,6 +1063,7 @@ def awr_loss(
     forecast_weight: float = 1.0,
     voice_weight: float = 0.0,
     kit_weight: float = 1.0,
+    kit_l2: float = 0.0005,
     teacher_overmind: b.Overmind | None = None,
     kl_weight: float = 0.0,
     fc_input_dropout: float = 0.5,
@@ -1253,7 +1254,7 @@ def awr_loss(
         kw = k_iw
         if use_awr:
             kw = kw * torch.exp((beta * batch["kit_adv"]).clamp(-6.0, 6.0)).clamp(0.02, max_weight) / max(kit_w_mean, 1e-4)
-        kit_loss = (kw * k_nll).mean() + 0.002 * per_event(k_mu.square()).mean()
+        kit_loss = (kw * k_nll).mean() + kit_l2 * per_event(k_mu.square()).mean()
         if t_laying is not None and kl_weight > 0.0:
             t_whole_tb = t_laying[12].float().view(t_len, b_sz, -1)
             t_thought_tb = t_laying[13].float().view(t_len, b_sz, n_reg * n_reg, -1)
@@ -1302,6 +1303,9 @@ def train_xxl_awr(
     mmap: bool | None = None,
     recalibrate_mid: bool = True,
     kit_weight: float = 1.0,
+    kit_weight_end: float | None = None,
+    kit_lr_mult: float = 1.0,
+    kit_l2: float = 0.0005,
     freeze_kit_std: bool = False,
     seed: int = 777,
     device: str | None = None,
@@ -1376,12 +1380,14 @@ def train_xxl_awr(
     recall_w = [p for n, p in om.named_parameters() if n.startswith("recall.weight")]
     think_w = [p for n, p in om.named_parameters()
                if n.startswith(("think.block.", "temporal.layers.")) and p.ndim >= 2]
-    decay_ids = {id(p) for p in recall_w} | {id(p) for p in think_w}
-    other = [p for p in om.parameters() if id(p) not in decay_ids]
+    kit_p = [p for n, p in om.named_parameters() if n.startswith("kit_")]
+    special_ids = {id(p) for p in recall_w} | {id(p) for p in think_w} | {id(p) for p in kit_p}
+    other = [p for p in om.parameters() if id(p) not in special_ids]
     opt = torch.optim.AdamW([
-        {"params": other, "weight_decay": 0.0},
-        {"params": recall_w, "weight_decay": b.RECALL_WEIGHT_DECAY},
-        {"params": think_w, "weight_decay": b.THINK_WEIGHT_DECAY},
+        {"params": other, "weight_decay": 0.0, "lr": lr},
+        {"params": kit_p, "weight_decay": 0.0, "lr": lr * float(kit_lr_mult)},
+        {"params": recall_w, "weight_decay": b.RECALL_WEIGHT_DECAY, "lr": lr},
+        {"params": think_w, "weight_decay": b.THINK_WEIGHT_DECAY, "lr": lr},
     ], lr=lr, eps=1e-8, fused=(dev.type == "cuda"))
 
     total_steps = phase1_steps + phase2_steps
@@ -1416,7 +1422,7 @@ def train_xxl_awr(
             for _ in range(grad_accum):
                 batch = archive.sample_batch(batch_size, rng, dev)
                 loss, m = awr_loss(om, batch, use_awr=False, policy_scale=0.35 * policy_scale,
-                                   kit_w_mean=archive.kit_w_mean, kit_weight=kit_weight,
+                                   kit_w_mean=archive.kit_w_mean, kit_weight=kit_weight, kit_l2=kit_l2,
                                    teacher_overmind=teacher_om, kl_weight=kl_weight,
                                    fc_input_dropout=fc_input_dropout)
                 if not bool(torch.isfinite(loss)):
@@ -1458,17 +1464,21 @@ def train_xxl_awr(
                   f"corr={sinfo['corr_GV']:.3f} norm_adv={sinfo['norm_adv']:+.3f} "
                   f"pos={sinfo['pos_frac']*100:4.1f}% mean_w={sinfo['mean_w']:5.2f}x", flush=True)
 
+    kw_end = kit_weight if kit_weight_end is None else float(kit_weight_end)
     print(f"\n=== Phase 2: Pure-GPU {'Teacher-KL Distillation' if policy_scale == 0.0 else 'Global AWR'} Training "
-          f"({phase2_steps} steps x {grad_accum}x{chunk_len}, beta={beta}, max_w={max_weight}, kl={kl_weight}) ===", flush=True)
+          f"({phase2_steps} steps x {grad_accum}x{chunk_len}, beta={beta}, max_w={max_weight}, kl={kl_weight}, "
+          f"kit_w={kit_weight:.1f}->{kw_end:.1f}, kit_lr_mult={kit_lr_mult:.1f}x) ===", flush=True)
     om.train()
     acc = {"total": 0.0, "val": 0.0, "reg_val": 0.0, "fc": 0.0, "voice": 0.0, "lay": 0.0, "kit": 0.0, "kl": 0.0, "w_mean": 0.0, "w_max": 0.0}
     for step in range(1, phase2_steps + 1):
+        p2_prog = (step - 1) / max(1, phase2_steps - 1)
+        cur_kit_w = kw_end + (kit_weight - kw_end) * 0.5 * (1.0 + math.cos(math.pi * p2_prog))
         opt.zero_grad(set_to_none=True)
         for _ in range(grad_accum):
             batch = archive.sample_batch(batch_size, rng, dev)
             loss, m = awr_loss(om, batch, beta=beta, max_weight=max_weight,
                                global_w_mean=archive.global_w_mean, kit_w_mean=archive.kit_w_mean,
-                               kit_weight=kit_weight, use_awr=(policy_scale > 0.0),
+                               kit_weight=cur_kit_w, kit_l2=kit_l2, use_awr=(policy_scale > 0.0),
                                policy_scale=policy_scale, teacher_overmind=teacher_om, kl_weight=kl_weight,
                                fc_input_dropout=fc_input_dropout)
             if not bool(torch.isfinite(loss)):
@@ -1522,6 +1532,9 @@ def train_xxl_awr(
             "fc_input_dropout": float(fc_input_dropout),
             "voice_top_frac": float(voice_top_frac),
             "kit_weight": float(kit_weight),
+            "kit_weight_end": float(kw_end),
+            "kit_lr_mult": float(kit_lr_mult),
+            "kit_l2": float(kit_l2),
             "freeze_kit_std": bool(freeze_kit_std),
             "chunk_len": int(chunk_len),
             "batch_size": batch_size,
