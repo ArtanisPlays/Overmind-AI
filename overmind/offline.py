@@ -644,7 +644,13 @@ class ReplayArchive:
                     f"which is shorter than chunk_len={self.chunk_len}"
                 )
             max_start = usable - self.chunk_len
-            d["name"] = path.stem
+            name = path.stem
+            if any(prev["name"] == name for prev in self.shards):
+                parent_tag = path.parent.parent.name if path.parent.name == "shards" else path.parent.name
+                name = f"{parent_tag}/{path.stem}"
+                if any(prev["name"] == name for prev in self.shards):
+                    name = f"{name}#{si}"
+            d["name"] = name
             d["globals_orig"] = d["globals"].clone()
             d["v_ref"] = torch.zeros_like(d["returns"])
             d["adv"] = torch.zeros_like(d["returns"])
