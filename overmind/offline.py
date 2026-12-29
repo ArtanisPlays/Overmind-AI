@@ -645,6 +645,8 @@ class ReplayArchive:
         """
         was_train = overmind.training
         overmind.eval()
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
         recall_size = overmind.recall.hidden_size
         patience = torch.tensor(1.0 - b.THOUGHT_EVERY / np.array(b.HORIZONS, dtype=np.float64), dtype=torch.float32)
         all_adv = []
@@ -787,6 +789,8 @@ class ReplayArchive:
             per_shard[d["name"]]["mean_w"] = round(per_shard[d["name"]].pop("raw_w") / self.global_w_mean, 3)
         if was_train:
             overmind.train()
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
         return {"adv_mean": mean_a, "adv_std": std_a, "global_w_mean": self.global_w_mean, "shards": per_shard}
 
 
