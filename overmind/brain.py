@@ -87,7 +87,7 @@ CEREB_ALT_K = 8  # number of counterfactual policy alternatives for Cerebrate mi
 CEREB_STATE_DIM = 4 + w.CEREBRATE_BROODS  # hp_frac, age_frac, log1p_inflow, moving, role_onehot
 HIVE_CRITIC_WARMUP = 16  # critic warmup (~1k ticks) so Overmind & COMA Q-critics calibrate before actor updates
 HIVE_VOICE_BLEND = 0.5  # balance between global 5-year advantage and regional spatial advantage in centralized credit
-ENTROPY_WEIGHT = 0.025  # keeps the hive exploring while COMA Q-critics sharpen
+ENTROPY_WEIGHT = 0.005  # light exploration without drowning out per-brood COMA advantages
 TARGET_KL = 0.03  # abandon a round once the brain has moved this far
 SHRINK_EVERY = 50  # gentle continual plasticity without erasing Transformer embeddings
 SHRINK = 0.0005
@@ -2260,12 +2260,20 @@ class Hive:
         s_logp = m.logp[self.sample_t, self.sample_u]
         if len(ticks):
             s_world = self.sample_u // w.MAX_UNITS
-            s_th = (self.sample_t // THOUGHT_EVERY) * len(self.worlds) + s_world
-            # 5-year-value-shaped advantage residual target: r_acq + gamma*V_5yr(s') - V_5yr(s)
-            # (zero-mean, variance-reduced, directly shaped by the Overmind's calibrated 5-year critics).
+            s_th_k = self.sample_t // THOUGHT_EVERY
+            s_th = s_th_k * len(self.worlds) + s_world
+            # Collectivized Cerebrate/Core brood credit: every drone is graded by its OWNING NODE's
+            # collectivized 5-year regional valuation (where its brood deposits & operates) plus 0.25x
+            # whole-hive 5-year valuation — removing grid-seam splits and independent drone rewards.
+            owner_id = s_stats[:, w.OWNER].round().long()
+            has_owner = (owner_id >= 0) & (owner_id < w.MAX_NODES)
+            node_pos_t = torch.from_numpy(m.node_pos).to(self.device)  # (T, W, MAX_NODES, 2)
+            safe_owner = owner_id.clamp(0, w.MAX_NODES - 1)
+            owner_pos = node_pos_t[s_th_k, s_world, safe_owner]
+            credit_pos = torch.where(has_owner[:, None], owner_pos, s_pos)
             hive_a_flat = self.hive_adv_raw.flatten(0, 1)
             reg_a_flat = self.reg_adv_raw.flatten(0, 1).unsqueeze(1)
-            q_target = hive_a_flat[s_th] + 0.5 * mood_at(reg_a_flat, s_th, s_pos, cell=REGION)[:, 0]
+            q_target = 0.25 * hive_a_flat[s_th] + 1.0 * mood_at(reg_a_flat, s_th, credit_pos, cell=REGION)[:, 0]
             with torch.no_grad():
                 msg = voice_at(self.settled_moods, self.settled_c_moods, s_th, s_pos,
                                s_stats[:, w.LINK], s_stats[:, w.CEREB_AURA])
@@ -2279,12 +2287,32 @@ class Hive:
             adv_act = s_logp.new_zeros(0)
             adv_sig = s_logp.new_zeros(0)
 
-        # 5. Route Overmind individual counterfactual credit to Brood Cerebrate tactical heads.
+        # 5. Brood-collectivized advantage scaling: scale drone COMA advantages against sibling drones
+        #    within each (world, owner) brood (with safe floor) instead of whole-hive variance, so
+        #    a single drone's marginal contribution is never drowned out by 30-drone hive noise.
         q_scale = float(q_target.std().item()) if len(q_target) > 1 else 0.0
         self.q_adv_scale = max(0.05, q_scale)
+        if len(ticks) > 1:
+            brood_key = s_world * (w.MAX_NODES + 1) + (owner_id.clamp(-1, w.MAX_NODES - 1) + 1)
+            global_a_std = max(0.03, float(adv_act.std().item()))
+            global_s_std = max(0.03, float(adv_sig.std().item()))
+            adv_act_norm = torch.empty_like(adv_act)
+            adv_sig_norm = torch.empty_like(adv_sig)
+            for bk in brood_key.unique():
+                bm = brood_key == bk
+                if int(bm.sum().item()) >= 8:
+                    sa = max(0.03, float(adv_act[bm].std().item()))
+                    ss = max(0.03, float(adv_sig[bm].std().item()))
+                else:
+                    sa, ss = global_a_std, global_s_std
+                adv_act_norm[bm] = ((adv_act[bm] - adv_act[bm].mean()) / sa).clamp(-2.0, 2.0)
+                adv_sig_norm[bm] = ((adv_sig[bm] - adv_sig[bm].mean()) / ss).clamp(-2.0, 2.0)
+        else:
+            adv_act_norm = adv_act
+            adv_sig_norm = adv_sig
         self._credit_voice(s_stats, s_pos, adv_act, adv_sig, self.q_adv_scale)
 
-        self.sample = [s_stats, s_pos, s_choice, s_act_lp, s_sig_lp, s_logp, adv_act, adv_sig, q_target, s_uid, s_morph]
+        self.sample = [s_stats, s_pos, s_choice, s_act_lp, s_sig_lp, s_logp, adv_act_norm, adv_sig_norm, q_target, s_uid, s_morph]
 
         # Scale Overmind backward world-chunk cap inversely with token area so 6 GB GPUs stay under WDDM
         # at 256x256 (3 worlds) while small curriculum islands (e.g. 64x64) saturate the GPU in 1-2 passes.
@@ -2665,11 +2693,9 @@ class Hive:
         boosted = share.clamp(min=FIGHTER_SHARE) * (share > 0)
         weight = torch.where(fighter, boosted / share.clamp(min=1e-6), (1 - boosted) / (1 - share).clamp(min=1e-6))
         weight = weight.clamp(max=10.0)
-        # Scale COMA individual counterfactual advantages by the realized return scale (NEVER by tiny
-        # adv.std(), which amplifies random critic noise and triggers positive-feedback entropy collapse!).
-        inv_q = 1.0 / max(0.05, float(getattr(self, "q_adv_scale", 0.1)))
-        adv_a_scaled = (adv_act * inv_q).clamp(-2.0, 2.0)
-        adv_s_scaled = (adv_sig * inv_q).clamp(-2.0, 2.0)
+        # adv_act / adv_sig are already brood-collectivized & normalized in _finish_rollout.
+        adv_a_scaled = adv_act.clamp(-2.0, 2.0)
+        adv_s_scaled = adv_sig.clamp(-2.0, 2.0)
         ratio_a = (a_lp - old_act_lp).clamp(-5, 5).exp()
         ratio_s = (s_lp - old_sig_lp).clamp(-5, 5).exp()
         actor_ready = self.rounds >= HIVE_CRITIC_WARMUP
