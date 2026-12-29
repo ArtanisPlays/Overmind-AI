@@ -825,10 +825,13 @@ def awr_loss(
             kl_mw = (t_mw_lp.exp() * (t_mw_lp - mw_lp)).sum(1)
             kl_mf = (t_mf_lp.exp() * (t_mf_lp - mf_lp)).sum(1)
             kl_morph = (torch.where(is_f, kl_mf, kl_mw) * hatches).sum() / hatches.sum().clamp_min(1.0)
+            t_ban_lp = F.log_softmax(t_act[3], 1)
+            kl_strain = ((t_ban_lp.exp() * (t_ban_lp - banner_lp)).sum(1) * founded).sum() / founded.sum().clamp_min(1.0)
             t_mu = t_act[4][rows, region, t_slot]
             kl_trait = (F.mse_loss(mu, t_mu, reduction="none").sum(-1) * hatches).sum() / hatches.sum().clamp_min(1.0)
+            kl_tstd = F.mse_loss(lay_act[5], t_act[5])
             kl_v = (F.smooth_l1_loss(raw, t_raw, reduction="none", beta=0.5).mean(dim=(1, 2, 3)) * valid).sum() / n_valid
-            kl_loss = kl_what + 0.5 * kl_where + 0.25 * kl_morph + 0.25 * kl_trait + 0.5 * kl_v
+            kl_loss = kl_what + 0.5 * kl_where + 0.25 * kl_strain + 0.25 * kl_morph + 0.25 * kl_trait + 0.25 * kl_tstd + 0.5 * kl_v
 
     critic_total = value_weight * val_loss + reg_value_weight * reg_loss + forecast_weight * fc_loss
     total = critic_total + policy_scale * (voice_weight * voice_loss + lay_loss) + kl_weight * kl_loss
@@ -847,6 +850,7 @@ def train_xxl_awr(
     resume_from: Path | None = None,
     teacher_ckpt: Path | None = None,
     kl_weight: float = 0.0,
+    policy_scale: float = 1.0,
     phase1_steps: int = 240,
     phase2_steps: int = 960,
     grad_accum: int = 2,
@@ -955,7 +959,7 @@ def train_xxl_awr(
             opt.zero_grad(set_to_none=True)
             for _ in range(grad_accum):
                 batch = archive.sample_batch(batch_size, rng, dev)
-                loss, m = awr_loss(om, batch, use_awr=False, policy_scale=0.35,
+                loss, m = awr_loss(om, batch, use_awr=False, policy_scale=0.35 * policy_scale,
                                    teacher_overmind=teacher_om, kl_weight=kl_weight)
                 (loss / grad_accum).backward()
                 for k in acc:
@@ -977,24 +981,26 @@ def train_xxl_awr(
                       f"lr={row['lr']:.2e} | {dt:.0f}s vram={vram:.2f}GB", flush=True)
                 acc = {k: 0.0 for k in acc}
 
-    print("\n=== Computing Unbiased 5-Year Episodic Advantages A_t = (G_5yr - V_ref) / std ===", flush=True)
-    cal = archive.calibrate_advantages(om, dev, chunk_len=chunk_len, beta=beta, max_weight=max_weight)
-    print(f"  Global adv_mean={cal['adv_mean'] * 100:+.2f}, adv_std={cal['adv_std'] * 100:.2f}, Z={cal['global_w_mean']:.3f}", flush=True)
-    for sname, sinfo in cal["shards"].items():
-        print(f"    {sname:32s} ({sinfo['map_size']:3d}): G={sinfo['mean_G']:5.1f} V={sinfo['mean_V']:5.1f} "
-              f"corr={sinfo['corr_GV']:.3f} norm_adv={sinfo['norm_adv']:+.3f} "
-              f"pos={sinfo['pos_frac']*100:4.1f}% mean_w={sinfo['mean_w']:5.2f}x", flush=True)
+    if policy_scale > 0.0:
+        print("\n=== Computing Unbiased 5-Year Episodic Advantages A_t = (G_5yr - V_ref) / std ===", flush=True)
+        cal = archive.calibrate_advantages(om, dev, chunk_len=chunk_len, beta=beta, max_weight=max_weight)
+        print(f"  Global adv_mean={cal['adv_mean'] * 100:+.2f}, adv_std={cal['adv_std'] * 100:.2f}, Z={cal['global_w_mean']:.3f}", flush=True)
+        for sname, sinfo in cal["shards"].items():
+            print(f"    {sname:32s} ({sinfo['map_size']:3d}): G={sinfo['mean_G']:5.1f} V={sinfo['mean_V']:5.1f} "
+                  f"corr={sinfo['corr_GV']:.3f} norm_adv={sinfo['norm_adv']:+.3f} "
+                  f"pos={sinfo['pos_frac']*100:4.1f}% mean_w={sinfo['mean_w']:5.2f}x", flush=True)
 
-    print(f"\n=== Phase 2: Pure-GPU Global AWR Training ({phase2_steps} steps x {grad_accum}x{chunk_len}, beta={beta}, max_w={max_weight}) ===", flush=True)
+    print(f"\n=== Phase 2: Pure-GPU {'Teacher-KL Distillation' if policy_scale == 0.0 else 'Global AWR'} Training "
+          f"({phase2_steps} steps x {grad_accum}x{chunk_len}, beta={beta}, max_w={max_weight}, kl={kl_weight}) ===", flush=True)
     om.train()
-    acc = {"total": 0.0, "val": 0.0, "reg_val": 0.0, "fc": 0.0, "voice": 0.0, "lay": 0.0, "w_mean": 0.0, "w_max": 0.0}
+    acc = {"total": 0.0, "val": 0.0, "reg_val": 0.0, "fc": 0.0, "voice": 0.0, "lay": 0.0, "kl": 0.0, "w_mean": 0.0, "w_max": 0.0}
     for step in range(1, phase2_steps + 1):
         opt.zero_grad(set_to_none=True)
         for _ in range(grad_accum):
             batch = archive.sample_batch(batch_size, rng, dev)
             loss, m = awr_loss(om, batch, beta=beta, max_weight=max_weight,
-                               global_w_mean=archive.global_w_mean, use_awr=True, policy_scale=1.0,
-                               teacher_overmind=teacher_om, kl_weight=kl_weight)
+                               global_w_mean=archive.global_w_mean, use_awr=(policy_scale > 0.0),
+                               policy_scale=policy_scale, teacher_overmind=teacher_om, kl_weight=kl_weight)
             (loss / grad_accum).backward()
             for k in acc:
                 acc[k] += m[k] / grad_accum
@@ -1003,7 +1009,7 @@ def train_xxl_awr(
         sched.step()
         if step % 16 == 0:
             stabilize_gru()
-        if recalibrate_mid and phase2_steps >= 200 and step == phase2_steps // 2:
+        if policy_scale > 0.0 and recalibrate_mid and phase2_steps >= 200 and step == phase2_steps // 2:
             print("  [Mid-Phase-2 Advantage Recalibration]", flush=True)
             cal = archive.calibrate_advantages(om, dev, chunk_len=chunk_len, beta=beta, max_weight=max_weight)
             om.train()
@@ -1015,12 +1021,12 @@ def train_xxl_awr(
             row.update({"phase": 2, "step": step, "lr": round(sched.get_last_lr()[0], 6), "elapsed_s": round(dt, 1)})
             history.append(row)
             print(f"  [P2 {step:4d}/{phase2_steps}] total={row['total']:.4f} val={row['val']:.4f} "
-                  f"reg={row['reg_val']:.4f} fc={row['fc']:.4f} voice={row['voice']:.4f} lay={row['lay']:.4f} "
-                  f"w_avg={row['w_mean']:.2f} w_max={row['w_max']:.2f} lr={row['lr']:.2e} | {dt:.0f}s vram={vram:.2f}GB",
+                  f"reg={row['reg_val']:.4f} fc={row['fc']:.4f} kl={row['kl']:.4f} lay={row['lay']:.4f} "
+                  f"w_avg={row['w_mean']:.2f} lr={row['lr']:.2e} | {dt:.0f}s vram={vram:.2f}GB",
                   flush=True)
             acc = {k: 0.0 for k in acc}
 
-    final_cal = archive.calibrate_advantages(om, dev, chunk_len=chunk_len, beta=beta, max_weight=max_weight)
+    final_cal = archive.calibrate_advantages(om, dev, chunk_len=chunk_len, beta=beta, max_weight=max_weight) if policy_scale > 0.0 else {}
     out_path.parent.mkdir(parents=True, exist_ok=True)
     partial = out_path.with_suffix(".partial")
     torch.save({
