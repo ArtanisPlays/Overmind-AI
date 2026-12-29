@@ -136,7 +136,7 @@ class Trial(Hive):
         self.thought_counts += live.astype(np.int64)
         super()._lay(laying, seen)
 
-    def _place(self, k, kind, ry, rx, seen, strain=0, traits=None):
+    def _place(self, k, kind, ry, rx, seen, strain=0, traits=None, morph=-1):
         if self._is_defeated(k):
             return 0
         w.seed_rng(_island_rng_seed(self._eval_seed, self.islands[k], int(self.worlds[k].clock[w.TICK]), 3))
@@ -144,7 +144,7 @@ class Trial(Hive):
         counters = self.worlds[k].counters
         before = counters[w.LAID_WORKERS + kind]
         store = float(self.worlds[k].store[0])
-        laid = super()._place(k, kind, ry, rx, seen, strain, traits)
+        laid = super()._place(k, kind, ry, rx, seen, strain, traits, morph=morph)
         self.egg_spend[k] += store - self.worlds[k].store[0]
         if kind != w.OUTPOST and traits is not None:
             self.genomes[kind].extend([traits] * (counters[w.LAID_WORKERS + kind] - before))

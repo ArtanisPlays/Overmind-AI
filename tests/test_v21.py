@@ -90,7 +90,7 @@ def test_individual_overmind_credit_differentiates_same_region_actors_and_preven
             h.tick()
         assert h.rounds >= 1
         assert "drone_q_loss" in h.info
-        assert len(h.sample) == 10  # includes s_uid
+        assert len(h.sample) == 11  # includes s_uid, s_morph
     finally:
         h.pool.shutdown()
 

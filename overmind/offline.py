@@ -215,7 +215,7 @@ class _RecordingHive(b.Hive):
         for wi in live:
             s = self.worlds[wi]
             self.crowd[wi] += b._drone_act_cpu(
-                wi, s.u_alive, s.u_y, s.u_x, self.stats,
+                wi, s.u_alive, s.u_y, s.u_x, s.u_morph, self.stats,
                 self._cpu_macro_hwc, self._cpu_cereb_hwc, self._cpu_has_cereb,
                 *self._cpu_reflex, self.all_actions, self.all_signals,
             )
@@ -229,7 +229,7 @@ class _RecordingHive(b.Hive):
         n_reg = self.n_regions
         worlds = self.worlds[:n]
         for s in worlds:
-            s.reserve[0] = w.BROOD_RESERVE if self.overmind_on else w.RESERVE
+            s.reserve[0] = w.RESERVE
         rows_n = torch.arange(n, device=self.device)
         mw_logp = F.log_softmax(laying[6], 1)
         mf_logp = F.log_softmax(laying[7], 1)
@@ -274,17 +274,18 @@ class _RecordingHive(b.Hive):
         mu, std = laying[4][rows, regions, t_slot], laying[5][t_slot]
         trait_z = (mu + std * torch.randn_like(mu)) if self.rec_sample_lay else mu
         traits = trait_z.sigmoid()
-        picks = torch.stack([kinds, regions, strains]).tolist()
+        picks = torch.stack([kinds, regions, strains, t_slot]).tolist()
         trait_list = traits.tolist()
         executed = []
         for k in choosers:
-            kind, region, strain = (pick[k] for pick in picks)
+            kind, region, strain, m_slot = (pick[k] for pick in picks)
             if kind == b.WAIT:
                 worlds[k].reserve[0] = w.SAVING_RESERVE
                 executed.append(k)
             else:
                 banner = 1 + strain if kind == w.OUTPOST else 0
-                laid = self._place(k, kind, region // n_reg, region % n_reg, seen[k], banner, trait_list[k])
+                laid = self._place(k, kind, region // n_reg, region % n_reg, seen[k], banner, trait_list[k],
+                                   morph=0 if kind == w.OUTPOST else m_slot)
                 if laid > 0:
                     self.last_laid[k] = now[k]
                     executed.append(k)
@@ -806,7 +807,7 @@ def awr_loss(
     value_weight: float = 4.0,
     reg_value_weight: float = 2.0,
     forecast_weight: float = 1.0,
-    voice_weight: float = 2.0,
+    voice_weight: float = 0.0,
     teacher_overmind: b.Overmind | None = None,
     kl_weight: float = 0.0,
     fc_input_dropout: float = 0.5,

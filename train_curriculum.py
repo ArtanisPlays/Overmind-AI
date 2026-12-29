@@ -41,6 +41,12 @@ def main():
                    help="Evaluate frozen checkpoint on held-out islands for best.pt selection (0 disables)")
     p.add_argument("--eval-worlds", type=int, default=8, help="Number of held-out islands for frozen best.pt eval")
     p.add_argument("--eval-ticks", type=int, default=None, help="Ticks per frozen eval (default: --episode-ticks)")
+    p.add_argument("--freeze-overmind", action="store_true",
+                   help="Freeze Overmind macro trunk/laying/5yr-critics; train only COMA Q-critics, 5 template drone nets, and 3 Brood Cerebrate nets")
+    p.add_argument("--cold-start-cerebrates", action="store_true",
+                   help="Re-initialize all 3 Brood Cerebrate nets with zero-init silent heads before training")
+    p.add_argument("--cold-start-drones", action="store_true",
+                   help="Re-initialize all 5 morph-template drone reflex nets before training")
     p.add_argument("--no-stagger", action="store_true")
     args = p.parse_args()
 
@@ -75,6 +81,16 @@ def main():
     elif latest.exists():
         mode = hive.load(latest, weights_only=False, strict_resume=True)
         print(f"Resumed existing checkpoint {latest} (restore={mode}, episodes={hive.episodes_done}, rounds={hive.rounds})", flush=True)
+
+    if args.cold_start_cerebrates:
+        hive.brain.cold_start_cerebrates()
+        print("Cold-started all 3 Brood Cerebrate nets (silent zero-init heads).", flush=True)
+    if args.cold_start_drones:
+        hive.brain.cold_start_drones()
+        print("Cold-started all 5 morph-template drone reflex nets.", flush=True)
+    if args.freeze_overmind:
+        hive.freeze_overmind = True
+        print("Freeze-Overmind mode ON: Overmind 5-year macro/values frozen; training COMA critics + 5 template drone nets + 3 Brood Cerebrates.", flush=True)
 
     params = sum(param.numel() for param in hive.brain.overmind.parameters())
     start_step = int(hive.trainer_meta.get("step", 0))

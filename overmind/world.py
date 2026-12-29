@@ -374,6 +374,7 @@ class State(NamedTuple):
     u_cargo: np.ndarray
     u_brood: np.ndarray  # which laying decision this drone came from
     u_strain: np.ndarray  # brood banner: 0 = Core, 1..CEREBRATE_BROODS = Cerebrate Brood
+    u_morph: np.ndarray  # morph template slot: 0..1 = Worker W0/W1, 2..4 = Fighter F0/F1/F2
     u_owner: np.ndarray  # owning node slot: 0 = Core, 1..MAX_NODES-1 = Cerebrate, -1 = Feral
     u_traits: np.ndarray  # (MAX_UNITS, N_TRAITS): Bite, Shell, Haul, Sight in [0, 1]
     u_uid: np.ndarray  # monotonic per-drone birth identity (0 when dead; prevents slot-reuse credit leaks)
@@ -397,6 +398,7 @@ class State(NamedTuple):
     e_left: np.ndarray
     e_brood: np.ndarray
     e_strain: np.ndarray
+    e_morph: np.ndarray  # morph template slot (0..4) inherited on hatch
     e_owner: np.ndarray  # owning node slot: 0 = Core, 1..MAX_NODES-1 = Cerebrate, -1 = Feral
     e_traits: np.ndarray  # (MAX_EGGS, N_TRAITS)
     e_mass: np.ndarray  # exact conserved food mass invested in each incubating egg (0 for free spores)
@@ -906,6 +908,7 @@ def new_world(seed=0, map_size=SIZE):
         u_cargo=units(np.float32),
         u_brood=units(np.int64),
         u_strain=units(np.int64),
+        u_morph=units(np.int8),
         u_owner=units(np.int64),
         u_traits=np.full((MAX_UNITS, N_TRAITS), DEFAULT_TRAIT, np.float32),
         u_uid=units(np.int64),
@@ -929,6 +932,7 @@ def new_world(seed=0, map_size=SIZE):
         e_left=eggs(np.float32),
         e_brood=eggs(np.int64),
         e_strain=eggs(np.int64),
+        e_morph=eggs(np.int8),
         e_owner=eggs(np.int64),
         e_traits=np.full((MAX_EGGS, N_TRAITS), DEFAULT_TRAIT, np.float32),
         e_mass=eggs(np.float32),
@@ -945,7 +949,7 @@ def new_world(seed=0, map_size=SIZE):
         n_acc=nodes(np.float32),
         n_moving=nodes(np.bool_),
         store=np.array([START_STORE], np.float64),
-        reserve=np.array([BROOD_RESERVE], np.float64),
+        reserve=np.array([RESERVE], np.float64),
         delivered=np.zeros(1, np.float64),
         losses=np.zeros((2 * STRAINS, 3), np.int64),
         ledger=np.zeros((LEDGER, 2), np.float64),
@@ -1362,8 +1366,9 @@ def immigrate(s, kind, count):
 
 @njit(cache=True)
 def _place_unit(s, acted, y, x, kind, brood, strain, bite=DEFAULT_TRAIT, shell=DEFAULT_TRAIT,
-                haul=DEFAULT_TRAIT, sight=DEFAULT_TRAIT, owner=0):
+                haul=DEFAULT_TRAIT, sight=DEFAULT_TRAIT, owner=0, morph=-1):
     # Slots that acted this tick stay reserved so their last reward isn't mixed up.
+    m_slot = morph if morph >= 0 else (2 if kind == FIGHTER else 0)
     for i in range(MAX_UNITS):
         if not s.u_alive[i] and not acted[i]:
             s.u_alive[i] = True
@@ -1379,6 +1384,7 @@ def _place_unit(s, acted, y, x, kind, brood, strain, bite=DEFAULT_TRAIT, shell=D
             s.u_max_age[i] = np.random.randint(MIN_DRONE_AGE, MAX_DRONE_AGE + 1)
             s.u_cargo[i] = 0
             s.u_brood[i], s.u_strain[i], s.u_owner[i] = brood, strain, owner
+            s.u_morph[i] = np.int8(m_slot)
             s.next_uid[0] += 1
             s.u_uid[i] = s.next_uid[0]
             s.occ[y, x] = i + 1
@@ -1435,12 +1441,14 @@ def _open_for_egg(s, y, x):
 
 @njit(cache=True)
 def _add_egg(s, kind, y, x, left, brood, strain=0, bite=DEFAULT_TRAIT, shell=DEFAULT_TRAIT,
-             haul=DEFAULT_TRAIT, sight=DEFAULT_TRAIT, owner=0, mass=0.0):
+             haul=DEFAULT_TRAIT, sight=DEFAULT_TRAIT, owner=0, mass=0.0, morph=-1):
+    m_slot = morph if morph >= 0 else (2 if kind == FIGHTER else 0)
     for i in range(MAX_EGGS):
         if not s.e_alive[i]:
             s.e_alive[i] = True
             s.e_y[i], s.e_x[i] = y, x
             s.e_kind[i], s.e_left[i], s.e_brood[i], s.e_strain[i] = kind, left, brood, strain
+            s.e_morph[i] = np.int8(m_slot)
             s.e_owner[i] = owner
             s.e_traits[i, T_BITE] = bite
             s.e_traits[i, T_SHELL] = shell
@@ -1650,7 +1658,7 @@ def lay_options(s, seen, region):
 
 @njit(cache=True)
 def lay(s, kind, ry, rx, region, seen, brood, strain=0, bite=DEFAULT_TRAIT, shell=DEFAULT_TRAIT,
-        haul=DEFAULT_TRAIT, sight=DEFAULT_TRAIT):
+        haul=DEFAULT_TRAIT, sight=DEFAULT_TRAIT, morph=-1):
     """Lay a clutch on random visible, open, strictly affordable (and spacing-valid) tiles in one region."""
     sz = s.terrain.shape[0]
     spacing = float(_outpost_spacing(sz))
@@ -1705,7 +1713,7 @@ def lay(s, kind, ry, rx, region, seen, brood, strain=0, bite=DEFAULT_TRAIT, shel
             owner = node
             egg_strain = s.n_role[node] if node > 0 else 0
         egg_mass = base if brood > 0 else 0.0
-        if not _add_egg(s, kind, ty, tx, EGG_TICKS[kind], brood, egg_strain, bite, shell, haul, sight, owner, egg_mass):
+        if not _add_egg(s, kind, ty, tx, EGG_TICKS[kind], brood, egg_strain, bite, shell, haul, sight, owner, egg_mass, morph):
             break
         s.store[0] -= paid
         # Conserved biomass delta: store paid `paid`, egg holds `egg_mass`, distance surcharge is lost food.
@@ -1768,7 +1776,7 @@ def _brood_lives(s, acted):
             if _free(s, y + dy, x + dx):
                 if _place_unit(s, acted, y + dy, x + dx, kind, s.e_brood[i], s.e_strain[i],
                                s.e_traits[i, T_BITE], s.e_traits[i, T_SHELL],
-                               s.e_traits[i, T_HAUL], s.e_traits[i, T_SIGHT], s.e_owner[i]):
+                               s.e_traits[i, T_HAUL], s.e_traits[i, T_SIGHT], s.e_owner[i], int(s.e_morph[i])):
                     s.counters[HATCHED] += 1
                     _event(s, HATCH, 0, s.occ[y + dy, x + dx], y, x, y + dy, x + dx)
                     _remove_egg(s, i)
