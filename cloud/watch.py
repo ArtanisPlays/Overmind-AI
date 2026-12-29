@@ -84,7 +84,7 @@ def main():
     if started.returncode or "session" not in started.stdout:
         sys.exit(f"Start failed: {started.stderr.strip()[-1500:]}")
 
-    have, misses = {}, 0
+    have, misses, last_tries = {}, 0, 0
     time.sleep(60)
     while True:
         try:
@@ -105,6 +105,10 @@ def main():
                 say("everything is here, stopping the VM")
                 print(colab("stop", "-s", args.session).stdout, flush=True)
             return
+        if status["stage"] == "done":
+            last_tries += 1
+            if last_tries == 3:
+                sys.exit(f"Finished, but these files won't download: {failed}. The VM is still running and costs units.")
         if status["stage"] == "failed" or not now["alive"] and status["stage"] != "done":
             sys.exit(f"The session stopped: {status.get('error', 'the process is gone')}. The VM is still running and costs units.")
         time.sleep(EVERY)
