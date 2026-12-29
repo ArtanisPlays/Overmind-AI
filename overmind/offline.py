@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 import math
 import time
+import warnings
 from pathlib import Path
 
 import numpy as np
@@ -26,6 +27,27 @@ from . import world as w
 _FC_SLICE = slice(14, 14 + len(b.HORIZONS))
 _SURP_SLICE = slice(14 + len(b.HORIZONS), 14 + 2 * len(b.HORIZONS))
 _FC_ALL_SLICE = slice(14, 14 + 2 * len(b.HORIZONS))
+COLD_START_PROB = 0.45  # share of replay chunks forced to start at the episode opening
+WARMUP_THOUGHTS = 12  # unscored thoughts that rebuild recall in chunks starting mid-episode
+KIT_IW_CAP = 40.0  # ceiling on one kit event's importance weight, relative to the archive mean
+
+
+def _warmup(chunk_len: int) -> int:
+    return WARMUP_THOUGHTS if chunk_len > 16 else 0
+
+
+def kit_inclusion_prob(th: torch.Tensor, max_start: int, chunk_len: int,
+                       cold_start_prob: float = COLD_START_PROB) -> torch.Tensor:
+    """Exact probability that `ReplayArchive.sample_batch` scores a kit event at thought `th` of a drawn world."""
+    th = th.long()
+    inside_first = (th >= 0) & (th < chunk_len)
+    if max_start <= 0:
+        return inside_first.double()
+    p_each = (1.0 - cold_start_prob) / (max_start + 1)
+    s_lo = (th - chunk_len + 1).clamp_min(1)
+    s_hi = (th - _warmup(chunk_len)).clamp_max(max_start)
+    interior = (s_hi - s_lo + 1).clamp_min(0)
+    return inside_first.double() * (cold_start_prob + p_each) + interior.double() * p_each
 
 
 def compute_realized_returns(biomass: torch.Tensor, gamma: float = 1.0,
@@ -87,7 +109,8 @@ class _RecordingHive(b.Hive):
                  scatter: float, sample_lay: bool, sample_kit: bool | None = None,
                  kit_noise_scale: float = 1.0, map_size: int = w.SIZE,
                  size: str = "standard", episode_ticks: int = b.EPISODE_TICKS,
-                 voice_rho: float = 0.85, device: str | None = None):
+                 voice_rho: float = 0.85, device: str | None = None,
+                 use_starter_kits: bool | None = None):
         self.teacher_path = Path(teacher_path) if teacher_path is not None else None
         self.rec_mode = mode
         self.rec_scatter = float(scatter)
@@ -104,9 +127,10 @@ class _RecordingHive(b.Hive):
         if mode == "fresh":
             assert seeds is not None and len(seeds) > 0
             super().__init__(seeds[0], device=device, size=size, islands=seeds,
-                             map_size=map_size, episode_ticks=episode_ticks)
+                             map_size=map_size, episode_ticks=episode_ticks, use_starter_kits=use_starter_kits)
             if data is not None:
                 self.brain.load_state_dict(data["brain"])
+                self._adopt_drone_policy(data)
         elif mode == "mature":
             if data is None or not data.get("worlds"):
                 raise ValueError(f"{self.teacher_path} has no saved worlds for mature recording")
@@ -118,8 +142,9 @@ class _RecordingHive(b.Hive):
             if seeds is not None:
                 reg_indices = reg_indices[:len(seeds)]
             super().__init__(0, device=device, size=size, islands=list(range(len(reg_indices))),
-                             map_size=saved_ms, episode_ticks=episode_ticks)
+                             map_size=saved_ms, episode_ticks=episode_ticks, use_starter_kits=use_starter_kits)
             self.brain.load_state_dict(data["brain"])
+            self._adopt_drone_policy(data)
             for dst_i, src_i in enumerate(reg_indices):
                 sw = saved_worlds[src_i]
                 s = self.worlds[dst_i]
@@ -150,6 +175,7 @@ class _RecordingHive(b.Hive):
                     self.last_laid[dst_i] = int(data["last_laid"][src_i].item())
                 if "broods" in data and len(data["broods"]) > src_i:
                     self.broods[dst_i] = int(data["broods"][src_i])
+            self._restore_node_kits(data, list(enumerate(reg_indices)))
         else:
             raise ValueError(f"Unknown mode {mode!r}; expected 'fresh' or 'mature'")
         self.set_learning(False)
@@ -217,7 +243,7 @@ class _RecordingHive(b.Hive):
             self.since_thought = 0
         self.since_thought += 1
         self._feel()
-        if self.use_starter_kits:
+        if self.kits_live:
             for wi in live:
                 s = self.worlds[wi]
                 self.crowd[wi] += b._drone_act_kit_cpu(
@@ -345,14 +371,20 @@ def record_shard(
     size: str = "standard",
     device: str | None = None,
     log_every: int = 250,
+    use_starter_kits: bool | None = None,
 ) -> dict:
-    """Roll out a teacher (or fresh brain) over 5-year curriculum episodes and save a v23 replay shard."""
+    """Roll out a teacher (or fresh brain) over 5-year curriculum episodes and save a v23 replay shard.
+
+    The teacher acts with its own saved drone policy. Pass use_starter_kits=True to bootstrap v23 Starter-Kits
+    from a pre-v23 teacher.
+    """
     t0 = time.perf_counter()
     ep_ticks = thoughts * b.THOUGHT_EVERY
     hive = _RecordingHive(teacher_path, mode=mode, seeds=seeds, scatter=scatter,
                           sample_lay=sample_lay, sample_kit=sample_kit,
                           kit_noise_scale=kit_noise_scale, map_size=map_size, size=size,
-                          episode_ticks=ep_ticks, voice_rho=voice_rho, device=device)
+                          episode_ticks=ep_ticks, voice_rho=voice_rho, device=device,
+                          use_starter_kits=use_starter_kits)
     n_w = len(hive.worlds)
     n_reg = hive.n_regions
     near_c = b.KNOWN + 2
@@ -378,6 +410,7 @@ def record_shard(
     start_acquired = torch.tensor([w.total_acquired(s) for s in hive.worlds], dtype=torch.float32)
     defeated_w = np.zeros(n_w, dtype=np.bool_)
     # Sparse per-node Starter-Kit review/birth events (~40 per node per 5yr episode).
+    # kit_end_th is exclusive, in [1..T]: a kit issued at thought a and ended at b is credited with thoughts a..b-1.
     open_kit_event = np.full((n_w, w.MAX_NODES), -1, dtype=np.int64)
     kit_th_l, kit_w_l, kit_n_l, kit_reg_l, kit_end_l = [], [], [], [], []
     kit_nf_l, kit_gm_l, kit_prev_l, kit_z_l = [], [], [], []
@@ -406,9 +439,11 @@ def record_shard(
                         buf_lay_may_wait[th].copy_(mw.cpu())
                     # Close kit events for any dead nodes and record newly issued Starter-Kits.
                     for wi, s in enumerate(hive.worlds):
+                        if int(s.clock[w.DEFEATED]) != 0:
+                            continue  # a world lost on this very tick closes its kits as terminal below
                         for ni in range(w.MAX_NODES):
                             ev_i = int(open_kit_event[wi, ni])
-                            if ev_i >= 0 and (defeated_w[wi] or not s.n_alive[ni]):
+                            if ev_i >= 0 and not s.n_alive[ni]:
                                 kit_end_l[ev_i] = th
                                 open_kit_event[wi, ni] = -1
                     for wi, ni, reg_idx, nf, gm, prev_k, kit_raw in hive._last_kit_events:
@@ -437,7 +472,7 @@ def record_shard(
                         for ni in range(w.MAX_NODES):
                             ev_i = int(open_kit_event[wi, ni])
                             if ev_i >= 0:
-                                kit_end_l[ev_i] = min(thoughts - 1, th + 1)
+                                kit_end_l[ev_i] = th + 1
                                 open_kit_event[wi, ni] = -1
                 buf_pop[th, wi] = int(s.u_alive.sum())
                 buf_cer[th, wi] = int(s.n_alive[1:].sum())
@@ -454,7 +489,7 @@ def record_shard(
 
     for ev_i in range(len(kit_end_l)):
         if kit_end_l[ev_i] < 0:
-            kit_end_l[ev_i] = thoughts - 1
+            kit_end_l[ev_i] = thoughts
     if kit_th_l:
         kit_tensors = {
             "kit_th": torch.tensor(kit_th_l, dtype=torch.int16),
@@ -490,6 +525,9 @@ def record_shard(
         "thoughts": thoughts,
         "scatter": scatter,
         "sample_lay": sample_lay,
+        "sample_kit": bool(hive.sample_kits and hive.kit_noise_scale > 0.0),
+        "kit_noise_scale": float(kit_noise_scale),
+        "drone_policy": hive.drone_policy,
         "gamma": gamma,
         "mean_pop": float(buf_pop.float().mean().item()),
         "end_pop": float(buf_pop[-32:].float().mean().item()),
@@ -528,6 +566,7 @@ def record_shard(
         "lay_legal": buf_lay_legal,
         "lay_may_wait": buf_lay_may_wait,
         "acquired": buf_acquired,
+        "end_acquired": end_acquired,  # acquisition after the final thought: the T+1'th boundary of `acquired`
         "bio_acquired": buf_bio_acquired,
         "biomass": buf_biomass,
         "bio_delta": buf_bio_delta,
@@ -551,11 +590,12 @@ class ReplayArchive:
 
     def __init__(self, shard_paths: list[Path], *, tail_guard: int = 0, chunk_len: int = b.TEMPORAL_WINDOW,
                  return_gamma: float | None = None, tail_window: int = 0, mmap: bool | None = None,
-                 voice_top_frac: float = 0.15):
+                 voice_top_frac: float = 0.15, cold_start_prob: float = COLD_START_PROB):
         self.shards = []
         self.chunk_len = int(chunk_len)
         self.tail_guard = int(tail_guard)
         self.voice_top_frac = float(voice_top_frac)
+        self.cold_start_prob = float(cold_start_prob)
         self.global_w_mean = 1.0
         self.kit_w_mean = 1.0
         self.windows = []  # (shard_idx, world_idx, max_start, live_len)
@@ -600,7 +640,12 @@ class ReplayArchive:
             d["globals_orig"] = d["globals"].clone()
             d["v_ref"] = torch.zeros_like(d["returns"])
             d["adv"] = torch.zeros_like(d["returns"])
-            if "kit_th" in d and len(d["kit_th"]) > 0:
+            has_kits = "kit_th" in d and len(d["kit_th"]) > 0
+            if has_kits and d["kit_z"].shape[1] != b.KIT_DIM:
+                warnings.warn(f"Shard {path} holds {d['kit_z'].shape[1]}-float Starter-Kits (now {b.KIT_DIM}): "
+                              f"ignoring its kit events", RuntimeWarning)
+                has_kits = False
+            if has_kits:
                 k_th = d["kit_th"].long()
                 k_w = d["kit_world"].long()
                 by_w = []
@@ -647,11 +692,55 @@ class ReplayArchive:
             thr = q_by_reg[d["n_reg"]]
             ep_sc = d["returns"][0].float()
             d["voice_elite"] = ep_sc >= thr
+        self._weigh_kit_events(self.cold_start_prob)
+
+    @property
+    def has_kit_events(self) -> bool:
+        return any(d["kit_by_world"] is not None for d in self.shards)
+
+    @property
+    def has_deterministic_kits(self) -> bool:
+        """True when kit events were recorded without exploration noise, so they carry no evidence about kit_logstd."""
+        return any(d["kit_by_world"] is not None and d.get("meta", {}).get("sample_kit") is False for d in self.shards)
+
+    def _weigh_kit_events(self, cold_start_prob: float):
+        """Weigh kit events by inverse inclusion probability (mean 1), so replay favours no part of the episode.
+
+        Cold starts replay tick-0 birth kits ~38x more often than any later review.
+        """
+        self._kit_iw_prob = float(cold_start_prob)
+        seen = []
+        for d in self.shards:
+            if d["kit_by_world"] is not None:
+                d["kit_p_inc"] = torch.zeros(len(d["kit_th"]), dtype=torch.float64)
+        for si, wi, max_start, _ in self.windows:
+            d = self.shards[si]
+            if d["kit_by_world"] is not None:
+                d["kit_p_inc"][d["kit_by_world"][wi]] = kit_inclusion_prob(
+                    d["kit_th_by_world"][wi], max_start, self.chunk_len, cold_start_prob)
+        for d in self.shards:
+            if d["kit_by_world"] is not None:
+                # Events no chunk can ever score (inside the tail guard) get no weight and don't skew the mean.
+                reachable = d["kit_p_inc"] > 0.0
+                d["kit_iw"] = torch.where(reachable, 1.0 / d["kit_p_inc"].clamp_min(1e-6), 0.0)
+                seen.append(d["kit_iw"][reachable])
+        if not seen or not sum(len(x) for x in seen):
+            return
+        # The cap is relative to the mean: a raw cap of 40 would clip nearly every review of a 5-year episode.
+        all_iw = torch.cat(seen)
+        mean = all_iw.mean()
+        capped_mean = (all_iw / mean).clamp_max(KIT_IW_CAP).mean()
+        for d in self.shards:
+            if d["kit_by_world"] is not None:
+                d["kit_iw"] = ((d["kit_iw"] / mean).clamp_max(KIT_IW_CAP) / capped_mean).float()
 
     def sample_batch(self, batch_size: int | None, rng: np.random.Generator, device: torch.device,
-                     cold_start_prob: float = 0.45):
+                     cold_start_prob: float | None = None):
         """Sample (T=chunk_len, B=batch_size) causal chunks (same map_size within a microbatch)."""
         t_len = self.chunk_len
+        cold_start_prob = self.cold_start_prob if cold_start_prob is None else float(cold_start_prob)
+        if cold_start_prob != self._kit_iw_prob:
+            self._weigh_kit_events(cold_start_prob)
         first_idx = int(rng.integers(0, len(self.windows)))
         target_reg = self.shards[self.windows[first_idx][0]]["n_reg"]
         if batch_size is None:
@@ -665,7 +754,7 @@ class ReplayArchive:
         nears, globs, globs_t, raws = [], [], [], []
         act_l, knd_l, reg_l, stn_l, mph_l, tz_l, leg_l, mw_l = [], [], [], [], [], [], [], []
         rets, reg_rets, h_targs, advs, masks, v_elites = [], [], [], [], [], []
-        kt_l, kb_l, kr_l, knf_l, kgm_l, kprev_l, kz_l, kadv_l = [], [], [], [], [], [], [], []
+        kt_l, kb_l, kn_l, kr_l, knf_l, kgm_l, kprev_l, kz_l, kadv_l, kiw_l = [], [], [], [], [], [], [], [], [], []
         for bi, idx in enumerate(picks):
             si, wi, max_start, _ = self.windows[int(idx)]
             d = self.shards[si]
@@ -693,8 +782,8 @@ class ReplayArchive:
             m = torch.ones(t_len, dtype=torch.bool)
             if "valid_ep" in d:
                 m = m & d["valid_ep"][sl, wi]
-            if start > 0 and t_len > 16:
-                m[:12] = False
+            if start > 0:
+                m[:_warmup(t_len)] = False
             masks.append(m)
             v_elites.append(torch.full((t_len,), bool(d["voice_elite"][wi].item()), dtype=torch.bool))
             if d["kit_by_world"] is not None:
@@ -711,12 +800,14 @@ class ReplayArchive:
                             rel_t = rel_t[keep]
                             kt_l.append(rel_t)
                             kb_l.append(torch.full((len(ev_ids),), bi, dtype=torch.long))
+                            kn_l.append(d["kit_node"][ev_ids].long())
                             kr_l.append(d["kit_region"][ev_ids].long())
                             knf_l.append(d["kit_node_feat"][ev_ids])
                             kgm_l.append(d["kit_grade_mem"][ev_ids])
                             kprev_l.append(d["kit_prev"][ev_ids])
                             kz_l.append(d["kit_z"][ev_ids])
                             kadv_l.append(d["kit_adv"][ev_ids])
+                            kiw_l.append(d["kit_iw"][ev_ids])
 
         def _stack(lst, dtype=None):
             t = torch.stack(lst, dim=1)
@@ -746,12 +837,14 @@ class ReplayArchive:
         if kt_l:
             batch["kit_t"] = torch.cat(kt_l, dim=0).to(device, non_blocking=True)
             batch["kit_b"] = torch.cat(kb_l, dim=0).to(device, non_blocking=True)
+            batch["kit_node"] = torch.cat(kn_l, dim=0).to(device, non_blocking=True)
             batch["kit_region"] = torch.cat(kr_l, dim=0).to(device, non_blocking=True)
             batch["kit_node_feat"] = torch.cat(knf_l, dim=0).to(device, non_blocking=True).float()
             batch["kit_grade_mem"] = torch.cat(kgm_l, dim=0).to(device, non_blocking=True).float()
             batch["kit_prev"] = torch.cat(kprev_l, dim=0).to(device, non_blocking=True).float()
             batch["kit_z"] = torch.cat(kz_l, dim=0).to(device, non_blocking=True).float()
             batch["kit_adv"] = torch.cat(kadv_l, dim=0).to(device, non_blocking=True).float()
+            batch["kit_iw"] = torch.cat(kiw_l, dim=0).to(device, non_blocking=True).float()
         return batch
 
     @torch.no_grad()
@@ -844,14 +937,20 @@ class ReplayArchive:
             # Exact AlphaZero-style 1-window (512-tick) 5-year-valued grade for every Starter-Kit event.
             if d["kit_by_world"] is not None:
                 k_t0 = d["kit_th"].long()
-                k_t1 = d["kit_end_th"].long().clamp(0, t_len - 1)
+                k_t1 = d["kit_end_th"].long().clamp(0, t_len)
                 k_wi = d["kit_world"].long()
-                acq_src = d["acquired"] if "acquired" in d else d["biomass"]
-                acq_gain = acq_src[k_t1, k_wi].float() - acq_src[k_t0, k_wi].float()
-                ended = k_t1 >= (t_len - 1)
+                # Acquisition at every thought boundary [0..T], so the final thought's intake is credited too.
+                acq = (d["acquired"] if "acquired" in d else d["biomass"]).float()
+                end_acq = d["end_acquired"].float() if "acquired" in d and "end_acquired" in d else acq[-1]
+                acq_full = torch.cat((acq, end_acq[None]), dim=0)
+                acq_gain = acq_full[k_t1, k_wi] - acq_full[k_t0, k_wi]
+                # Nothing lies ahead only when the episode is over or its world was lost during thought k_t1 - 1.
+                # A review at thought T - 1 of a surviving world still bootstraps from v_pred[T - 1].
+                k_next = k_t1.clamp_max(t_len - 1)
+                ended = k_t1 >= t_len
                 if "valid_ep" in d:
-                    ended = ended | (~d["valid_ep"][k_t1, k_wi])
-                v_end = torch.where(ended, torch.zeros_like(acq_gain), v_pred[k_t1, k_wi].float())
+                    ended = ended | ~d["valid_ep"][k_next, k_wi]
+                v_end = torch.where(ended, torch.zeros_like(acq_gain), v_pred[k_next, k_wi])
                 raw_k_adv = (acq_gain + v_end) - v_pred[k_t0, k_wi].float()
                 d["kit_adv"] = raw_k_adv
                 all_kit_adv.append(raw_k_adv)
@@ -1139,12 +1238,22 @@ def awr_loss(
         w_tok = whole_tb[kt, kb]
         r_tok = thought_tb[kt, kb, kr]
         k_mu, k_std = overmind.generate_kit(w_tok, r_tok, batch["kit_node_feat"], batch["kit_grade_mem"], batch["kit_prev"])
-        k_nll = (0.5 * ((batch["kit_z"] - k_mu) / k_std).square() + k_std.log()).mean(dim=-1)
+        # Core kits have no rally field: their Cerebrate-only floats never acted, so they teach nothing.
+        is_core = batch["kit_node"] == 0 if "kit_node" in batch else batch["kit_node_feat"][:, 0] > 0.5
+        dim_mask = b.kit_dim_mask(is_core)
+        n_dims = dim_mask.sum(dim=-1).clamp_min(1.0)
+
+        def per_event(x):
+            return (x * dim_mask).sum(dim=-1) / n_dims
+
+        # Importance weights average 1 over the archive. They are deliberately not renormalized per batch, which
+        # would hand a batch holding a single oversampled birth its full weight again.
+        k_iw = batch["kit_iw"] if "kit_iw" in batch else torch.ones(len(k_mu), device=device)
+        k_nll = per_event(0.5 * ((batch["kit_z"] - k_mu) / k_std).square() + k_std.log())
+        kw = k_iw
         if use_awr:
-            kw = torch.exp((beta * batch["kit_adv"]).clamp(-6.0, 6.0)).clamp(0.02, max_weight) / max(kit_w_mean, 1e-4)
-        else:
-            kw = torch.ones_like(k_nll)
-        kit_loss = (kw * k_nll).mean() + 0.002 * k_mu.square().mean()
+            kw = kw * torch.exp((beta * batch["kit_adv"]).clamp(-6.0, 6.0)).clamp(0.02, max_weight) / max(kit_w_mean, 1e-4)
+        kit_loss = (kw * k_nll).mean() + 0.002 * per_event(k_mu.square()).mean()
         if t_laying is not None and kl_weight > 0.0:
             t_whole_tb = t_laying[12].float().view(t_len, b_sz, -1)
             t_thought_tb = t_laying[13].float().view(t_len, b_sz, n_reg * n_reg, -1)
@@ -1153,7 +1262,9 @@ def awr_loss(
                     t_whole_tb[kt, kb], t_thought_tb[kt, kb, kr],
                     batch["kit_node_feat"], batch["kit_grade_mem"], batch["kit_prev"],
                 )
-            kl_loss = kl_loss + 0.5 * F.mse_loss(k_mu, t_kmu) + 0.25 * F.mse_loss(k_std, t_kstd)
+            # Exact KL(teacher || student) between diagonal Gaussians.
+            k_kl = per_event((k_std / t_kstd).log() + (t_kstd.square() + (t_kmu - k_mu).square()) / (2.0 * k_std.square()) - 0.5)
+            kl_loss = kl_loss + 0.5 * (k_iw * k_kl).mean()
 
     critic_total = value_weight * val_loss + reg_value_weight * reg_loss + forecast_weight * fc_loss
     total = critic_total + policy_scale * (voice_weight * voice_loss + lay_loss + kit_weight * kit_loss) + kl_weight * kl_loss
@@ -1190,11 +1301,17 @@ def train_xxl_awr(
     tail_window: int = 0,
     mmap: bool | None = None,
     recalibrate_mid: bool = True,
+    kit_weight: float = 1.0,
+    freeze_kit_std: bool = False,
     seed: int = 777,
     device: str | None = None,
     log_every: int = 40,
 ) -> dict:
-    """Train a fresh (or warm-started) Overmind purely on GPU via 2-phase global 5-year AWR."""
+    """Train a fresh (or warm-started) Overmind purely on GPU via 2-phase global 5-year AWR.
+
+    freeze_kit_std keeps the Starter-Kit exploration noise fixed. It turns itself on for archives recorded with
+    sample_kit=False, whose noiseless kits would otherwise collapse kit_logstd.
+    """
     dev = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
     torch.manual_seed(seed)
     rng = np.random.default_rng(seed)
@@ -1228,7 +1345,6 @@ def train_xxl_awr(
         print(f"Initialized {size.upper()} Overmind + copied {copied} Drone/Cerebrate tensors from {donor_ckpt.name}.",
               flush=True)
     else:
-        import warnings
         warnings.warn(
             "train_xxl_awr called without resume_from or donor_ckpt: Drone and Cerebrate weights remain randomly initialized!",
             RuntimeWarning,
@@ -1238,6 +1354,14 @@ def train_xxl_awr(
     om = brain.overmind
     n_params = sum(p.numel() for p in om.parameters())
     print(f"Target {size.upper()} Overmind: {n_params:,} parameters.", flush=True)
+
+    trains_kits = archive.has_kit_events and kit_weight > 0.0 and (
+        policy_scale > 0.0 or (teacher_ckpt is not None and kl_weight > 0.0))
+    if trains_kits and archive.has_deterministic_kits and not freeze_kit_std:
+        freeze_kit_std = True
+        print("Archive holds Starter-Kits recorded without exploration noise: keeping kit_logstd frozen.", flush=True)
+    if freeze_kit_std:
+        om.kit_logstd.requires_grad_(False)
 
     teacher_om = None
     if teacher_ckpt is not None and kl_weight > 0.0:
@@ -1292,7 +1416,7 @@ def train_xxl_awr(
             for _ in range(grad_accum):
                 batch = archive.sample_batch(batch_size, rng, dev)
                 loss, m = awr_loss(om, batch, use_awr=False, policy_scale=0.35 * policy_scale,
-                                   kit_w_mean=archive.kit_w_mean,
+                                   kit_w_mean=archive.kit_w_mean, kit_weight=kit_weight,
                                    teacher_overmind=teacher_om, kl_weight=kl_weight,
                                    fc_input_dropout=fc_input_dropout)
                 if not bool(torch.isfinite(loss)):
@@ -1344,7 +1468,7 @@ def train_xxl_awr(
             batch = archive.sample_batch(batch_size, rng, dev)
             loss, m = awr_loss(om, batch, beta=beta, max_weight=max_weight,
                                global_w_mean=archive.global_w_mean, kit_w_mean=archive.kit_w_mean,
-                               use_awr=(policy_scale > 0.0),
+                               kit_weight=kit_weight, use_awr=(policy_scale > 0.0),
                                policy_scale=policy_scale, teacher_overmind=teacher_om, kl_weight=kl_weight,
                                fc_input_dropout=fc_input_dropout)
             if not bool(torch.isfinite(loss)):
@@ -1383,6 +1507,7 @@ def train_xxl_awr(
     partial = out_path.with_suffix(".partial")
     torch.save({
         "version": b.SAVE_VERSION,
+        "drone_policy": "kit" if trains_kits else "legacy",
         "map_size": max(d["n_reg"] * b.REGION for d in archive.shards),
         "brain": brain.state_dict(),
         "rounds": rounds_base,
@@ -1396,6 +1521,8 @@ def train_xxl_awr(
             "refresh_forecasts": bool(refresh_forecasts),
             "fc_input_dropout": float(fc_input_dropout),
             "voice_top_frac": float(voice_top_frac),
+            "kit_weight": float(kit_weight),
+            "freeze_kit_std": bool(freeze_kit_std),
             "chunk_len": int(chunk_len),
             "batch_size": batch_size,
             "lr": float(lr),

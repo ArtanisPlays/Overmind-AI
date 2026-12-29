@@ -70,4 +70,8 @@ def test_cuda_replay_reads_current_weights_and_recurrent_inputs():
     with torch.autocast("cuda", torch.bfloat16):
         actual = hive._forward_thought(hive.view, hive.recall, kv)
         expected = model(hive.view[None], hive.recall, kv_cache=kv, return_kv=True)
-    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    torch.testing.assert_close(actual[:4], expected, rtol=0, atol=0)
+    kv_valid = actual[4]
+    assert kv_valid.dtype == torch.bool
+    assert tuple(kv_valid.shape) == (len(hive.view), actual[3].shape[4])
+    assert bool(kv_valid.all())

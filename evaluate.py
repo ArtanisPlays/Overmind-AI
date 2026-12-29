@@ -52,7 +52,7 @@ def _step_island(run_seed, island_id, world, cache, actions, signals, reward, do
 
 class Trial(Hive):
     def __init__(self, path, islands, seed, device=None, map_size=None, episode_ticks=EPISODE_TICKS,
-                 *, overmind_on=True):
+                 *, overmind_on=True, use_starter_kits=None):
         self.islands = tuple(islands)
         self._eval_seed = int(seed)
         self._lay_sample_stage = 0
@@ -60,8 +60,9 @@ class Trial(Hive):
         if map_size is None:
             map_size = int(data.get("map_size", w.SIZE))
         super().__init__(seed, device=device, size=save_size(path), islands=self.islands,
-                         map_size=map_size, episode_ticks=episode_ticks)
+                         map_size=map_size, episode_ticks=episode_ticks, use_starter_kits=use_starter_kits)
         self.brain.load_state_dict(data["brain"])
+        self._adopt_drone_policy(data)
         self.set_learning(False)
         self.overmind_on = bool(overmind_on)
         self.genomes = [[], []]
@@ -152,9 +153,11 @@ class Trial(Hive):
 
 
 def evaluate(path, ticks=EPISODE_TICKS, islands=ISLANDS, seed=7, device=None, *,
-             reveal=False, map_size=None, episode_ticks=EPISODE_TICKS, muted=False):
+             reveal=False, map_size=None, episode_ticks=EPISODE_TICKS, muted=False,
+             use_starter_kits=None):
+    """Drones follow the checkpoint's saved drone policy unless use_starter_kits forces kits (True) or templates (False)."""
     trial = Trial(path, islands, seed, device, map_size=map_size, episode_ticks=episode_ticks,
-                  overmind_on=not muted)
+                  overmind_on=not muted, use_starter_kits=use_starter_kits)
     population = np.zeros(len(trial.worlds))
     lived_ticks = np.zeros(len(trial.worlds), dtype=np.int64)
     saturation_96 = None
@@ -199,7 +202,7 @@ def evaluate(path, ticks=EPISODE_TICKS, islands=ISLANDS, seed=7, device=None, *,
     return {
         "checkpoint": str(path), "size": trial.size, "map_size": trial.map_size,
         "episode_ticks": trial.episode_ticks, "ticks": ticks, "seed": seed,
-        "muted": bool(muted), "reveal_at_start": reveal,
+        "muted": bool(muted), "reveal_at_start": reveal, "drone_policy": trial.drone_policy,
         "candidate_spectral_radius": torch.linalg.eigvals(candidate.cpu().double()).abs().max().item(),
         "regional_saturation_96": saturation_96,
         "regional_saturation_final": trial.regional_saturation(),
@@ -229,11 +232,15 @@ if __name__ == "__main__":
                         help="Control baseline: mute the Overmind (instinctive worker laying only)")
     parser.add_argument("--reveal-at-start", action="store_true",
                         help="Diagnostic only: give the hive a one-time map preview before tick 1")
+    parser.add_argument("--drone-policy", choices=("auto", "kit", "legacy"), default="auto",
+                        help="Drones to run: the checkpoint's own (auto), Starter-Kits, or per-morph template nets")
     args = parser.parse_args()
+    use_starter_kits = {"auto": None, "kit": True, "legacy": False}[args.drone_policy]
     if args.ticks < 1:
         parser.error("--ticks must be positive")
     for checkpoint in args.checkpoints:
         result = evaluate(checkpoint, args.ticks, args.islands, args.seed,
                           reveal=args.reveal_at_start, map_size=args.map_size,
-                          episode_ticks=args.episode_ticks, muted=args.muted)
+                          episode_ticks=args.episode_ticks, muted=args.muted,
+                          use_starter_kits=use_starter_kits)
         print(json.dumps(result), flush=True)

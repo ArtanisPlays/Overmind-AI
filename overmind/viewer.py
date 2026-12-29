@@ -609,6 +609,15 @@ class Viewer:
             g[:] = np.minimum(255, g * 0.35 + 255 * np.sqrt(p) * 0.8).astype(np.uint8)
         elif self.overlay == CALLS:
             ws = self.world_size
+            if self.hive.kits_live:
+                # Starter-Kit drones hear no moods: glow where a Cerebrate rallies workers (mint) and fighters (pink).
+                rally = self.hive.kit_rally_field(role=self.kit_role())
+                pull = np.stack((np.hypot(rally[..., 0], rally[..., 1]), np.hypot(rally[..., 2], rally[..., 3])))
+                glow = np.einsum("kyx,kc->xyc", pull, np.array((MINT, FIGHTER), np.float32))
+                side = ws // pull.shape[-1]
+                glow = glow.repeat(side, 0).repeat(side, 1)
+                g[:] = np.minimum(255, g * 0.35 + glow * 0.6).astype(np.uint8)
+                return
             mood = F.interpolate(self.hive.tactical_moods[:, :3], size=(ws, ws), mode="bilinear", align_corners=False)
             rgb = np.clip((mood[0].permute(2, 1, 0).cpu().numpy() + 1) / 2, 0, 1)
             g[:] = (g * 0.35 + rgb * 255 * 0.6).astype(np.uint8)
@@ -630,18 +639,49 @@ class Viewer:
         elif self.overlay == IMPACT:
             g[:] = (g * 0.55).astype(np.uint8)
 
+    def kit_role(self):
+        """The brood role whose rally field is shown: None for all, 0 (which has none) for the Core brood."""
+        return None if self.strain == 0 else self.strain - 1
+
+    def draw_kit_calls(self, point):
+        """Starter-Kit mode: the local rally field every grown Cerebrate broadcasts to its own brood."""
+        hive, s, k = self.hive, self.hive.world, self.strain
+        rally = hive.kit_rally_field(role=self.kit_role())
+        fside, stride = self.world_size / len(rally), 1 if self.zoom >= 1.8 else 2
+        for c, color in ((0, MINT), (2, FIGHTER)):
+            for fy in range(0, len(rally), stride):
+                for fx in range(0, len(rally), stride):
+                    dy, dx = map(float, rally[fy, fx, c:c + 2])
+                    length = float(np.hypot(dy, dx))
+                    if length < 0.12:
+                        continue
+                    reach = fside * min(1.0, length) * 0.85 / length
+                    y, x = (fy + 0.5) * fside - 0.5, (fx + 0.5) * fside - 0.5
+                    a, b = point(y + dy * reach, x + dx * reach)
+                    pygame.draw.line(self.screen, color, point(y, x), (a, b), 1)
+                    pygame.draw.circle(self.screen, color, (a, b), 2)
+        kits, rallies = int(hive.node_kit_active[0].sum()), int((hive.node_has_rally[0] & s.n_alive).sum())
+        who = ("All broods together", *w.BROOD_LABELS)[k]
+        self.card(["STARTER-KITS" if hive.overmind_on else "OVERMIND MUTED", f"{who}    /    K for next brood",
+                   f"{kits} node kit{'s' if kits != 1 else ''} active    {rallies} Cerebrate rall{'ies' if rallies != 1 else 'y'}",
+                   "Mint   worker rally      Pink   fighter rally"], 12, self.map_size - 118, MINT)
+
     def draw_calls(self, point):
         """Where the Overmind is pulling its drones from every region."""
         ws = self.world_size
-        calls, s, k = self.hive.moods[0, 3:].cpu().numpy(), self.hive.world, self.strain
+        s, k = self.hive.world, self.strain
+        for i in np.flatnonzero(s.u_alive & ((k == 0) | (s.u_strain == k - 1))):
+            color = FERAL_COLOR if s.u_owner[i] < 0 else MORPH_COLORS[s.u_kind[i] * w.STRAINS + s.u_strain[i]]
+            pygame.draw.circle(self.screen, color, point(s.u_y[i], s.u_x[i]), max(3, round(self.scale * 0.6)), 1)
+        if self.hive.kits_live:
+            self.draw_kit_calls(point)
+            return
+        calls = self.hive.moods[0, 3:].cpu().numpy()
         n = calls.shape[-1]
         side = ws / n
         calls = calls.reshape(-1, 2, n, n)
         empty, fighter = calls[1:1 + w.STRAINS], calls[1 + w.STRAINS:1 + 2 * w.STRAINS]
         shown = (empty.mean(0), calls[0], fighter.mean(0)) if k == 0 else (empty[k - 1], calls[0], fighter[k - 1])
-        for i in np.flatnonzero(s.u_alive & ((k == 0) | (s.u_strain == k - 1))):
-            color = FERAL_COLOR if s.u_owner[i] < 0 else MORPH_COLORS[s.u_kind[i] * w.STRAINS + s.u_strain[i]]
-            pygame.draw.circle(self.screen, color, point(s.u_y[i], s.u_x[i]), max(3, round(self.scale * 0.6)), 1)
         w_col = INK if k == 0 else STRAINS[k - 1]
         f_col = FIGHTER if k == 0 else FIGHTER_BROODS[k - 1]
         for (dys, dxs), color in zip(shown, (w_col, GOLD, f_col)):
@@ -803,7 +843,8 @@ class Viewer:
         if (y, x) == tuple(s.core):
             return ["The Overmind",
                     f"Core HP {s.n_hp[0]:.1f}/{w.CORE_HP:.0f} ({s.n_hp[0] / w.CORE_HP:.0%})    Eggs {s.e_alive.sum()}",
-                    f"Food stored {s.store[0]:.1f}    Brood reserve {s.reserve[0]:.1f}    Inflow {s.n_inflow[0]:.1f}"]
+                    f"Food stored {s.store[0]:.1f}    Brood reserve {s.reserve[0]:.1f}    Inflow {s.n_inflow[0]:.1f}",
+                    *self.kit_status(0)]
         for n in np.flatnonzero(s.n_alive[1:]) + 1:
             if s.n_y[n] == y and s.n_x[n] == x:
                 role = int(s.n_role[n])
@@ -817,6 +858,7 @@ class Viewer:
                     f"{'Crawling' if crawling else 'Rooted'} ({upkeep:.3f}/t)    Aura/Creep {int(w._cerebrate_radius(self.world_size))}t    "
                     f"{'Active' if self.hive.cerebrates_on else 'Muted'}",
                     f"Recent deposits {s.n_inflow[n]:.1f}",
+                    *self.kit_status(n),
                 ]
         if self.overlay == 0 and s.terrain[y, x] == w.LAND:
             e = float(s.elevation[y, x])
@@ -829,6 +871,18 @@ class Viewer:
         if self.overlay == 1:
             return ["Pheromones", "    ".join(f"{c} {v:.0%}" for c, v in zip("RGB", s.pher[:, y, x]))]
         return []
+
+    def kit_status(self, n):
+        """One line about a node's Starter-Kit, or none while the template drones act."""
+        hive = self.hive
+        if not hive.kits_live:
+            return []
+        if not hive.node_kit_active[0, n]:
+            return ["Starter-Kit pending"]
+        age = int(hive.world.clock[w.TICK] - hive.node_last_review[0, n])
+        grade = f"    Last grade {hive.node_grade_raw[0, n, 0]:+.2f}" if hive.node_grade_raw[0, n, 7] > 0.5 else ""
+        rally = "    Rallying" if hive.node_has_rally[0, n] else ""
+        return [f"Starter-Kit {age:,}t old    Reviews {int(hive.node_reviews[0, n])}{grade}{rally}"]
 
     def card(self, lines, px, py, accent):
         if not lines:
@@ -979,6 +1033,7 @@ class Viewer:
         for label, value, full, shown in (
             ("Action entropy", info["act_entropy"], 1.0, f"{info['act_entropy']:.0%}"),
             ("Signal entropy", info["signal_entropy"], 1.0, f"{info['signal_entropy']:.0%}"),
+            ("Kit strength", float(info["influence"]), 1.0, f"{float(info['influence']):.3f}") if hive.kits_live else
             ("FiLM strength", float(info["influence"]), 0.5, f"{float(info['influence']):.3f}"),
         ):
             self.text(label, (x, y), self.small, DIM)

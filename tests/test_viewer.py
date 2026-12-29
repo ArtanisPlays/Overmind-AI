@@ -187,3 +187,34 @@ def test_human_colony_draws_inspects_and_camp_tool(viewer):
     sy, sx = int(v.frame.bodies["settler"][0][0]), int(v.frame.bodies["settler"][1][0])
     gy, gx = int(v.frame.bodies["soldier"][0][0]), int(v.frame.bodies["soldier"][1][0])
     assert v.inspect(sy, sx) and v.inspect(gy, gx)
+
+
+def test_starter_kit_mode_draws_rallies_instead_of_moods(viewer, monkeypatch):
+    v, hive = viewer, viewer.hive
+    hive.set_learning(False)
+    v.advance()
+    assert hive.kits_live
+    s = hive.world
+    y, x = int(s.n_y[0]), int(s.n_x[0])
+    s.n_alive[1], s.n_role[1], s.n_brood[1], s.n_hp[1] = True, 1, 5, w.OUTPOST_HP
+    s.n_y[1], s.n_x[1] = y + 6, x
+    assert v.kit_status(1) == ["Starter-Kit pending"]
+    hive.node_kit_active[0, 1] = hive.node_has_rally[0, 1] = True
+    hive.node_last_review[0, 1] = 0
+    hive.node_rally[0, 1, :, :, 0] = 0.8
+    assert hive.kit_rally_field(role=1)[..., 0].min() == np.float32(0.8)
+    assert not hive.kit_rally_field(role=2).any() and not hive.kit_rally_field(role=0).any()
+    monkeypatch.setattr(Hive, "tactical_moods", property(lambda _: pytest.fail("stale FiLM voice was shown")))
+    monkeypatch.setattr(Hive, "moods", property(lambda _: pytest.fail("stale calls were shown")))
+    texts, card = [], v.card
+    monkeypatch.setattr(v, "card", lambda lines, *a: (texts.extend(lines), card(lines, *a)))
+    v.overlay = 2
+    for v.strain in range(w.STRAINS + 1):
+        v.draw()
+    assert "STARTER-KITS" in texts and any("1 Cerebrate rally" in t for t in texts)
+    v.overlay = 4
+    v.draw()
+    s.occ[tuple(s.core)] = s.egg[tuple(s.core)] = 0  # look at the Core itself, not at a drone standing on it
+    assert any("Starter-Kit" in line for line in v.inspect(*map(int, s.core)))
+    hive.set_learning(True)
+    assert v.kit_status(1) == []
