@@ -86,11 +86,13 @@ class _RecordingHive(b.Hive):
     def __init__(self, teacher_path: Path | None, *, mode: str, seeds: list[int] | None,
                  scatter: float, sample_lay: bool, map_size: int = w.SIZE,
                  size: str = "standard", episode_ticks: int = b.EPISODE_TICKS,
-                 device: str | None = None):
+                 voice_rho: float = 0.85, device: str | None = None):
         self.teacher_path = Path(teacher_path) if teacher_path is not None else None
         self.rec_mode = mode
         self.rec_scatter = float(scatter)
+        self.rec_voice_rho = float(voice_rho)
         self.rec_sample_lay = bool(sample_lay)
+        self._voice_noise = None
         if self.teacher_path is not None:
             size = b.save_size(self.teacher_path)
             data = b.read_checkpoint(self.teacher_path, "cpu")
@@ -295,8 +297,13 @@ class _RecordingHive(b.Hive):
         super()._think(maps)
         n = maps.shape[0]
         if self.rec_scatter > 0.0 and self.overmind_on:
-            noise = torch.randn_like(self.raw[:n]) * self.rec_scatter
-            self._last_executed_raw = self.raw[:n] + noise
+            eps = torch.randn_like(self.raw[:n]) * self.rec_scatter
+            rho = self.rec_voice_rho
+            if rho > 0.0 and self._voice_noise is not None and self._voice_noise.shape == eps.shape:
+                self._voice_noise = rho * self._voice_noise + math.sqrt(max(0.0, 1.0 - rho * rho)) * eps
+            else:
+                self._voice_noise = eps
+            self._last_executed_raw = self.raw[:n] + self._voice_noise
             self.heard[:n] = self._voice(self._last_executed_raw)
             self._steer_cerebrates(n)
         else:
@@ -312,6 +319,7 @@ def record_shard(
     seeds: list[int] | None = None,
     thoughts: int = b.EPISODE_THOUGHTS,
     scatter: float = 0.0,
+    voice_rho: float = 0.85,
     sample_lay: bool = True,
     gamma: float = b.GAMMA_HIVE,
     tail_window: int = 0,
@@ -325,7 +333,7 @@ def record_shard(
     ep_ticks = thoughts * b.THOUGHT_EVERY
     hive = _RecordingHive(teacher_path, mode=mode, seeds=seeds, scatter=scatter,
                           sample_lay=sample_lay, map_size=map_size, size=size,
-                          episode_ticks=ep_ticks, device=device)
+                          episode_ticks=ep_ticks, voice_rho=voice_rho, device=device)
     n_w = len(hive.worlds)
     n_reg = hive.n_regions
     near_c = b.KNOWN + 2
@@ -470,12 +478,14 @@ class ReplayArchive:
     """Variable-size multi-lineage replay archive serving causal 5-year sequence chunks to the GPU."""
 
     def __init__(self, shard_paths: list[Path], *, tail_guard: int = 0, chunk_len: int = b.TEMPORAL_WINDOW,
-                 return_gamma: float | None = None, tail_window: int = 0, mmap: bool | None = None):
+                 return_gamma: float | None = None, tail_window: int = 0, mmap: bool | None = None,
+                 voice_top_frac: float = 0.15):
         self.shards = []
         self.chunk_len = chunk_len
         self.tail_guard = tail_guard
+        self.voice_top_frac = float(voice_top_frac)
         self.global_w_mean = 1.0
-        self.windows = []  # (shard_idx, world_idx, max_start)
+        self.windows = []  # (shard_idx, world_idx, max_start, live_len)
         total_bytes = sum(Path(p).stat().st_size for p in shard_paths)
         use_mmap = (total_bytes > 6_000_000_000) if mmap is None else bool(mmap)
         total_thoughts = 0
@@ -515,6 +525,21 @@ class ReplayArchive:
                 self.windows.append((si, wi, w_max_start, w_live))
             total_thoughts += usable * n_w
         self.total_usable_thoughts = total_thoughts
+        # Mark elite top-K% 5-year episodes per map size so voice_loss learns only from top winners.
+        scores_by_reg: dict[int, list[float]] = {}
+        for d in self.shards:
+            ep_scores = d["returns"][0].float().tolist()
+            scores_by_reg.setdefault(d["n_reg"], []).extend(ep_scores)
+        q_by_reg = {}
+        for n_reg, sc in scores_by_reg.items():
+            if self.voice_top_frac >= 1.0 or not sc:
+                q_by_reg[n_reg] = -1e18
+            else:
+                q_by_reg[n_reg] = float(np.quantile(sc, max(0.0, 1.0 - self.voice_top_frac)))
+        for d in self.shards:
+            thr = q_by_reg[d["n_reg"]]
+            ep_sc = d["returns"][0].float()
+            d["voice_elite"] = ep_sc >= thr
 
     def sample_batch(self, batch_size: int | None, rng: np.random.Generator, device: torch.device,
                      cold_start_prob: float = 0.45):
@@ -532,7 +557,7 @@ class ReplayArchive:
 
         nears, globs, globs_t, raws = [], [], [], []
         act_l, knd_l, reg_l, stn_l, mph_l, tz_l, leg_l, mw_l = [], [], [], [], [], [], [], []
-        rets, reg_rets, h_targs, advs, masks = [], [], [], [], []
+        rets, reg_rets, h_targs, advs, masks, v_elites = [], [], [], [], [], []
         for idx in picks:
             si, wi, max_start, _ = self.windows[int(idx)]
             d = self.shards[si]
@@ -563,6 +588,7 @@ class ReplayArchive:
             if start > 0 and t_len > 16:
                 m[:12] = False
             masks.append(m)
+            v_elites.append(torch.full((t_len,), bool(d["voice_elite"][wi].item()), dtype=torch.bool))
 
         def _stack(lst, dtype=None):
             t = torch.stack(lst, dim=1)
@@ -587,6 +613,7 @@ class ReplayArchive:
             "horizon_targets": _stack(h_targs, torch.float32),
             "adv": _stack(advs, torch.float32),
             "valid": _stack(masks),
+            "voice_elite": _stack(v_elites),
         }
 
     @torch.no_grad()
@@ -821,9 +848,18 @@ def awr_loss(
         w_norm = valid.float()
 
     # 3. Voice / micro / Cerebrate migration field.
+    #    When voice_elite mask is provided in AWR mode, imitate ONLY top-K% 5-year winners
+    #    so zero-mean noise from losing/average episodes cannot average voice back to zero.
     target_raw = batch["raw_voice"].flatten(0, 1)
     voice_err = F.smooth_l1_loss(raw, target_raw, reduction="none", beta=0.5).mean(dim=(1, 2, 3))
-    voice_loss = (voice_err * w_norm).sum() / n_valid + b.CALM * raw.square().mean()
+    if use_awr and "voice_elite" in batch:
+        v_mask = valid & batch["voice_elite"].flatten()
+        if bool(v_mask.any()):
+            voice_loss = (voice_err * w_norm * v_mask).sum() / v_mask.sum().clamp_min(1) + 0.1 * b.CALM * raw.square().mean()
+        else:
+            voice_loss = 0.1 * b.CALM * raw.square().mean()
+    else:
+        voice_loss = (voice_err * w_norm).sum() / n_valid + b.CALM * raw.square().mean()
 
     # 4. Laying + morph + trait heads (+ optional frozen teacher KL distillation).
     active = (batch["lay_active"].flatten() & valid).nonzero().flatten()
@@ -915,6 +951,7 @@ def train_xxl_awr(
     policy_scale: float = 1.0,
     refresh_forecasts: bool = False,
     fc_input_dropout: float = 0.5,
+    voice_top_frac: float = 0.15,
     phase1_steps: int = 240,
     phase2_steps: int = 960,
     grad_accum: int = 2,
@@ -940,7 +977,8 @@ def train_xxl_awr(
 
     print(f"Loading archive ({len(shard_paths)} shards, gamma={return_gamma or 'shard-default'}, tail_guard={tail_guard})...", flush=True)
     archive = ReplayArchive(shard_paths, tail_guard=tail_guard, chunk_len=chunk_len,
-                            return_gamma=return_gamma, tail_window=tail_window, mmap=mmap)
+                            return_gamma=return_gamma, tail_window=tail_window, mmap=mmap,
+                            voice_top_frac=voice_top_frac)
     print(f"Archive ready: {len(archive.windows)} world-trajectories, "
           f"{archive.total_usable_thoughts:,} usable thoughts ({archive.total_usable_thoughts * b.THOUGHT_EVERY:,} world-ticks).",
           flush=True)

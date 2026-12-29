@@ -206,3 +206,34 @@ def test_calibrate_refresh_forecasts_updates_student_preserves_teacher(tmp_path)
     assert torch.allclose(d["globals_orig"][:, :, 14:17].float(), torch.full((t_len, n_w, 3), 0.25))
     assert float(d["globals"][0, 0, 14]) == 0.0
     assert abs(float(d["globals"][1, 0, 14]) - 5.0) < 0.05
+
+
+def test_elite_voice_filter_ignores_non_elite_episodes():
+    """Voice AWR loss must only imitate voice fields from elite top-K% 5-year episodes."""
+    torch.manual_seed(0)
+    om = b.Overmind("standard").eval()
+    T, B, R = 4, 2, 4
+    legal = torch.ones((T, B, b.w.N_BROODS, R * R), dtype=torch.bool)
+    base = {
+        "near": torch.randn(T, B, b.KNOWN + 2, R, R),
+        "globals": torch.randn(T, B, b.GLOBALS),
+        "raw_voice": torch.full((T, B, b.MESSAGES, R, R), 1.5),
+        "lay_active": torch.zeros((T, B), dtype=torch.bool),
+        "lay_kind": torch.zeros((T, B), dtype=torch.long),
+        "lay_region": torch.zeros((T, B), dtype=torch.long),
+        "lay_strain": torch.zeros((T, B), dtype=torch.long),
+        "lay_morph": torch.zeros((T, B), dtype=torch.long),
+        "lay_trait_z": torch.zeros((T, B, b.w.N_TRAITS)),
+        "lay_legal": legal,
+        "lay_may_wait": torch.ones((T, B), dtype=torch.bool),
+        "returns": torch.ones((T, B)),
+        "reg_returns": torch.zeros((T, B, R, R)),
+        "horizon_targets": torch.ones((T, B, len(b.HORIZONS))),
+        "adv": torch.ones((T, B)),
+        "valid": torch.ones((T, B), dtype=torch.bool),
+    }
+    with torch.no_grad():
+        _, m_none = off.awr_loss(om, {**base, "voice_elite": torch.zeros((T, B), dtype=torch.bool)}, use_awr=True)
+        _, m_elite = off.awr_loss(om, {**base, "voice_elite": torch.ones((T, B), dtype=torch.bool)}, use_awr=True)
+    assert m_none["voice"] < 0.05
+    assert m_elite["voice"] > 10.0 * m_none["voice"]
