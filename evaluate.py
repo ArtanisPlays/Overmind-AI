@@ -10,6 +10,7 @@ import torch
 
 from overmind import world as w
 from overmind.brain import EPISODE_TICKS, Hive, read_checkpoint, save_size, swarm_biomass
+from overmind.raids import FrontierRaids
 
 
 ISLANDS = (*range(1500, 1505), *range(2500, 2505))
@@ -28,6 +29,16 @@ def _count_exposure(alive, kind, strain, brood, owner, squad_ticks, designed_tic
             if owner[i] < 0:
                 feral += 1
     return feral
+
+
+@njit(cache=True)
+def _count_hits(events, kind, strain, hits):
+    # Actors' slots stay reserved until the next tick, even if they died this step.
+    # Column zero is a nonlethal hit. Other columns identify the killed species.
+    for j in range(1, events[0, 0] + 1):
+        if events[j, 0] == w.HIT and events[j, 1] > 0:
+            i = events[j, 1] - 1
+            hits[kind[i] * w.STRAINS + strain[i], events[j, 7]] += 1
 
 
 def _island_rng_seed(run_seed: int, island_id: int, tick: int, stage: int) -> int:
@@ -154,12 +165,14 @@ class Trial(Hive):
 
 def evaluate(path, ticks=EPISODE_TICKS, islands=ISLANDS, seed=7, device=None, *,
              reveal=False, map_size=None, episode_ticks=EPISODE_TICKS, muted=False,
-             use_starter_kits=None):
+             use_starter_kits=None, frontier_raids=False):
     """Drones follow the checkpoint's saved drone policy unless use_starter_kits forces kits (True) or templates (False)."""
     trial = Trial(path, islands, seed, device, map_size=map_size, episode_ticks=episode_ticks,
                   overmind_on=not muted, use_starter_kits=use_starter_kits)
     population = np.zeros(len(trial.worlds))
     lived_ticks = np.zeros(len(trial.worlds), dtype=np.int64)
+    raids = FrontierRaids(trial.worlds) if frontier_raids else None
+    hits = np.zeros((*trial.squad_ticks.shape, len(w.CRITTER_NAMES)), np.int64)
     saturation_96 = None
     try:
         if reveal:
@@ -167,11 +180,14 @@ def evaluate(path, ticks=EPISODE_TICKS, islands=ISLANDS, seed=7, device=None, *,
         for tick in range(1, ticks + 1):
             if all(trial._is_defeated(k) for k in range(len(trial.worlds))):
                 break
+            if raids is not None:
+                raids.before_tick(trial.worlds)
             trial.tick()
             for k, s in enumerate(trial.worlds):
                 if trial.defeat_tick[k] is None or tick <= trial.defeat_tick[k]:
                     population[k] += float(s.u_alive.sum())
                     lived_ticks[k] += 1
+                    _count_hits(s.events, s.u_kind, s.u_strain, hits[k])
             if tick == 96:
                 saturation_96 = trial.regional_saturation()
     finally:
@@ -182,12 +198,16 @@ def evaluate(path, ticks=EPISODE_TICKS, islands=ISLANDS, seed=7, device=None, *,
         for i, losses in enumerate(s.losses):
             label = f"{w.BROOD_NAMES[i // w.STRAINS]} {w.BROOD_LABELS[i % w.STRAINS]}"
             squads[label] = dict(drone_ticks=int(trial.squad_ticks[k, i]),
+                                 hits=int(hits[k, i].sum()), kills=int(hits[k, i, 1:].sum()),
+                                 soldier_kills=int(hits[k, i, w.SOLDIER]),
                                  designed_ticks=int(trial.designed_ticks[k, i]),
                                  starved=int(losses[0]), hunted=int(losses[1]), aged_out=int(losses[2]))
         results.append(dict(island=island, population=float(population[k] / ticks),
                             population_while_alive=float(population[k] / max(1, int(lived_ticks[k]))),
                             lived_ticks=int(lived_ticks[k]),
                             defeat_tick=trial.defeat_tick[k],
+                             core_destroyed=bool(not s.n_alive[0] or s.n_hp[0] <= 0),
+                             frontier_raids_launched=raids.launched[k] if raids is not None else 0,
                             acquired_biomass=float(s.total_acquired[0]),
                             net_biomass=float(swarm_biomass(s) * 100.0),
                             defeated=bool(s.clock[w.DEFEATED] != 0),
@@ -202,6 +222,7 @@ def evaluate(path, ticks=EPISODE_TICKS, islands=ISLANDS, seed=7, device=None, *,
     return {
         "checkpoint": str(path), "size": trial.size, "map_size": trial.map_size,
         "episode_ticks": trial.episode_ticks, "ticks": ticks, "seed": seed,
+        "frontier_raids": frontier_raids,
         "muted": bool(muted), "reveal_at_start": reveal, "drone_policy": trial.drone_policy,
         "candidate_spectral_radius": torch.linalg.eigvals(candidate.cpu().double()).abs().max().item(),
         "regional_saturation_96": saturation_96,
@@ -228,6 +249,8 @@ if __name__ == "__main__":
     parser.add_argument("--islands", type=int, nargs="+", default=ISLANDS)
     parser.add_argument("--map-size", type=int, default=None, choices=(64, 96, 128, 160, 192, 256))
     parser.add_argument("--episode-ticks", type=int, default=EPISODE_TICKS)
+    parser.add_argument("--frontier-raids", action="store_true",
+                        help="Let one funded human camp attack the Core per year after year one, even in peacetime")
     parser.add_argument("--muted", action="store_true",
                         help="Control baseline: mute the Overmind (instinctive worker laying only)")
     parser.add_argument("--reveal-at-start", action="store_true",
@@ -242,5 +265,5 @@ if __name__ == "__main__":
         result = evaluate(checkpoint, args.ticks, args.islands, args.seed,
                           reveal=args.reveal_at_start, map_size=args.map_size,
                           episode_ticks=args.episode_ticks, muted=args.muted,
-                          use_starter_kits=use_starter_kits)
+                          use_starter_kits=use_starter_kits, frontier_raids=args.frontier_raids)
         print(json.dumps(result), flush=True)

@@ -1,8 +1,68 @@
+import numpy as np
 import torch
 
-from evaluate import Trial, evaluate
+from evaluate import Trial, _count_hits, evaluate
 from overmind import world as w
 from overmind.brain import Hive
+from overmind.raids import FrontierRaids
+
+
+def test_frontier_raids_use_existing_camps_and_respect_world_cooldown():
+    s = w.new_world(10, map_size=64)
+    worlds = [s]
+    raids = FrontierRaids(worlds)
+    camps = s.colonies[:2]
+    camps[:, w.C_ALIVE] = 1
+    camps[:, w.C_STORE] = w.COLONY_CRUSADE_COST
+    s.c_kind[:2] = w.SOLDIER
+    s.c_home[:2] = [0, 1]
+    s.clock[w.TICK] = w.YEAR - 40
+    raids.before_tick(worlds)
+    assert raids.launched == [0]
+    s.clock[w.TICK] = w.YEAR
+    camps[0, w.C_ALARM] = 1
+    raids.before_tick(worlds)
+    assert raids.launched == [1]
+    assert camps[:, w.C_RAID].tolist() == [0, w.COLONY_CRUSADE_TICKS]
+    assert camps[:, w.C_STORE].tolist() == [w.COLONY_CRUSADE_COST, 0]
+    assert not (s.c_kind == w.TANK).any() and s.counters[w.CAMPS_SACKED] == 0
+    camps[0, w.C_ALARM] = 0
+    s.clock[w.TICK] = 2 * w.YEAR - 40
+    raids.before_tick(worlds)
+    assert raids.launched == [1]
+    s.clock[w.TICK] = 2 * w.YEAR
+    raids.before_tick(worlds)
+    assert raids.launched == [2]
+
+
+def test_frontier_raids_skip_ineligible_worlds():
+    worlds = [w.new_world(i, map_size=64) for i in range(6)]
+    for s in worlds:
+        s.clock[w.TICK] = w.YEAR
+        s.colonies[0, w.C_ALIVE] = 1
+        s.colonies[0, w.C_STORE] = w.COLONY_CRUSADE_COST
+        s.c_kind[0], s.c_home[0] = w.SOLDIER, 0
+    worlds[0].clock[w.DEFEATED] = 1
+    worlds[1].counters[w.CAMPS_SACKED] = 1
+    worlds[2].colonies[0, w.C_RAID] = -1
+    worlds[3].colonies[0, w.C_STORE] -= 0.1
+    worlds[4].c_home[0] = 1
+    raids = FrontierRaids(worlds)
+    raids.before_tick(worlds)
+    assert raids.launched == [0, 0, 0, 0, 0, 1]
+
+
+def test_hits_are_attributed_to_attacking_caste_and_brood():
+    events = np.zeros((5, 8), np.int64)
+    events[0, 0] = 4
+    events[1:, 0] = [w.HIT, w.HIT, w.HIT, w.BITE_DRONE]
+    events[1:, 1] = [1, 2, 2, -1]
+    events[1:, 7] = [w.GRAZER, 0, w.SOLDIER, 1]
+    hits = np.zeros((2 * w.STRAINS, len(w.CRITTER_NAMES)), np.int64)
+    _count_hits(events, np.array([w.WORKER, w.FIGHTER]), np.array([0, 2]), hits)
+    assert hits[0, w.GRAZER] == 1
+    assert hits[w.STRAINS + 2, 0] == hits[w.STRAINS + 2, w.SOLDIER] == 1
+    assert hits.sum() == 3
 
 
 def test_trial_retains_forecaster_without_copying_worlds(tmp_path):
@@ -28,6 +88,8 @@ def test_trial_retains_forecaster_without_copying_worlds(tmp_path):
     result = evaluate(path, ticks=9, islands=[100, 101], seed=5)
     assert [row["island"] for row in result["islands"]] == [100, 101]
     assert result["size"] == "standard"
+    assert not result["frontier_raids"]
+    assert all(row["frontier_raids_launched"] == 0 for row in result["islands"])
     assert not result["reveal_at_start"]
     assert result["regional_saturation_96"] is None
     assert 0 <= result["regional_saturation_final"] <= 1

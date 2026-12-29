@@ -99,12 +99,30 @@ hearing the hive.
 - **Behemoths** roam in herds. Bringing one down takes a pack and feeds the hive well, but a
   herd only grows back if at least two are spared.
 - **Guardians** settle on the richest blooms once the hive has killed 10 stalkers.
-- **Humans** arrive once the hive is doing well. They build camps, gather food and send crusades
-  against the nest. Older camps bring siege tanks. Each camp has five genes, and the ones that
-  last and spread pass them on.
+- **Humans** arrive once the hive is doing well. They build camps and gather food. Sacking a
+  camp unlocks crusades against the Core and siege tanks. Each camp has five genes, and the
+  ones that last and spread pass them on.
 
-If the humans break the Overmind's nest, the hive loses all its stored food and every egg. Then
-it has to rebuild from whoever is left.
+Losing the Core ends a strict training or evaluation episode. In an open-ended world the hive
+loses its stored food and every egg and has to rebuild.
+
+### Testing Core defense
+
+Run the same checkpoint and islands with and without optional frontier raids.
+
+```
+uv run evaluate.py saves/v23_xl_gen2/awr.pt --map-size 64 --islands 9000 9004 9012
+uv run evaluate.py saves/v23_xl_gen2/awr.pt --map-size 64 --islands 9000 9004 9012 --frontier-raids
+```
+
+After the first year, one existing camp per world can send its infantry against the Core
+every 4,000 ticks. The camp needs a soldier, four food, no alarm and no raid or cooldown.
+The first camp loss hands control back to normal escalation. Compare `frontier_raids_launched`,
+`core_destroyed` and per-squad `hits`, `kills` and `soldier_kills` in the evaluation JSON.
+
+For offline training, pass `frontier_raids=True` to `overmind.offline.record_shard` for the
+worlds you want under pressure. This leaves the biomass objective unchanged. Both evaluation
+and recording default to the original rules.
 
 ## The minds
 

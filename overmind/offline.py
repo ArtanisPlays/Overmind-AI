@@ -23,6 +23,7 @@ from torch import nn
 
 from . import brain as b
 from . import world as w
+from .raids import FrontierRaids
 
 _FC_SLICE = slice(14, 14 + len(b.HORIZONS))
 _SURP_SLICE = slice(14 + len(b.HORIZONS), 14 + 2 * len(b.HORIZONS))
@@ -372,11 +373,12 @@ def record_shard(
     device: str | None = None,
     log_every: int = 250,
     use_starter_kits: bool | None = None,
+    frontier_raids: bool = False,
 ) -> dict:
     """Roll out a teacher (or fresh brain) over 5-year curriculum episodes and save a v23 replay shard.
 
     The teacher acts with its own saved drone policy. Pass use_starter_kits=True to bootstrap v23 Starter-Kits
-    from a pre-v23 teacher.
+    from a pre-v23 teacher. Set frontier_raids=True to allow funded infantry assaults after year one.
     """
     t0 = time.perf_counter()
     ep_ticks = thoughts * b.THOUGHT_EVERY
@@ -386,6 +388,7 @@ def record_shard(
                           episode_ticks=ep_ticks, voice_rho=voice_rho, device=device,
                           use_starter_kits=use_starter_kits)
     n_w = len(hive.worlds)
+    raids = FrontierRaids(hive.worlds) if frontier_raids else None
     n_reg = hive.n_regions
     near_c = b.KNOWN + 2
     buf_near = torch.empty((thoughts, n_w, near_c, n_reg, n_reg), dtype=torch.float16)
@@ -422,6 +425,8 @@ def record_shard(
                 buf_biomass[th, wi] = b.swarm_biomass(s)
                 buf_valid_ep[th, wi] = not bool(defeated_w[wi])
             for sub in range(b.THOUGHT_EVERY):
+                if raids is not None:
+                    raids.before_tick(hive.worlds)
                 hive.tick()
                 if sub == 0:
                     buf_near[th].copy_(hive.view[:, :near_c].half().cpu())
@@ -545,6 +550,9 @@ def record_shard(
         "max_return": float(returns.max().item() * 100.0),
         "mean_cer": float(buf_cer.float().mean().item()),
         "kit_events": len(kit_th_l),
+        "frontier_raids": frontier_raids,
+        "frontier_raids_launched": sum(raids.launched) if raids is not None else 0,
+        "cores_destroyed": sum(int(not s.n_alive[0] or s.n_hp[0] <= 0) for s in hive.worlds),
         "camps_sacked_per_world": round(camps_total / max(1, n_w), 2),
         "tanks_killed_per_world": round(tanks_total / max(1, n_w), 2),
         "elapsed_s": round(time.perf_counter() - t0, 1),

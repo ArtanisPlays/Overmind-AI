@@ -61,7 +61,9 @@ def test_record_shard_and_awr_end_to_end_curriculum(tmp_path):
                           device="cpu", log_every=0)
     m2 = off.record_shard(None, shard_96, mode="fresh", seeds=[301], thoughts=20,
                           scatter=0.10, sample_lay=True, map_size=96, size="standard",
-                          device="cpu", log_every=0)
+                           device="cpu", log_every=0, frontier_raids=True)
+    assert not m1["frontier_raids"] and m2["frontier_raids"]
+    assert m2["frontier_raids_launched"] == 0  # still inside the first year
     assert m1["map_size"] == 64 and m1["n_worlds"] == 2 and m1["thoughts"] == 20
     assert m2["map_size"] == 96 and m2["n_worlds"] == 1 and m2["thoughts"] == 20
 
