@@ -18,7 +18,7 @@ import numpy as np
 import torch
 
 import evaluate as ev
-from overmind import offline, parallel
+from overmind import brain, offline, parallel
 
 EVAL_ISLANDS = range(20000, 20128)
 FIRST_SEED = 30000  # recordings must never share islands with an evaluation
@@ -89,6 +89,9 @@ def train(args, size, shards) -> Path:
     steps = max(4, math.ceil(args.epochs * live / (accum * batch * chunk)))
     warm = max(1, steps // 8)
     print(f"  {size}: {live:,} thoughts from living hives, {steps:,} steps for {args.epochs} passes", flush=True)
+    if torch.cuda.get_device_properties(0).total_memory > 20e9:
+        # XXL recomputes activations to fit a 6 GB card. With room to keep them, training is about 15% faster.
+        brain.SIZE_SPECS["xxl"] = (*brain.SIZE_SPECS["xxl"][:-1], False)
     # XL continues from the recorder's brain. XXL starts with a fresh Overmind and no teacher, so that it can find
     # its own strategies. It only takes over the drone and Cerebrate nets, which this training doesn't touch.
     start = dict(donor_ckpt=None, resume_from=args.checkpoint) if size == "xl" else dict(donor_ckpt=args.checkpoint)
@@ -109,13 +112,13 @@ def compare(args, workers, brains):
     path = args.out / "evaluation.json"
     if not path.exists():
         names, jobs = [], []
-        for brain, checkpoint in brains.items():
+        for name, checkpoint in brains.items():
             for kits in (1.0, 0.0):
-                names.append(f"{brain} 64 {'kits' if kits else 'no kits'}")
+                names.append(f"{name} 64 {'kits' if kits else 'no kits'}")
                 jobs.append(dict(path=checkpoint, islands=EVAL_ISLANDS[:args.eval_islands], map_size=64, ticks=args.eval_ticks,
                                  use_starter_kits=True, kit_scale=kits))
             for map_size in (96, 128):
-                names.append(f"{brain} {map_size} kits")
+                names.append(f"{name} {map_size} kits")
                 jobs.append(dict(path=checkpoint, islands=EVAL_ISLANDS[:args.eval_islands // 2], map_size=map_size,
                                  ticks=args.eval_ticks, use_starter_kits=True))
         results = ev.evaluate_many(jobs, workers=workers)
