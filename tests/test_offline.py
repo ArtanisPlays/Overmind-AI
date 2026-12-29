@@ -164,3 +164,45 @@ def test_teacher_kl_distillation_with_illegal_masks_is_finite():
     assert torch.isfinite(loss) and m["kl"] >= 0.0
     loss.backward()
     assert all(torch.isfinite(p.grad).all() for p in student.parameters() if p.grad is not None)
+
+
+def test_calibrate_refresh_forecasts_updates_student_preserves_teacher(tmp_path):
+    """refresh_forecasts=True must update student globals[14:20] to match Overmind's own forecasts while preserving globals_orig."""
+    shard = tmp_path / "rf.pt"
+    t_len, n_w, n_reg = 12, 2, 4
+    glob = torch.zeros((t_len, n_w, b.GLOBALS), dtype=torch.float16)
+    glob[:, :, 14:17] = 0.25
+    bio_acq = torch.ones((t_len, n_w, n_reg, n_reg), dtype=torch.float16) * 0.05
+    torch.save({
+        "version": b.SAVE_VERSION,
+        "map_size": 64,
+        "near": torch.zeros((t_len, n_w, b.KNOWN + 2, n_reg, n_reg), dtype=torch.float16),
+        "globals": glob,
+        "raw_voice": torch.zeros((t_len, n_w, b.MESSAGES, n_reg, n_reg), dtype=torch.float16),
+        "lay_active": torch.zeros((t_len, n_w), dtype=torch.bool),
+        "lay_kind": torch.zeros((t_len, n_w), dtype=torch.int8),
+        "lay_region": torch.zeros((t_len, n_w), dtype=torch.int16),
+        "lay_strain": torch.zeros((t_len, n_w), dtype=torch.int8),
+        "lay_morph": torch.zeros((t_len, n_w), dtype=torch.int8),
+        "lay_trait_z": torch.zeros((t_len, n_w, b.w.N_TRAITS), dtype=torch.float16),
+        "lay_legal": torch.zeros((t_len, n_w, b.w.N_BROODS, n_reg * n_reg), dtype=torch.bool),
+        "lay_may_wait": torch.ones((t_len, n_w), dtype=torch.bool),
+        "acquired": torch.linspace(0.0, 2.0, t_len)[:, None].expand(t_len, n_w).clone(),
+        "bio_acquired": bio_acq,
+        "biomass": torch.zeros((t_len, n_w), dtype=torch.float32),
+        "valid_ep": torch.ones((t_len, n_w), dtype=torch.bool),
+        "returns": off.compute_regional_returns(bio_acq, gamma=1.0).sum(dim=(2, 3)),
+        "reg_returns": off.compute_regional_returns(bio_acq, gamma=1.0),
+        "horizon_targets": torch.zeros((t_len, n_w, len(b.HORIZONS)), dtype=torch.float32),
+    }, shard)
+
+    arch = off.ReplayArchive([shard], chunk_len=8)
+    om = b.Overmind("standard").eval()
+    with torch.no_grad():
+        om.forecast_head.weight.zero_()
+        om.forecast_head.bias.fill_(5.0)
+    arch.calibrate_advantages(om, torch.device("cpu"), chunk_len=8, refresh_forecasts=True)
+    d = arch.shards[0]
+    assert torch.allclose(d["globals_orig"][:, :, 14:17].float(), torch.full((t_len, n_w, 3), 0.25))
+    assert float(d["globals"][0, 0, 14]) == 0.0
+    assert abs(float(d["globals"][1, 0, 14]) - 5.0) < 0.05

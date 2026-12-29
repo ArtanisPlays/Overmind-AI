@@ -24,6 +24,7 @@ from . import brain as b
 from . import world as w
 
 _FC_SLICE = slice(14, 14 + len(b.HORIZONS))
+_SURP_SLICE = slice(14 + len(b.HORIZONS), 14 + 2 * len(b.HORIZONS))
 _FC_ALL_SLICE = slice(14, 14 + 2 * len(b.HORIZONS))
 
 
@@ -498,6 +499,7 @@ class ReplayArchive:
             usable = max(chunk_len, t_len - tail_guard)
             max_start = max(0, usable - chunk_len)
             d["name"] = path.stem
+            d["globals_orig"] = d["globals"].clone()
             d["v_ref"] = torch.zeros_like(d["returns"])
             d["adv"] = torch.zeros_like(d["returns"])
             self.shards.append(d)
@@ -528,7 +530,7 @@ class ReplayArchive:
             same = [i for i, (si, _, _, _) in enumerate(self.windows) if self.shards[si]["n_reg"] == target_reg]
             picks = [first_idx] + [same[int(rng.integers(0, len(same)))] for _ in range(batch_size - 1)]
 
-        nears, globs, raws = [], [], []
+        nears, globs, globs_t, raws = [], [], [], []
         act_l, knd_l, reg_l, stn_l, mph_l, tz_l, leg_l, mw_l = [], [], [], [], [], [], [], []
         rets, reg_rets, h_targs, advs, masks = [], [], [], [], []
         for idx in picks:
@@ -541,6 +543,7 @@ class ReplayArchive:
             sl = slice(start, start + t_len)
             nears.append(d["near"][sl, wi])
             globs.append(d["globals"][sl, wi])
+            globs_t.append(d["globals_orig"][sl, wi])
             raws.append(d["raw_voice"][sl, wi])
             act_l.append(d["lay_active"][sl, wi])
             knd_l.append(d["lay_kind"][sl, wi])
@@ -569,6 +572,7 @@ class ReplayArchive:
         return {
             "near": _stack(nears, torch.float32),
             "globals": _stack(globs, torch.float32),
+            "globals_teacher": _stack(globs_t, torch.float32),
             "raw_voice": _stack(raws, torch.float32),
             "lay_active": _stack(act_l),
             "lay_kind": _stack(knd_l, torch.long),
@@ -588,11 +592,18 @@ class ReplayArchive:
     @torch.no_grad()
     def calibrate_advantages(self, overmind: b.Overmind, device: torch.device,
                              chunk_len: int = b.TEMPORAL_WINDOW,
-                             beta: float = 2.0, max_weight: float = 20.0) -> dict:
-        """Compute unbiased V_ref(t), normalized A_t, and global partition Z across all curriculum shards."""
+                             beta: float = 2.0, max_weight: float = 20.0,
+                             refresh_forecasts: bool = False) -> dict:
+        """Compute unbiased V_ref(t), normalized A_t, and global partition Z across all curriculum shards.
+
+        When refresh_forecasts=True, also replaces each shard's student globals[14:20]
+        with the current Overmind's own predicted forecast & surprise (preserving globals_orig
+        for any frozen teacher) so offline training sees the student's real closed-loop scale.
+        """
         was_train = overmind.training
         overmind.eval()
         recall_size = overmind.recall.hidden_size
+        patience = torch.tensor(1.0 - b.THOUGHT_EVERY / np.array(b.HORIZONS, dtype=np.float64), dtype=torch.float32)
         all_adv = []
         all_adv_open = []
         all_adv_late = []
@@ -603,6 +614,7 @@ class ReplayArchive:
             n_tok = 1 + n_reg * n_reg
             usable = max(1, t_len - self.tail_guard)
             v_pred = torch.zeros((t_len, n_w), dtype=torch.float32)
+            fc_pred = torch.zeros((t_len, n_w, len(b.HORIZONS)), dtype=torch.float32) if refresh_forecasts else None
             # Smaller maps fit more worlds per pass cleanly within VRAM (32 keeps XXL < 4.2GB).
             step_w = 32 if n_reg <= 4 else (8 if n_reg <= 8 else 2)
             v_ep = d.get("valid_ep")
@@ -633,9 +645,25 @@ class ReplayArchive:
                     with torch.autocast(device.type, torch.bfloat16, enabled=device.type == "cuda"):
                         _, lay, rec, kv = overmind(views, rec, kv_cache=kv, return_kv=True)
                     v_pred[t0:t1, idx_t] = lay[2].float().view(t1 - t0, bw).cpu()
+                    if fc_pred is not None:
+                        fc_pred[t0:t1, idx_t] = lay[9].float().view(t1 - t0, bw, len(b.HORIZONS)).cpu()
                     rec = rec.float()
                     if kv is not None:
                         kv = kv.float()
+            if refresh_forecasts and fc_pred is not None and "acquired" in d and d["globals"].shape[-1] >= _FC_ALL_SLICE.stop:
+                fc_clean = fc_pred.clamp(-2.0, 80.0)
+                new_fc = torch.zeros_like(fc_clean)
+                if t_len > 1:
+                    new_fc[1:] = fc_clean[:-1]
+                acq = d["acquired"].float().unsqueeze(-1)
+                err = (1.0 - patience) * acq + patience * fc_clean - new_fc
+                new_surp = torch.zeros_like(fc_clean)
+                if t_len > 2:
+                    new_surp[2:] = (b.SURPRISE * err[1:-1]).clamp(-2.0, 2.0)
+                g_new = d["globals"].clone()
+                g_new[..., _FC_SLICE] = new_fc.half()
+                g_new[..., _SURP_SLICE] = new_surp.half()
+                d["globals"] = g_new
             d["v_ref"] = v_pred
             raw_adv = d["returns"] - v_pred
             d["adv"] = raw_adv
@@ -715,7 +743,7 @@ def awr_loss(
     fc_input_dropout: float = 0.5,
 ) -> tuple[torch.Tensor, dict[str, float]]:
     """Compute unified v21 AWR loss (+ optional frozen teacher KL distillation) across all Overmind heads."""
-    views_clean = reconstruct_views(batch["near"], batch["globals"])
+    views_clean = reconstruct_views(batch["near"], batch.get("globals_teacher", batch["globals"]))
     t_len, b_sz = views_clean.shape[:2]
     n_reg = views_clean.shape[-1]
     n_tok = 1 + n_reg * n_reg
@@ -732,7 +760,7 @@ def awr_loss(
         glob_s[..., _FC_ALL_SLICE] = glob_s[..., _FC_ALL_SLICE].masked_fill(drop, 0.0)
         views = reconstruct_views(batch["near"], glob_s)
     else:
-        views = views_clean
+        views = reconstruct_views(batch["near"], batch["globals"])
 
     recall0 = torch.zeros((b_sz, n_tok, overmind.recall.hidden_size), device=device)
 
@@ -880,6 +908,8 @@ def train_xxl_awr(
     teacher_ckpt: Path | None = None,
     kl_weight: float = 0.0,
     policy_scale: float = 1.0,
+    refresh_forecasts: bool = False,
+    fc_input_dropout: float = 0.5,
     phase1_steps: int = 240,
     phase2_steps: int = 960,
     grad_accum: int = 2,
@@ -989,7 +1019,8 @@ def train_xxl_awr(
             for _ in range(grad_accum):
                 batch = archive.sample_batch(batch_size, rng, dev)
                 loss, m = awr_loss(om, batch, use_awr=False, policy_scale=0.35 * policy_scale,
-                                   teacher_overmind=teacher_om, kl_weight=kl_weight)
+                                   teacher_overmind=teacher_om, kl_weight=kl_weight,
+                                   fc_input_dropout=fc_input_dropout)
                 (loss / grad_accum).backward()
                 for k in acc:
                     acc[k] += m[k] / grad_accum
@@ -1012,7 +1043,8 @@ def train_xxl_awr(
 
     if policy_scale > 0.0:
         print("\n=== Computing Unbiased 5-Year Episodic Advantages A_t = (G_5yr - V_ref) / std ===", flush=True)
-        cal = archive.calibrate_advantages(om, dev, chunk_len=chunk_len, beta=beta, max_weight=max_weight)
+        cal = archive.calibrate_advantages(om, dev, chunk_len=chunk_len, beta=beta, max_weight=max_weight,
+                                           refresh_forecasts=refresh_forecasts)
         print(f"  Global adv_mean={cal['adv_mean'] * 100:+.2f}, adv_std={cal['adv_std'] * 100:.2f}, Z={cal['global_w_mean']:.3f}", flush=True)
         for sname, sinfo in cal["shards"].items():
             print(f"    {sname:32s} ({sinfo['map_size']:3d}): G={sinfo['mean_G']:5.1f} V={sinfo['mean_V']:5.1f} "
@@ -1029,7 +1061,8 @@ def train_xxl_awr(
             batch = archive.sample_batch(batch_size, rng, dev)
             loss, m = awr_loss(om, batch, beta=beta, max_weight=max_weight,
                                global_w_mean=archive.global_w_mean, use_awr=(policy_scale > 0.0),
-                               policy_scale=policy_scale, teacher_overmind=teacher_om, kl_weight=kl_weight)
+                               policy_scale=policy_scale, teacher_overmind=teacher_om, kl_weight=kl_weight,
+                               fc_input_dropout=fc_input_dropout)
             (loss / grad_accum).backward()
             for k in acc:
                 acc[k] += m[k] / grad_accum
@@ -1040,7 +1073,8 @@ def train_xxl_awr(
             stabilize_gru()
         if policy_scale > 0.0 and recalibrate_mid and phase2_steps >= 200 and step == phase2_steps // 2:
             print("  [Mid-Phase-2 Advantage Recalibration]", flush=True)
-            cal = archive.calibrate_advantages(om, dev, chunk_len=chunk_len, beta=beta, max_weight=max_weight)
+            cal = archive.calibrate_advantages(om, dev, chunk_len=chunk_len, beta=beta, max_weight=max_weight,
+                                               refresh_forecasts=refresh_forecasts)
             om.train()
         if step % log_every == 0 or step == phase2_steps:
             denom = log_every if step % log_every == 0 else (step % log_every)
