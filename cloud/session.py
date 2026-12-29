@@ -89,10 +89,11 @@ def train(args, size, shards) -> Path:
     steps = max(4, math.ceil(args.epochs * live / (accum * batch * chunk)))
     warm = max(1, steps // 8)
     print(f"  {size}: {live:,} thoughts from living hives, {steps:,} steps for {args.epochs} passes", flush=True)
-    # XL continues from the teacher. XXL can't, so it starts fresh and is also pulled towards the teacher.
-    start = dict(resume_from=args.checkpoint) if size == "xl" else dict(teacher_ckpt=args.checkpoint, kl_weight=0.2)
+    # XL continues from the recorder's brain. XXL starts with a fresh Overmind and no teacher, so that it can find
+    # its own strategies. It only takes over the drone and Cerebrate nets, which this training doesn't touch.
+    start = dict(donor_ckpt=None, resume_from=args.checkpoint) if size == "xl" else dict(donor_ckpt=args.checkpoint)
     offline.train_xxl_awr(
-        shards, None if size == "xl" else args.checkpoint, out, size=size, **start,
+        shards, out_path=out, size=size, **start,
         phase1_steps=warm, phase2_steps=steps - warm, grad_accum=accum, batch_size=batch, chunk_len=chunk, lr=args.lr,
         kit_weight=12.0, kit_weight_end=3.0, kit_lr_mult=5.0, freeze_kit_std=True, seed=2402,
         final_calibration=False, state_path=args.out / f"{size}.state.pt", save_every=args.save_every)
@@ -139,7 +140,7 @@ def main():
     p.add_argument("--checkpoint", type=Path, required=True)
     p.add_argument("--out", type=Path, required=True, help="small results: checkpoints, training state and reports")
     p.add_argument("--shards", type=Path, required=True, help="recorded islands, about 12 MB each")
-    p.add_argument("--islands", type=int, default=1280)
+    p.add_argument("--islands", type=int, default=2560)
     p.add_argument("--thoughts", type=int, default=2500)
     p.add_argument("--epochs", type=float, default=2.5)
     p.add_argument("--batch-size", type=int, default=4)
