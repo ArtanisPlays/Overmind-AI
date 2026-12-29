@@ -22,8 +22,8 @@ def main():
     parser.add_argument("--brain", type=Path)
     parser.add_argument("--size", choices=("standard", "large", "xl", "xxl"),
                         help="Overmind size (inferred from --brain, otherwise standard)")
-    parser.add_argument("--map-size", type=int, default=256, choices=(64, 96, 128, 160, 192, 256),
-                        help="Curriculum island size in tiles (64..256, multiple of 16)")
+    parser.add_argument("--map-size", type=int, default=None, choices=(64, 96, 128, 160, 192, 256),
+                        help="Curriculum island size in tiles (64..256, multiple of 16; inferred from save on resume)")
     parser.add_argument("--episode-ticks", type=int, default=20000,
                         help="Episode length in ticks (default 20,000 = 5 years; 0 disables auto-reset)")
     parser.add_argument("--headless", type=int, metavar="TICKS")
@@ -31,10 +31,12 @@ def main():
     args = parser.parse_args()
 
     print("Waking the hive (the first start after a rules change compiles for up to a minute)...", flush=True)
-    from overmind.brain import LOADABLE_VERSIONS, SAVE_VERSION, Hive, save_size, save_version
+    from overmind.brain import DREAMS, LOADABLE_VERSIONS, SAVE_VERSION, Hive, read_save_info, save_size, save_version
 
     size = args.size or "standard"
     if args.brain:
+        if not args.brain.exists():
+            parser.error(f"--brain checkpoint does not exist: {args.brain}")
         try:
             size = save_size(args.brain)
         except (OSError, ValueError) as exc:
@@ -44,11 +46,28 @@ def main():
     save_dir = SAVES if size == "standard" else SAVES / size
     latest = save_dir / "latest.pt"
     seed = args.seed if args.seed is not None else int(time.time()) % 100_000
-    hive = Hive(seed, size=size, map_size=args.map_size, episode_ticks=args.episode_ticks)
-    params = sum(p.numel() for p in hive.brain.overmind.parameters())
-    print(f"Overmind {size} ({params:,} parameters) · saves in {save_dir}")
+
+    # Inspect existing save metadata before constructing Hive so resume never silently starts fresh.
     version = save_version(latest) if latest.exists() else None
     outdated = version is not None and version not in LOADABLE_VERSIONS
+    will_resume = latest.exists() and not args.new and not outdated
+    map_size = args.map_size if args.map_size is not None else 256
+    dreams = DREAMS
+    if will_resume:
+        info = read_save_info(latest)
+        if not info["has_worlds"]:
+            parser.error(f"{latest} is a weights-only snapshot and cannot be resumed as a world; pass --new --brain {latest}")
+        if args.map_size is not None and args.map_size != info["map_size"]:
+            parser.error(
+                f"Cannot resume {latest} (map_size={info['map_size']}) with --map-size {args.map_size}. "
+                f"Pass --new to start a fresh {args.map_size}x{args.map_size} world."
+            )
+        map_size = info["map_size"]
+        dreams = max(0, info["n_worlds"] - 1)
+
+    hive = Hive(seed, size=size, dreams=dreams, map_size=map_size, episode_ticks=args.episode_ticks)
+    params = sum(p.numel() for p in hive.brain.overmind.parameters())
+    print(f"Overmind {size} ({params:,} parameters, map={map_size}x{map_size}, worlds={len(hive.worlds)}) · saves in {save_dir}")
     if latest.exists() and (args.new or outdated):
         name = {1: "splitting_hive", SAVE_VERSION: "world"}.get(version, f"hive_v{version}")
         backup = save_dir / f"{name}_{time.strftime('%Y%m%d_%H%M%S')}.pt"
@@ -61,20 +80,20 @@ def main():
         tag = {1: "v1-splitting-hive", 4: "v2-smart-drones", 5: "3af6854", 6: "9309554", 7: "1afb1ff", 8: "bcbc18f", 9: "e24d7d5", 10: "e536716", 11: "6364854", 12: "9322f74"}.get(version)
         if tag and outdated:
             print(f"To revisit it: git checkout {tag}, then rename the file back to latest.pt")
-    elif latest.exists():
-        hive.load(latest)
+    elif will_resume:
+        restore_mode = hive.load(latest, weights_only=False, strict_resume=True)
         if version < SAVE_VERSION:
             backup = save_dir / f"before_v{SAVE_VERSION}.pt"
             if not backup.exists():
                 shutil.copy2(latest, backup)
             print(f"Upgraded v{version} -> v{SAVE_VERSION} in memory. Original save kept as {backup.name}")
-        print("Continuing the saved world")
+        print(f"Continuing the saved world (restore={restore_mode}, tick={int(hive.world.clock[0]):,})")
     if args.watch:
         hive.set_learning(False)
-        print("Watch mode: learning paused (~4x faster inference)")
+        print("Watch mode: learning paused (~4x faster inference; saves on exit)")
     if args.brain:
-        hive.load(args.brain)
-        print(f"Loaded brain from {args.brain}")
+        restore_mode = hive.load(args.brain, weights_only=True)
+        print(f"Loaded brain weights from {args.brain} (restore={restore_mode})")
 
     if args.headless:
         start = time.perf_counter()

@@ -1135,6 +1135,7 @@ class Hive:
         self.n_fine = self.map_size // CEREBRATE_CELL
         self.n_tokens = 1 + self.n_regions * self.n_regions
         self.episode_ticks = int(episode_ticks)
+        self.lifetime_ticks = 0
         self._has_dreams = islands is None and dreams > 0
         _, recall_size = SIZES[size]
         self.device = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
@@ -1342,9 +1343,12 @@ class Hive:
 
     @property
     def dread(self):
-        """How far below today it expects the coming season to be. 0 is calm, 1 is doom."""
-        cur = max(1.0, swarm_biomass(self.world) * CROWD)
-        return float(np.clip(1 - self.outlook[0] / cur, 0, 1))
+        """Danger gauge [0, 1] comparing expected 1-season remaining intake against healthy seasonal intake."""
+        if self.world.clock[w.STRICT_EPISODE] != 0 and self.world.clock[w.DEFEATED] != 0:
+            return 1.0
+        # Healthy baseline scales gently with current stock (min 25 biomass/season).
+        baseline = max(25.0, swarm_biomass(self.world) * CROWD)
+        return float(np.clip(1.0 - self.outlook[0] / baseline, 0.0, 1.0))
 
     # --- living ------------------------------------------------------------
 
@@ -1526,14 +1530,30 @@ class Hive:
                 self._thought_graph = _ThoughtGraph(view.device)
                 self._graph_key = key
             try:
-                return self._thought_graph.run(model, view, recall, kv)
+                raw, laying, new_recall, new_kv = self._thought_graph.run(model, view, recall, kv)
+                # Graph replay does not execute Python side effects on model._last_kv_valid;
+                # construct the exact all-valid mask directly for the fixed-shape graph path.
+                new_kv_valid = (
+                    torch.ones((len(view), new_kv.shape[4]), device=view.device, dtype=torch.bool)
+                    if new_kv is not None else None
+                )
+                return raw, laying, new_recall, new_kv, new_kv_valid
             except RuntimeError as exc:
                 if self._thought_graph.warmups:
                     raise
                 self._thought_graph = None
                 self._use_graph = False
                 warnings.warn(f"CUDA graph unavailable, continuing with eager thoughts: {exc}", RuntimeWarning)
-        return model(view[None], recall, kv_cache=kv, kv_valid=kv_valid, return_kv=True)
+        raw, laying, new_recall, new_kv = model(view[None], recall, kv_cache=kv, kv_valid=kv_valid, return_kv=True)
+        if new_kv is not None:
+            new_kv_valid = model._last_kv_valid
+            if new_kv_valid is None:
+                new_kv_valid = torch.ones((len(view), new_kv.shape[4]), device=view.device, dtype=torch.bool)
+            else:
+                new_kv_valid = new_kv_valid.detach().clone()
+        else:
+            new_kv_valid = None
+        return raw, laying, new_recall, new_kv, new_kv_valid
 
     def _think(self, maps):
         n = maps.shape[0]
@@ -1574,18 +1594,20 @@ class Hive:
             kv_valid_in = kv_valid_in[:n] if kv_valid_in.shape[0] > n else None
         use_bf16 = torch.get_float32_matmul_precision() != "highest"
         with torch.autocast(self.device.type, torch.bfloat16, enabled=use_bf16):
-            raw, laying, recall, new_kv = self._forward_thought(v, before, kv_in, kv_valid_in)
+            raw, laying, recall, new_kv, new_kv_valid = self._forward_thought(v, before, kv_in, kv_valid_in)
             if use_cerebrates:
                 c_raw = self.brain.cerebrate(fv, aura, raw)
             else:
                 c_raw = torch.zeros_like(self.c_raw[:n])
         self.raw[:n], self.recall[:n], self.c_raw[:n] = raw.float(), recall.float(), c_raw.float()
         if new_kv is not None:
+            if new_kv_valid is None or tuple(new_kv_valid.shape) != (n, new_kv.shape[4]):
+                raise RuntimeError(
+                    f"Temporal KV validity shape mismatch: expected ({n}, {new_kv.shape[4]}), "
+                    f"got {None if new_kv_valid is None else tuple(new_kv_valid.shape)}"
+                )
             self.temporal_kv = new_kv.float().detach()
-            if self.brain.overmind._last_kv_valid is not None:
-                self.temporal_kv_valid = self.brain.overmind._last_kv_valid.detach().clone()
-            else:
-                self.temporal_kv_valid = torch.ones((n, new_kv.shape[4]), device=self.device, dtype=torch.bool)
+            self.temporal_kv_valid = new_kv_valid.detach().clone()
         laying = tuple(t.float() for t in laying)
         self.last_hive_value[:n] = laying[2]
         self.last_reg_value[:n] = laying[8]
@@ -1673,6 +1695,9 @@ class Hive:
         if not self.learning:
             self._sync_cpu_inference(n)
             for wi, s in enumerate(worlds):
+                if s.clock[w.STRICT_EPISODE] != 0 and s.clock[w.DEFEATED] != 0:
+                    continue
+                self._before_drone_act_world(wi)
                 self.crowd[wi] += _drone_act_cpu(
                     wi, s.u_alive, s.u_y, s.u_x, self.stats,
                     self._cpu_macro_hwc, self._cpu_cereb_hwc, self._cpu_has_cereb,
@@ -1760,6 +1785,7 @@ class Hive:
                 m.logp[t, idx], m.act_logp[t, idx], m.sig_logp[t, idx], m.value[t, idx] = logp, a_lp, s_lp, value
 
         self.crowd_ticks += 1
+        self.lifetime_ticks += 1
         self._step()
         if self.learning and len(self.worlds) > 1 and int(self.worlds[0].clock[w.TICK]) % 500 == 0:
             self._migrate_human_pools()
@@ -1801,6 +1827,10 @@ class Hive:
             while self.lesson_credit >= 1:
                 self.lesson_credit -= 1
                 self._learn_one()
+
+    def _before_drone_act_world(self, wi: int):
+        """Hook for deterministic per-island RNG seeding during evaluation."""
+        return None
 
     @staticmethod
     def _sample(logp):
@@ -1891,7 +1921,8 @@ class Hive:
         else:
             options = np.stack([w.lay_options(worlds[k], seen[k], REGION) for k in range(n)])
         now = np.array([s.clock[w.TICK] for s in worlds])
-        choosers = np.flatnonzero(options.any((1, 2, 3)))
+        live_world = np.array([not (s.clock[w.STRICT_EPISODE] != 0 and s.clock[w.DEFEATED] != 0) for s in worlds])
+        choosers = np.flatnonzero(options.any((1, 2, 3)) & live_world)
         for k in choosers:
             self.broods[k] = self.broods[k] % (w.LEDGER - 1) + 1
             worlds[k].ledger[self.broods[k]] = 0
@@ -2692,6 +2723,7 @@ class Hive:
                 "forecast": torch.from_numpy(self.forecast),
                 "surprise": torch.from_numpy(self.surprise),
                 "rounds": self.rounds,
+                "lifetime_ticks": int(self.lifetime_ticks),
                 "episodes_done": self.episodes_done,
                 "defeats": self.defeats,
                 "completed_gains": list(self.completed_gains),
@@ -2714,15 +2746,43 @@ class Hive:
 
     def save_brain(self, path):
         path.parent.mkdir(parents=True, exist_ok=True)
+        partial = path.with_suffix(".partial")
         torch.save({"version": SAVE_VERSION, "map_size": self.map_size,
-                    "brain": self.brain.state_dict(), "rounds": self.rounds}, path)
+                    "brain": self.brain.state_dict(), "rounds": self.rounds,
+                    "lifetime_ticks": int(self.lifetime_ticks)}, partial)
+        partial.replace(path)
 
-    def load(self, path, *, weights_only=False):
-        """Load a full save (same-run resume) or brain-only transfer onto a new/different map."""
+    def load(self, path, *, weights_only=False, strict_resume=False):
+        """Load a full save (same-run resume) or brain-only transfer onto a new/different map.
+
+        Returns the actual restore mode: "full" or "weights_only".
+        When strict_resume=True, raises ValueError instead of silently falling back to a fresh world.
+        """
         data = read_checkpoint(path, self.device)
         size = _brain_size(data["brain"])
         if size != self.size:
             raise ValueError(f"{path} requires a {size} hive, got {self.size}")
+        has_worlds = "worlds" in data
+        saved_map = int(data.get("map_size", w.SIZE))
+        saved_worlds = len(data["worlds"]) if has_worlds else 0
+        same_run = (
+            (not weights_only)
+            and has_worlds
+            and (saved_map == self.map_size)
+            and (saved_worlds == len(self.worlds))
+        )
+        if strict_resume and not same_run:
+            reasons = []
+            if weights_only:
+                reasons.append("weights_only=True")
+            if not has_worlds:
+                reasons.append("checkpoint contains weights only (no worlds)")
+            else:
+                if saved_map != self.map_size:
+                    reasons.append(f"map_size mismatch (saved {saved_map}, current {self.map_size})")
+                if saved_worlds != len(self.worlds):
+                    reasons.append(f"world count mismatch (saved {saved_worlds}, current {len(self.worlds)})")
+            raise ValueError(f"Cannot strictly resume {path}: " + "; ".join(reasons))
         self.brain.load_state_dict(data["brain"])
         self.rounds = data["rounds"]
         self._new_optimizers()
@@ -2735,22 +2795,17 @@ class Hive:
         self.recall = torch.zeros_like(self.recall)
         self.temporal_kv = None
         self.temporal_kv_valid = None
-        same_run = (
-            (not weights_only)
-            and ("worlds" in data)
-            and (int(data.get("map_size", w.SIZE)) == self.map_size)
-            and (len(data["worlds"]) == len(self.worlds))
-        )
         if same_run:
             n = len(self.worlds)
             version = data["version"]
             legacy = version < 16
             pre_v15 = version < 15
-            for optimizer, state in zip(self.optimizers, data["optimizers"]):
+            for opt_i, (optimizer, state) in enumerate(zip(self.optimizers, data["optimizers"])):
                 try:
                     optimizer.load_state_dict(state)
-                except ValueError:
-                    pass
+                except ValueError as exc:
+                    warnings.warn(f"Skipped incompatible optimizer[{opt_i}] state while loading {path}: {exc}",
+                                  RuntimeWarning)
             if pre_v15:
                 self.all_known[:n] = _migrate_known(data["known"][:n], version)
             else:
@@ -2793,7 +2848,11 @@ class Hive:
             self.completed_net_gains = [float(x) for x in data.get("completed_net_gains", [])]
             self.trainer_meta = dict(data.get("trainer_meta", {}))
             if "ep_limits" in data and len(data["ep_limits"]) == n:
-                self._ep_limits = [int(x) for x in data["ep_limits"]]
+                saved_ep = int(data.get("episode_ticks", self.episode_ticks))
+                if saved_ep == self.episode_ticks:
+                    self._ep_limits = [int(x) for x in data["ep_limits"]]
+                elif self.episode_ticks > 0:
+                    self._ep_limits = [self.episode_ticks] * n
             if "ep_warmup" in data and len(data["ep_warmup"]) == n:
                 self._ep_warmup = [bool(x) for x in data["ep_warmup"]]
             if "next_seed" in data:
@@ -2836,7 +2895,7 @@ class Hive:
                 s.bio_delta.fill(0.0)
                 s.bio_acquired.fill(0.0)
                 s.clock[w.STRICT_EPISODE] = 1 if self.episode_ticks > 0 else 0
-                if s.n_hp[0] <= 1.05 and s.clock[w.DEFEATED] == 0:
+                if version < 21 and s.n_hp[0] <= 1.05 and s.clock[w.DEFEATED] == 0:
                     s.n_hp[0] = w.CORE_HP
                 if legacy:
                     s.n_pull.fill(0.0)
@@ -2862,8 +2921,11 @@ class Hive:
                 self.last_losses[:n] = np.stack([s.losses for s in self.worlds[:n]])
             else:
                 self.last_losses[:n] = data["last_losses"][:n].cpu().numpy()
+            self.lifetime_ticks = int(data.get("lifetime_ticks", int(self.worlds[0].clock[w.TICK])))
+            restore_mode = "full"
         else:
             # Map transfer or brain-only snapshot load: keep fresh map state & fresh episode counters.
+            self.lifetime_ticks = 0
             self.episodes_done = 0
             self.defeats = 0
             self.completed_gains = []
@@ -2871,8 +2933,10 @@ class Hive:
             self.trainer_meta = {}
             self.ep_start_bio[:] = [swarm_biomass(s) for s in self.worlds]
             self.ep_start_acq[:] = [w.total_acquired(s) for s in self.worlds]
+            restore_mode = "weights_only"
         self.since_thought = THOUGHT_EVERY
         self.set_learning(self.learning)
+        return restore_mode
 
 
 def _migrate_known(old, version):
@@ -3068,6 +3132,24 @@ def _brain_size(weights):
         if (width, gates) == (hidden, 3 * memory):
             return name
     raise ValueError(f"Unknown Overmind dimensions {width} x {gates // 3}")
+
+
+def read_save_info(path) -> dict:
+    """Inspect checkpoint metadata without loading tensors onto CPU/GPU."""
+    data = torch.load(path, map_location="meta", weights_only=True)
+    version = int(data.get("version", 1))
+    has_worlds = "worlds" in data
+    info = {
+        "version": version,
+        "loadable": version in LOADABLE_VERSIONS,
+        "size": _brain_size(data["brain"]) if version in LOADABLE_VERSIONS and "brain" in data else None,
+        "map_size": int(data.get("map_size", w.SIZE)),
+        "has_worlds": has_worlds,
+        "n_worlds": len(data["worlds"]) if has_worlds else 0,
+        "episode_ticks": int(data.get("episode_ticks", EPISODE_TICKS)),
+        "rounds": int(data.get("rounds", 0)),
+    }
+    return info
 
 
 def save_size(path):

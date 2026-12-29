@@ -112,7 +112,7 @@ def test_variable_curriculum_sizes_zero_shot_transfer_and_centralized_credit(tmp
         w_fc0 = h64.brain.overmind.forecast_head.weight.detach().clone()
         w_drone0 = h64.brain.act.weight.detach().clone()
 
-        # Run past 1 episode boundary (80 ticks) and 2 rollouts (130 ticks) to trigger learning + episode reset.
+        # Run past 1 episode boundary (80 ticks) and 2 rollouts (130 ticks) to trigger critic learning + episode reset.
         for _ in range(136):
             h64.tick()
         while h64.lessons:
@@ -120,9 +120,17 @@ def test_variable_curriculum_sizes_zero_shot_transfer_and_centralized_credit(tmp
 
         assert h64.episodes_done >= 1
         assert h64.rounds >= 2
-        # Verify absorbed Seer, spatial critic, and drones all learned strictly from centralized credit.
+        # During critic warmup (rounds < CRITIC_WARMUP), critics learn while actors stay gated.
         assert not torch.equal(h64.brain.overmind.region_worth.weight, w_reg0)
         assert not torch.equal(h64.brain.overmind.forecast_head.weight, w_fc0)
+        assert torch.equal(h64.brain.act.weight, w_drone0)
+
+        # Once rounds reach HIVE_CRITIC_WARMUP, centralized COMA credit trains the drone actor too.
+        h64.rounds = b.HIVE_CRITIC_WARMUP
+        for _ in range(72):
+            h64.tick()
+        while h64.lessons:
+            h64._learn_one()
         assert not torch.equal(h64.brain.act.weight, w_drone0)
 
         ckpt = tmp_path / "brain_64.pt"
@@ -134,7 +142,8 @@ def test_variable_curriculum_sizes_zero_shot_transfer_and_centralized_credit(tmp
     for ms in (128, 256):
         h = b.Hive(23, dreams=0, size="standard", map_size=ms, device="cpu")
         try:
-            h.load(ckpt)
+            mode = h.load(ckpt, weights_only=True)
+            assert mode == "weights_only"
             h.set_learning(False)
             for _ in range(12):
                 h.tick()

@@ -37,8 +37,19 @@ def main():
     p.add_argument("--out-dir", type=Path, default=None)
     p.add_argument("--log-every", type=int, default=2000)
     p.add_argument("--save-every", type=int, default=10000)
+    p.add_argument("--eval-every", type=int, default=20000,
+                   help="Evaluate frozen checkpoint on held-out islands for best.pt selection (0 disables)")
+    p.add_argument("--eval-worlds", type=int, default=8, help="Number of held-out islands for frozen best.pt eval")
+    p.add_argument("--eval-ticks", type=int, default=None, help="Ticks per frozen eval (default: --episode-ticks)")
     p.add_argument("--no-stagger", action="store_true")
     args = p.parse_args()
+
+    if args.resume is not None and args.transfer is not None:
+        p.error("Cannot pass both --resume and --transfer; choose one explicitly.")
+    if args.resume is not None and not args.resume.exists():
+        p.error(f"--resume checkpoint does not exist: {args.resume}")
+    if args.transfer is not None and not args.transfer.exists():
+        p.error(f"--transfer checkpoint does not exist: {args.transfer}")
 
     out_dir = args.out_dir or (Path("saves") / f"v21_{args.size}_{args.map_size}")
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -56,14 +67,14 @@ def main():
         stagger_episodes=not args.no_stagger,
     )
     if args.transfer is not None:
-        hive.load(args.transfer, weights_only=True)
-        print(f"Transferred brain weights from {args.transfer} onto fresh {args.map_size}x{args.map_size} islands", flush=True)
-    elif args.resume is not None and args.resume.exists():
-        hive.load(args.resume, weights_only=False)
-        print(f"Resumed full state from {args.resume} (episodes={hive.episodes_done}, rounds={hive.rounds})", flush=True)
+        mode = hive.load(args.transfer, weights_only=True)
+        print(f"Transferred brain weights from {args.transfer} onto fresh {args.map_size}x{args.map_size} islands (restore={mode})", flush=True)
+    elif args.resume is not None:
+        mode = hive.load(args.resume, weights_only=False, strict_resume=True)
+        print(f"Resumed full state from {args.resume} (restore={mode}, episodes={hive.episodes_done}, rounds={hive.rounds})", flush=True)
     elif latest.exists():
-        hive.load(latest, weights_only=False)
-        print(f"Resumed existing checkpoint {latest} (episodes={hive.episodes_done}, rounds={hive.rounds})", flush=True)
+        mode = hive.load(latest, weights_only=False, strict_resume=True)
+        print(f"Resumed existing checkpoint {latest} (restore={mode}, episodes={hive.episodes_done}, rounds={hive.rounds})", flush=True)
 
     params = sum(param.numel() for param in hive.brain.overmind.parameters())
     start_step = int(hive.trainer_meta.get("step", 0))
@@ -152,17 +163,37 @@ def main():
             )
 
             hive.trainer_meta["step"] = step
-            if len(recent_acq) >= 16 and mean_ep_acq > best_mean_acq:
-                best_mean_acq = mean_ep_acq
-                hive.trainer_meta["best_mean_acq"] = best_mean_acq
-                hive.save(best_path)
 
         if local_step % args.save_every == 0 or local_step == args.ticks:
             hive.trainer_meta["step"] = step
             hive.trainer_meta["best_mean_acq"] = best_mean_acq
             hive.save(latest)
 
-    print(f"Done! Saved {latest} (best 32-ep mean 5yr acquired: {best_mean_acq:.1f})", flush=True)
+        if args.eval_every > 0 and (local_step % args.eval_every == 0 or local_step == args.ticks):
+            from evaluate import evaluate as eval_frozen
+            cand_path = out_dir / "_eval_candidate.pt"
+            hive.save_brain(cand_path)
+            eval_ticks = args.eval_ticks if args.eval_ticks is not None else (args.episode_ticks or b.EPISODE_TICKS)
+            eval_islands = list(range(95000, 95000 + args.eval_worlds))
+            ev = eval_frozen(cand_path, ticks=eval_ticks, islands=eval_islands, seed=7,
+                             device=hive.device, map_size=args.map_size, episode_ticks=args.episode_ticks)
+            cand_path.unlink(missing_ok=True)
+            ev_mean = float(ev["mean_acquired_biomass"])
+            ev_med = float(ev["median_acquired_biomass"])
+            ev_def = float(ev["defeat_rate"]) * 100.0
+            print(
+                f"  [Frozen Eval t={step:,}] held-out {args.eval_worlds}w x {eval_ticks:,}t: "
+                f"mean={ev_mean:.1f} med={ev_med:.1f} defeat={ev_def:.1f}%",
+                flush=True,
+            )
+            if ev_mean > best_mean_acq:
+                best_mean_acq = ev_mean
+                hive.trainer_meta["best_mean_acq"] = best_mean_acq
+                hive.trainer_meta["best_eval_step"] = step
+                hive.save(best_path)
+                print(f"  -> New best.pt promoted (held-out mean={ev_mean:.1f})", flush=True)
+
+    print(f"Done! Saved {latest} (best held-out mean acquired: {best_mean_acq:.1f})", flush=True)
 
 
 if __name__ == "__main__":

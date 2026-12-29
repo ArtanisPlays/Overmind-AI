@@ -4900,6 +4900,8 @@ def step_cached(s, cache, actions, signals, reward, done):
     s.events[0, 0] = 0
     reward[:] = 0
     done[:] = False
+    if s.clock[STRICT_EPISODE] != 0 and s.clock[DEFEATED] != 0:
+        return
 
     _sync_node_cache(
         s.n_alive, s.n_y, s.n_x,
@@ -4984,6 +4986,8 @@ def step(s, actions, signals, reward, done):
     s.events[0, 0] = 0
     reward[:] = 0
     done[:] = False
+    if s.clock[STRICT_EPISODE] != 0 and s.clock[DEFEATED] != 0:
+        return
     acted = s.u_alive.copy()
 
     for i in np.random.permutation(MAX_UNITS):

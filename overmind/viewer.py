@@ -99,6 +99,7 @@ class Viewer:
         self.comparison = {}
         self.strain = 0  # whose calls to show: 0 everyone's average, then one strain at a time
         self.unlocked = hive.world.clock.copy()
+        self._last_ep_tick = int(hive.world.clock[w.TICK])
         self.title = pygame.font.SysFont("segoeui", 17, bold=True)
         self.history = deque(maxlen=1500)
         self.speed, self.paused, self.tool, self.overlay = 1, False, 0, 0
@@ -155,9 +156,18 @@ class Viewer:
     def advance(self):
         self.hive.tick()
         s = self.hive.world
+        tick = int(s.clock[w.TICK])
+        if tick < self._last_ep_tick:
+            # A new episode replaced world 0: clear episode-local UI & chronicle state while keeping finished clips.
+            self.history.clear()
+            self.effects.clear()
+            self.watch = 0
+            self.last_action = ""
+            self.unlocked = s.clock.copy()
+            self.log.reset_episode(self.hive.episodes_done)
+        self._last_ep_tick = tick
         self.frame = Frame.capture(s)
         self.log.record(self.frame)
-        tick = self.frame.tick
         self.observe_events(self.frame.events)
         if self.watch:
             self.center(*self.location(self.watch))
@@ -172,8 +182,9 @@ class Viewer:
             if s.clock[k] and not self.unlocked[k]:
                 self.unlocked[k] = 1
                 self.say(news, 6)
-        if tick % SNAPSHOT_TICKS == 0:
-            self.hive.save_brain(self.save_dir / f"brain_{tick:09d}.pt")
+        life = int(self.hive.lifetime_ticks)
+        if life > 0 and life % SNAPSHOT_TICKS == 0:
+            self.hive.save_brain(self.save_dir / f"brain_{life:09d}.pt")
 
     def census(self):
         n = {name: len(ys) for name, (ys, _) in self.frame.bodies.items()}
@@ -1006,7 +1017,10 @@ class Viewer:
                   f"{np.count_nonzero(due & (s.u_kind == w.FIGHTER))}F{feral_tag}", (x, y), self.small, DIM)
         y += 18
         if hive.overmind_on:
-            line = f"Biomass   {hive.info['biomass']:.1f}   /   Expected {hive.info['hive_value']:.1f}"
+            acq = hive.info.get("acquired", float(s.total_acquired[0]))
+            stock = hive.info.get("biomass", 0.0)
+            rem = hive.info.get("hive_value", 0.0)
+            line = f"Acquired {acq:.1f}   Stock {stock:.1f}   Rem {rem:.1f}"
         else:
             line = "Overmind muted: laying workers at home by instinct"
         self.text(line, (x, y), self.small, DIM)
@@ -1037,7 +1051,7 @@ class Viewer:
         color = tuple(int(a + (b - a) * dread) for a, b in zip(HIVE, STALKER))
         pygame.draw.rect(self.screen, FAINT, (x + 72, y + 6, width - 72, 7), border_radius=3)
         pygame.draw.rect(self.screen, color, (x + 72, y + 6, int((width - 72) * dread), 7), border_radius=3)
-        self.text(f"Expects {season:.0f} bio/season  /  {year:.0f}/yr  /  {five_yr:.0f}/5yr", (x, y + 18), self.small, DIM)
+        self.text(f"Rem intake: {season:.0f}/season  /  {year:.0f}/yr  /  {five_yr:.0f}/5yr", (x, y + 18), self.small, DIM)
         return y + 43
 
     def draw_graph(self, rect):

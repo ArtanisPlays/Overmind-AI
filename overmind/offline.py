@@ -481,16 +481,26 @@ class ReplayArchive:
                  return_gamma: float | None = None, tail_window: int = 0, mmap: bool | None = None,
                  voice_top_frac: float = 0.15):
         self.shards = []
-        self.chunk_len = chunk_len
-        self.tail_guard = tail_guard
+        self.chunk_len = int(chunk_len)
+        self.tail_guard = int(tail_guard)
         self.voice_top_frac = float(voice_top_frac)
         self.global_w_mean = 1.0
         self.windows = []  # (shard_idx, world_idx, max_start, live_len)
+        if not shard_paths:
+            raise ValueError("ReplayArchive requires at least one shard path")
+        required_keys = (
+            "near", "globals", "raw_voice", "biomass",
+            "lay_active", "lay_kind", "lay_region", "lay_strain",
+            "lay_morph", "lay_trait_z", "lay_legal", "lay_may_wait",
+        )
         total_bytes = sum(Path(p).stat().st_size for p in shard_paths)
         use_mmap = (total_bytes > 6_000_000_000) if mmap is None else bool(mmap)
         total_thoughts = 0
         for si, path in enumerate(shard_paths):
-            d = torch.load(path, map_location="cpu", weights_only=False, mmap=use_mmap)
+            d = torch.load(path, map_location="cpu", weights_only=True, mmap=use_mmap)
+            missing = [k for k in required_keys if k not in d]
+            if missing:
+                raise ValueError(f"Shard {path} is missing required keys: {missing}")
             n_reg = int(d["near"].shape[-1])
             d["n_reg"] = n_reg
             src_delta_key = "bio_acquired" if "bio_acquired" in d else ("bio_delta" if "bio_delta" in d else None)
@@ -506,8 +516,13 @@ class ReplayArchive:
             if "horizon_targets" not in d:
                 d["horizon_targets"] = compute_horizon_targets(src_series)
             t_len, n_w = src_series.shape
-            usable = max(chunk_len, t_len - tail_guard)
-            max_start = max(0, usable - chunk_len)
+            usable = t_len - self.tail_guard
+            if usable < self.chunk_len:
+                raise ValueError(
+                    f"Shard {path} has only {usable} usable thoughts after tail_guard={self.tail_guard}, "
+                    f"which is shorter than chunk_len={self.chunk_len}"
+                )
+            max_start = usable - self.chunk_len
             d["name"] = path.stem
             d["globals_orig"] = d["globals"].clone()
             d["v_ref"] = torch.zeros_like(d["returns"])
@@ -623,9 +638,10 @@ class ReplayArchive:
                              refresh_forecasts: bool = False) -> dict:
         """Compute unbiased V_ref(t), normalized A_t, and global partition Z across all curriculum shards.
 
-        When refresh_forecasts=True, also replaces each shard's student globals[14:20]
-        with the current Overmind's own predicted forecast & surprise (preserving globals_orig
-        for any frozen teacher) so offline training sees the student's real closed-loop scale.
+        When refresh_forecasts=True, runs a fast one-pass forecast refresh over the recorded
+        archive inputs and replaces each shard's student globals[14:20] with shifted predicted
+        forecasts & surprises (preserving globals_orig for any frozen teacher) so offline training
+        aligns with the student's forecast scale.
         """
         was_train = overmind.training
         overmind.eval()
@@ -714,7 +730,12 @@ class ReplayArchive:
                     all_adv_late.append(raw_adv[:usable][m_late])
             ret_u = d["returns"][:usable][v_mask]
             vp_u = v_pred[:usable][v_mask]
-            corr = float(torch.corrcoef(torch.stack((ret_u, vp_u)))[0, 1].item()) if ret_u.numel() > 1 and ret_u.std() > 1e-6 else 0.0
+            if ret_u.numel() > 1 and float(ret_u.std(correction=0).item()) > 1e-6 and float(vp_u.std(correction=0).item()) > 1e-6:
+                corr = float(torch.corrcoef(torch.stack((ret_u, vp_u)))[0, 1].item())
+                if not math.isfinite(corr):
+                    corr = 0.0
+            else:
+                corr = 0.0
             per_shard[d["name"]] = {
                 "map_size": n_reg * b.REGION,
                 "valid_frac": round(float(v_mask.float().mean().item()), 3),
@@ -725,13 +746,20 @@ class ReplayArchive:
             }
         cat_adv = torch.cat(all_adv)
         mean_a = float(cat_adv.mean().item())
-        std_a = max(float(cat_adv.std().item()), 1e-4)
-        use_phase_norm = bool(all_adv_open and all_adv_late)
-        if use_phase_norm:
+        std_a = float(cat_adv.std(correction=0).item()) if cat_adv.numel() > 1 else 0.0
+        if not math.isfinite(std_a) or std_a < 1e-4:
+            std_a = 1e-4
+        use_phase_norm = False
+        if all_adv_open and all_adv_late:
             cat_o = torch.cat(all_adv_open)
             cat_l = torch.cat(all_adv_late)
-            mean_o, std_o = float(cat_o.mean().item()), max(float(cat_o.std().item()), 1e-4)
-            mean_l, std_l = float(cat_l.mean().item()), max(float(cat_l.std().item()), 1e-4)
+            if cat_o.numel() >= 2 and cat_l.numel() >= 2:
+                mean_o, std_o = float(cat_o.mean().item()), float(cat_o.std(correction=0).item())
+                mean_l, std_l = float(cat_l.mean().item()), float(cat_l.std(correction=0).item())
+                if (math.isfinite(mean_o) and math.isfinite(mean_l)
+                        and math.isfinite(std_o) and math.isfinite(std_l)
+                        and std_o >= 1e-4 and std_l >= 1e-4):
+                    use_phase_norm = True
         all_w = []
         for d in self.shards:
             if use_phase_norm and "cer" in d:
@@ -739,6 +767,8 @@ class ReplayArchive:
                 d["adv"] = torch.where(is_late, (d["adv"] - mean_l) / std_l, (d["adv"] - mean_o) / std_o)
             else:
                 d["adv"] = (d["adv"] - mean_a) / std_a
+            if not bool(torch.isfinite(d["adv"]).all()):
+                raise RuntimeError(f"Non-finite advantages detected in shard {d['name']}")
             usable = max(1, d["biomass"].shape[0] - self.tail_guard)
             v_mask = d["valid_ep"][:usable] if "valid_ep" in d else torch.ones((usable, d["biomass"].shape[1]), dtype=torch.bool)
             if not bool(v_mask.any()):
@@ -749,7 +779,10 @@ class ReplayArchive:
             per_shard[d["name"]]["norm_adv"] = round(float(adv_n.mean().item()), 3)
             per_shard[d["name"]]["pos_frac"] = round(float((adv_n > 0).float().mean().item()), 3)
             per_shard[d["name"]]["raw_w"] = float(w_u.mean().item())
-        self.global_w_mean = max(float(torch.cat(all_w).mean().item()), 1e-4)
+        w_mean = float(torch.cat(all_w).mean().item())
+        if not math.isfinite(w_mean) or w_mean <= 0.0:
+            raise RuntimeError(f"Non-finite global_w_mean in calibrate_advantages: {w_mean}")
+        self.global_w_mean = max(w_mean, 1e-4)
         for d in self.shards:
             per_shard[d["name"]]["mean_w"] = round(per_shard[d["name"]].pop("raw_w") / self.global_w_mean, 3)
         if was_train:
@@ -865,6 +898,12 @@ def awr_loss(
     active = (batch["lay_active"].flatten() & valid).nonzero().flatten()
     lay_loss = torch.zeros((), device=device)
     kl_loss = torch.zeros((), device=device)
+    # Voice KL lives outside the active egg-laying branch so all-inactive batches still distill voice.
+    # During elite-filtered AWR (use_awr=True and policy_scale>0), skip quiet-teacher voice KL so
+    # top-K% elite voice learning can wake up raw_voice freely without being dragged back to zero.
+    if t_raw is not None and kl_weight > 0.0 and (policy_scale == 0.0 or not use_awr):
+        kl_v = (F.smooth_l1_loss(raw, t_raw, reduction="none", beta=0.5).mean(dim=(1, 2, 3)) * valid).sum() / n_valid
+        kl_loss = kl_loss + 0.5 * kl_v
     if len(active):
         lay_act = (*[t.float()[active] for t in laying[:5]], laying[5].float(),
                    laying[6].float()[active], laying[7].float()[active])
@@ -928,8 +967,7 @@ def awr_loss(
             t_mu = t_act[4][rows, region, t_slot]
             kl_trait = (F.mse_loss(mu, t_mu, reduction="none").sum(-1) * hatches).sum() / hatches.sum().clamp_min(1.0)
             kl_tstd = F.mse_loss(lay_act[5], t_act[5])
-            kl_v = (F.smooth_l1_loss(raw, t_raw, reduction="none", beta=0.5).mean(dim=(1, 2, 3)) * valid).sum() / n_valid
-            kl_loss = kl_what + 0.5 * kl_where + 0.25 * kl_strain + 0.25 * kl_morph + 0.25 * kl_trait + 0.25 * kl_tstd + 0.5 * kl_v
+            kl_loss = kl_loss + kl_what + 0.5 * kl_where + 0.25 * kl_strain + 0.25 * kl_morph + 0.25 * kl_trait + 0.25 * kl_tstd
 
     critic_total = value_weight * val_loss + reg_value_weight * reg_loss + forecast_weight * fc_loss
     total = critic_total + policy_scale * (voice_weight * voice_loss + lay_loss) + kl_weight * kl_loss
@@ -1003,6 +1041,11 @@ def train_xxl_awr(
         print(f"Initialized {size.upper()} Overmind + copied {copied} Drone/Cerebrate tensors from {donor_ckpt.name}.",
               flush=True)
     else:
+        import warnings
+        warnings.warn(
+            "train_xxl_awr called without resume_from or donor_ckpt: Drone and Cerebrate weights remain randomly initialized!",
+            RuntimeWarning,
+        )
         print(f"Initialized completely fresh {size.upper()} Brain from scratch.", flush=True)
 
     om = brain.overmind
@@ -1064,6 +1107,8 @@ def train_xxl_awr(
                 loss, m = awr_loss(om, batch, use_awr=False, policy_scale=0.35 * policy_scale,
                                    teacher_overmind=teacher_om, kl_weight=kl_weight,
                                    fc_input_dropout=fc_input_dropout)
+                if not bool(torch.isfinite(loss)):
+                    raise RuntimeError(f"Non-finite loss in Phase 1 step {step}: {m}")
                 (loss / grad_accum).backward()
                 for k in acc:
                     acc[k] += m[k] / grad_accum
@@ -1113,6 +1158,8 @@ def train_xxl_awr(
                                global_w_mean=archive.global_w_mean, use_awr=(policy_scale > 0.0),
                                policy_scale=policy_scale, teacher_overmind=teacher_om, kl_weight=kl_weight,
                                fc_input_dropout=fc_input_dropout)
+            if not bool(torch.isfinite(loss)):
+                raise RuntimeError(f"Non-finite loss in Phase 2 step {step}: {m}")
             (loss / grad_accum).backward()
             for k in acc:
                 acc[k] += m[k] / grad_accum
@@ -1139,6 +1186,9 @@ def train_xxl_awr(
                   flush=True)
             acc = {k: 0.0 for k in acc}
 
+    for pname, p in om.named_parameters():
+        if not bool(torch.isfinite(p).all()):
+            raise RuntimeError(f"Non-finite parameter before saving checkpoint: {pname}")
     final_cal = archive.calibrate_advantages(om, dev, chunk_len=chunk_len, beta=beta, max_weight=max_weight) if policy_scale > 0.0 else {}
     out_path.parent.mkdir(parents=True, exist_ok=True)
     partial = out_path.with_suffix(".partial")
@@ -1149,7 +1199,18 @@ def train_xxl_awr(
         "rounds": rounds_base,
         "awr_meta": {
             "size": size,
+            "resume_from": str(resume_from) if resume_from is not None else None,
             "donor": str(donor_ckpt) if donor_ckpt is not None else None,
+            "teacher_ckpt": str(teacher_ckpt) if teacher_ckpt is not None else None,
+            "kl_weight": float(kl_weight),
+            "policy_scale": float(policy_scale),
+            "refresh_forecasts": bool(refresh_forecasts),
+            "fc_input_dropout": float(fc_input_dropout),
+            "voice_top_frac": float(voice_top_frac),
+            "chunk_len": int(chunk_len),
+            "batch_size": batch_size,
+            "lr": float(lr),
+            "seed": int(seed),
             "shards": [str(p) for p in shard_paths],
             "phase1_steps": phase1_steps,
             "phase2_steps": phase2_steps,

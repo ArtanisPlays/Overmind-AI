@@ -30,16 +30,32 @@ def _count_exposure(alive, kind, strain, brood, owner, squad_ticks, designed_tic
     return feral
 
 
-def _step_island(seed, world, cache, actions, signals, reward, done):
+def _island_rng_seed(run_seed: int, island_id: int, tick: int, stage: int) -> int:
+    """Deterministic per-(run_seed, island, tick, stage) 32-bit seed independent of batch order."""
+    x = (int(run_seed) * 0x9E3779B1 + int(island_id) * 1000003 + int(tick) * 2654435761 + int(stage) * 1597334677) & 0xFFFFFFFF
+    x ^= (x >> 16)
+    x = (x * 0x7FEB352D) & 0xFFFFFFFF
+    x ^= (x >> 15)
+    return int(x)
+
+
+def _step_island(run_seed, island_id, world, cache, actions, signals, reward, done):
     # Numba's RNG is thread-local. Give each island its own stream independent
     # of which thread happens to run it and how much randomness its peers use.
-    w.seed_rng((seed * 1000003 + int(world.clock[w.TICK])) % 2**32)
+    if world.clock[w.STRICT_EPISODE] != 0 and world.clock[w.DEFEATED] != 0:
+        reward[:] = 0
+        done[:] = False
+        return
+    w.seed_rng(_island_rng_seed(run_seed, island_id, int(world.clock[w.TICK]), 1))
     w.step_cached(world, cache, actions, signals, reward, done)
 
 
 class Trial(Hive):
-    def __init__(self, path, islands, seed, device=None, map_size=None, episode_ticks=EPISODE_TICKS):
+    def __init__(self, path, islands, seed, device=None, map_size=None, episode_ticks=EPISODE_TICKS,
+                 *, overmind_on=True):
         self.islands = tuple(islands)
+        self._eval_seed = int(seed)
+        self._lay_sample_stage = 0
         data = read_checkpoint(path, "cpu")
         if map_size is None:
             map_size = int(data.get("map_size", w.SIZE))
@@ -47,15 +63,40 @@ class Trial(Hive):
                          map_size=map_size, episode_ticks=episode_ticks)
         self.brain.load_state_dict(data["brain"])
         self.set_learning(False)
+        self.overmind_on = bool(overmind_on)
         self.genomes = [[], []]
         self.squad_ticks = np.zeros((len(self.worlds), 2 * w.STRAINS), np.int64)
         self.designed_ticks = np.zeros_like(self.squad_ticks)
         self.feral_ticks = np.zeros(len(self.worlds), np.int64)
         self.egg_spend = np.zeros(len(self.islands))
         self.below_cost = np.zeros(len(self.islands))
-        self.thought_count = 0
+        self.thought_counts = np.zeros(len(self.islands), np.int64)
+        self.defeat_tick = [None] * len(self.islands)
         torch.manual_seed(seed)  # model initialization consumes different amounts per size
         w.seed_rng(seed)
+
+    def _is_defeated(self, k: int) -> bool:
+        s = self.worlds[k]
+        return bool(s.clock[w.STRICT_EPISODE] != 0 and s.clock[w.DEFEATED] != 0)
+
+    def _before_drone_act_world(self, wi: int):
+        w.seed_rng(_island_rng_seed(self._eval_seed, self.islands[wi], int(self.worlds[wi].clock[w.TICK]), 2))
+
+    def _sample(self, logp):
+        """Per-island deterministic Gumbel-max sampling independent of island order or batch size."""
+        stage = 10 + self._lay_sample_stage
+        self._lay_sample_stage += 1
+        n = logp.shape[0]
+        if n == len(self.islands):
+            gumbels = []
+            for k in range(n):
+                g = torch.Generator(device="cpu")
+                g.manual_seed(_island_rng_seed(self._eval_seed, self.islands[k], int(self.worlds[k].clock[w.TICK]), stage))
+                u = torch.empty(logp.shape[1:], dtype=torch.float32, device="cpu").uniform_(1e-6, 1.0 - 1e-6, generator=g)
+                gumbels.append(-(-u.log()).log())
+            noise = torch.stack(gumbels, dim=0).to(device=logp.device, dtype=logp.dtype)
+            return (logp + noise).argmax(-1)
+        return super()._sample(logp)
 
     def reveal_at_start(self):
         """Diagnostic control: initialize map memory once, then use normal visibility."""
@@ -70,23 +111,35 @@ class Trial(Hive):
 
     def _step(self):
         for k, s in enumerate(self.worlds):
+            if self._is_defeated(k):
+                continue
             self.feral_ticks[k] += _count_exposure(
                 s.u_alive, s.u_kind, s.u_strain, s.u_brood, s.u_owner, self.squad_ticks[k], self.designed_ticks[k])
-        list(self.pool.map(_step_island, self.islands, self.worlds, self.caches, self.all_actions,
+        run_seeds = [self._eval_seed] * len(self.islands)
+        list(self.pool.map(_step_island, run_seeds, self.islands, self.worlds, self.caches, self.all_actions,
                            self.all_signals, self.reward, self.done))
+        for k, s in enumerate(self.worlds):
+            if self.defeat_tick[k] is None and self._is_defeated(k):
+                self.defeat_tick[k] = int(s.clock[w.TICK])
 
     def _lay(self, laying, seen):
+        self._lay_sample_stage = 0
         # lay_options_for checks the Overmind's actual designed genome costs per region.
+        live = np.array([not self._is_defeated(k) for k in range(len(self.worlds))], dtype=bool)
         if self.overmind_on:
             costs = self._designed_costs(laying[4])
-            self.below_cost += [s.store[0] < float(costs[k, w.WORKER].min()) for k, s in enumerate(self.worlds)]
+            below = np.array([s.store[0] < float(costs[k, w.WORKER].min()) for k, s in enumerate(self.worlds)])
         else:
             minimum = w.trait_egg_cost(w.WORKER, *([w.DEFAULT_TRAIT] * w.N_TRAITS))
-            self.below_cost += [s.store[0] < minimum for s in self.worlds]
-        self.thought_count += 1
+            below = np.array([s.store[0] < minimum for s in self.worlds])
+        self.below_cost += below & live
+        self.thought_counts += live.astype(np.int64)
         super()._lay(laying, seen)
 
     def _place(self, k, kind, ry, rx, seen, strain=0, traits=None):
+        if self._is_defeated(k):
+            return 0
+        w.seed_rng(_island_rng_seed(self._eval_seed, self.islands[k], int(self.worlds[k].clock[w.TICK]), 3))
         # Count the designs of eggs actually purchased, including partial clutches.
         counters = self.worlds[k].counters
         before = counters[w.LAID_WORKERS + kind]
@@ -98,17 +151,24 @@ class Trial(Hive):
         return laid
 
 
-def evaluate(path, ticks=w.YEAR, islands=ISLANDS, seed=7, device=None, *,
-             reveal=False, map_size=None, episode_ticks=EPISODE_TICKS):
-    trial = Trial(path, islands, seed, device, map_size=map_size, episode_ticks=episode_ticks)
+def evaluate(path, ticks=EPISODE_TICKS, islands=ISLANDS, seed=7, device=None, *,
+             reveal=False, map_size=None, episode_ticks=EPISODE_TICKS, muted=False):
+    trial = Trial(path, islands, seed, device, map_size=map_size, episode_ticks=episode_ticks,
+                  overmind_on=not muted)
     population = np.zeros(len(trial.worlds))
+    lived_ticks = np.zeros(len(trial.worlds), dtype=np.int64)
     saturation_96 = None
     try:
         if reveal:
             trial.reveal_at_start()
         for tick in range(1, ticks + 1):
+            if all(trial._is_defeated(k) for k in range(len(trial.worlds))):
+                break
             trial.tick()
-            population += [s.u_alive.sum() for s in trial.worlds]
+            for k, s in enumerate(trial.worlds):
+                if trial.defeat_tick[k] is None or tick <= trial.defeat_tick[k]:
+                    population[k] += float(s.u_alive.sum())
+                    lived_ticks[k] += 1
             if tick == 96:
                 saturation_96 = trial.regional_saturation()
     finally:
@@ -122,25 +182,31 @@ def evaluate(path, ticks=w.YEAR, islands=ISLANDS, seed=7, device=None, *,
                                  designed_ticks=int(trial.designed_ticks[k, i]),
                                  starved=int(losses[0]), hunted=int(losses[1]), aged_out=int(losses[2]))
         results.append(dict(island=island, population=float(population[k] / ticks),
+                            population_while_alive=float(population[k] / max(1, int(lived_ticks[k]))),
+                            lived_ticks=int(lived_ticks[k]),
+                            defeat_tick=trial.defeat_tick[k],
                             acquired_biomass=float(s.total_acquired[0]),
                             net_biomass=float(swarm_biomass(s) * 100.0),
                             defeated=bool(s.clock[w.DEFEATED] != 0),
-                            below_worker_cost=float(trial.below_cost[k] / max(1, trial.thought_count)),
+                            below_worker_cost=float(trial.below_cost[k] / max(1, int(trial.thought_counts[k]))),
                             egg_spend=float(trial.egg_spend[k]), gathered=float(s.gathered.sum()),
                             meat=float(s.gathered[1]), delivered=float(s.delivered[0]),
                             feral_ticks=int(trial.feral_ticks[k]), squads=squads,
                             **dict(zip(w.COUNTER_NAMES, s.counters.tolist()))))
     # The last third of PyTorch's GRU recurrent weights drives the candidate state.
     candidate = trial.brain.overmind.recall.weight_hh_l0.detach().chunk(3)[2]
+    acqs = [r["acquired_biomass"] for r in results]
     return {
         "checkpoint": str(path), "size": trial.size, "map_size": trial.map_size,
         "episode_ticks": trial.episode_ticks, "ticks": ticks, "seed": seed,
-        "reveal_at_start": reveal,
+        "muted": bool(muted), "reveal_at_start": reveal,
         "candidate_spectral_radius": torch.linalg.eigvals(candidate.cpu().double()).abs().max().item(),
         "regional_saturation_96": saturation_96,
         "regional_saturation_final": trial.regional_saturation(),
         "mean_population": float(population.mean() / ticks),
-        "mean_acquired_biomass": float(np.mean([r["acquired_biomass"] for r in results])),
+        "mean_acquired_biomass": float(np.mean(acqs)),
+        "median_acquired_biomass": float(np.median(acqs)),
+        "std_acquired_biomass": float(np.std(acqs)),
         "mean_net_biomass": float(np.mean([r["net_biomass"] for r in results])),
         "defeat_rate": float(np.mean([r["defeated"] for r in results])),
         "egg_traits": {name: np.mean(eggs, axis=0).tolist() if eggs else None
@@ -154,11 +220,13 @@ def evaluate(path, ticks=w.YEAR, islands=ISLANDS, seed=7, device=None, *,
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("checkpoints", type=Path, nargs="+")
-    parser.add_argument("--ticks", type=int, default=w.YEAR)
+    parser.add_argument("--ticks", type=int, default=EPISODE_TICKS)
     parser.add_argument("--seed", type=int, default=7)
     parser.add_argument("--islands", type=int, nargs="+", default=ISLANDS)
     parser.add_argument("--map-size", type=int, default=None, choices=(64, 96, 128, 160, 192, 256))
     parser.add_argument("--episode-ticks", type=int, default=EPISODE_TICKS)
+    parser.add_argument("--muted", action="store_true",
+                        help="Control baseline: mute the Overmind (instinctive worker laying only)")
     parser.add_argument("--reveal-at-start", action="store_true",
                         help="Diagnostic only: give the hive a one-time map preview before tick 1")
     args = parser.parse_args()
@@ -167,5 +235,5 @@ if __name__ == "__main__":
     for checkpoint in args.checkpoints:
         result = evaluate(checkpoint, args.ticks, args.islands, args.seed,
                           reveal=args.reveal_at_start, map_size=args.map_size,
-                          episode_ticks=args.episode_ticks)
+                          episode_ticks=args.episode_ticks, muted=args.muted)
         print(json.dumps(result), flush=True)

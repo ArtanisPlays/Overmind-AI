@@ -173,6 +173,13 @@ class Chronicle:
         self.frames = deque(maxlen=19)
         self.clips = deque(maxlen=4)
         self.last = {}
+        self.episode_id = 0
+
+    def reset_episode(self, episode_id: int | None = None):
+        """Clear pre-roll and event cooldowns when a new episode replaces the world; keep finished clips."""
+        self.frames.clear()
+        self.last.clear()
+        self.episode_id = self.episode_id + 1 if episode_id is None else int(episode_id)
 
     def record(self, frame):
         self.frames.append(frame)
@@ -195,4 +202,5 @@ class Chronicle:
         if best is not None:
             _, key, event = best
             self.last[key] = frame.tick
-            self.clips.appendleft(Clip(describe(event), event, tuple(self.frames)))
+            ep_tag = f"[Ep {self.episode_id}] " if self.episode_id > 0 else ""
+            self.clips.appendleft(Clip(ep_tag + describe(event), event, tuple(self.frames)))
