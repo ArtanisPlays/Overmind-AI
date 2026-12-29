@@ -146,7 +146,7 @@ class Trial(Hive):
         store = float(self.worlds[k].store[0])
         laid = super()._place(k, kind, ry, rx, seen, strain, traits)
         self.egg_spend[k] += store - self.worlds[k].store[0]
-        if kind != w.OUTPOST:
+        if kind != w.OUTPOST and traits is not None:
             self.genomes[kind].extend([traits] * (counters[w.LAID_WORKERS + kind] - before))
         return laid
 
