@@ -41,8 +41,8 @@ from . import world as w
 
 torch.set_float32_matmul_precision("high")  # plenty for this, and noticeably faster
 
-SAVE_VERSION = 22  # 22: Pure macro Overmind, 5 per-morph template drone nets (W0-W1, F0-F2), 3 independent Brood Cerebrate nets, 5yr-shaped COMA.
-LOADABLE_VERSIONS = (13, 14, 15, 16, 17, 18, 19, 20, 21, SAVE_VERSION)
+SAVE_VERSION = 23  # 23: Overmind Brood Starter-Kits (per-node equivariant drone reflexes + Cerebrate rally field) + 512-tick Grade Memory.
+LOADABLE_VERSIONS = (13, 14, 15, 16, 17, 18, 19, 20, 21, 22, SAVE_VERSION)
 # 7: 4 identical strains. 8: fixed 4 morphs. 9: continuous egg traits + micro.
 # 10: swarm awareness + human colonies + GRU guardrail. 11: topographic elevation + day/night rhythms.
 # 12: Darwinian human camp lineages + archipelago gene pool. 13: 256x256 continent + Cerebrate tactical sub-brains.
@@ -104,6 +104,26 @@ CEREBRATE_WIDTH = 24  # compact ~11k-param tactical conv net per Brood (~33k tot
 CEREBRATE_SCALE = 0.55  # bounded local tactical amplitude inside each Brood's aura
 CEREBRATE_SCATTER = 0.25  # local tactical exploration noise inside Cerebrate auras
 OVERMIND_DRONE_VOICE = False  # Overmind is pure 5-year macro; Brood Cerebrates are the sole local tactical voice
+USE_STARTER_KITS = True  # v23: Overmind designs per-node Starter-Kit DNA (Worker + Fighter reflexes + Cerebrate field)
+KIT_REVIEW_TICKS = 512  # 64 Overmind thoughts (half-season): review & re-mutate each living node's Starter-Kit
+KIT_REVIEW_THOUGHTS = KIT_REVIEW_TICKS // THOUGHT_EVERY
+KIT_DIR_FEAT = 9  # blocked, food, meat, critter, home_d, trail0..2_d, cereb_rally_d
+KIT_BODY_FEAT = 7  # energy-0.5, health-0.5, load-0.5, food_here, meat_here, allies_near, fighters_near
+KIT_RANK = 2  # rank-2 bilinear body x direction interaction (zero hand-picked pairs)
+CASTE_KIT_DIM = (
+    KIT_DIR_FEAT
+    + KIT_RANK * KIT_BODY_FEAT
+    + KIT_RANK * KIT_DIR_FEAT
+    + 3 * (1 + KIT_BODY_FEAT)
+    + 3 * (1 + KIT_RANK)
+)  # 74 floats per caste (rotation-equivariant movement + EAT/ATTACK/GATHER + pheromone signals)
+CEREB_FIELD_CHANNELS = (1, 2, 5, 6, w.NEST_CHANNEL, w.FIGHTER_CHANNEL, w.COLONY_CHANNEL, w.CASUALTY_CHANNEL)
+CEREB_KIT_DIM = 2 * len(CEREB_FIELD_CHANNELS)  # 16 floats: 8 Worker + 8 Fighter fine-grid spatial field weights
+KIT_DIM = 2 * CASTE_KIT_DIM + CEREB_KIT_DIM  # 164 floats total per Core/Cerebrate Starter-Kit
+KIT_BOUND = 3.0  # smooth tanh bound on executed kit parameters
+KIT_HIDDEN = 256  # Overmind per-node kit generator hidden width
+NODE_KIT_FEAT_DIM = 5 + w.CEREBRATE_BROODS  # is_core, hp_frac, age_frac, log1p_inflow/4, brood_pop/20, role_oh(3)
+GRADE_MEM_DIM = 14  # global(5) + regional(4) + local_pulse(2) + worth_now(2) + core_baseline(1)
 MOODS = 3
 DRONE_CALLS = 1 + 2 * w.STRAINS  # loaded workers, then empty workers and fighters by brood banner
 NODE_CALLS = w.CEREBRATE_BROODS  # migration vectors for Cerebrates of Brood I, II, III
@@ -456,7 +476,22 @@ class Overmind(nn.Module):
         self.morph_f = nn.Linear(width, FIGHTER_TEMPLATES)
         self.traits_mu = nn.Linear(width, N_TEMPLATES * w.N_TRAITS)
         self.traits_logstd = nn.Parameter(torch.full((N_TEMPLATES, w.N_TRAITS), -0.45))
+        # v23 Overmind Brood Starter-Kit generator: outputs custom per-node DNA (Worker + Fighter + Cerebrate field)
+        # conditioned on global thought, local spatial token, node state, Grade Memory, and previous kit.
+        kit_in_dim = 2 * width + NODE_KIT_FEAT_DIM + GRADE_MEM_DIM + KIT_DIM
+        self.kit_head = nn.Sequential(
+            nn.Linear(kit_in_dim, KIT_HIDDEN),
+            nn.LayerNorm(KIT_HIDDEN),
+            nn.SiLU(),
+            nn.Linear(KIT_HIDDEN, KIT_HIDDEN),
+            nn.LayerNorm(KIT_HIDDEN),
+            nn.SiLU(),
+            nn.Linear(KIT_HIDDEN, KIT_DIM),
+        )
+        self.kit_logstd = nn.Parameter(torch.full((KIT_DIM,), -0.7))
         # A newborn Overmind has no preferences: it must earn its influence.
+        nn.init.zeros_(self.kit_head[-1].weight)
+        nn.init.zeros_(self.kit_head[-1].bias)
         nn.init.zeros_(self.appeal.weight)
         nn.init.zeros_(self.split.weight)
         nn.init.zeros_(self.micro_base.weight)
@@ -528,6 +563,13 @@ class Overmind(nn.Module):
         glob = ctx_g[th_idx]
         x = torch.cat((glob, loc, fine_obs, aura_val, c_voice), dim=-1)
         return self.cereb_tac_q_net(x)[..., 0]
+
+    def generate_kit(self, whole, region_tok, node_feat, grade_mem, prev_kit):
+        """Generate Gaussian (mu, std) over a node's 164-float Brood Starter-Kit DNA."""
+        x = torch.cat((whole, region_tok, node_feat, grade_mem, prev_kit), dim=-1)
+        mu = self.kit_head(x)
+        std = self.kit_logstd.clamp(-2.5, 0.25).exp()
+        return mu, std
 
     def forward(self, views, recall, last=False, *, kv_cache=None, kv_valid=None, reset_mask=None, return_kv=False):
         """views: (time, batch, channels, R, R). recall: (batch, 1 + R*R, memory width).
@@ -659,7 +701,7 @@ class Overmind(nn.Module):
         trait_std = self.traits_logstd.clamp(-2.0, 0.25).exp()
         laying = (self.what(whole), self.where(thought).transpose(1, 2), worth,
                   self.strain(whole), trait_mu, trait_std, self.morph_w(whole), self.morph_f(whole),
-                  reg_worth, forecast, ctx_g, ctx_s)
+                  reg_worth, forecast, ctx_g, ctx_s, whole, thought)
         recall_out = recall.view(batch, n_tokens, self.recall.hidden_size)
         if return_kv:
             return raw, laying, recall_out, new_kv
@@ -826,6 +868,265 @@ class Brain(nn.Module):
         """The teacher's guess at how much reward lies ahead of each drone."""
         value = self.teacher(stats[:, :w.STRAIN])
         return value[:, 0] + (value[:, 1] - value[:, 0]) * stats[:, w.KIND]
+
+
+def kit_action_logp(stats: torch.Tensor, kit_exec: torch.Tensor,
+                    cereb_call: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor]:
+    """Evaluate v23 rotation-equivariant Brood Starter-Kit DNA in PyTorch (bit-equivalent to CPU Numba).
+
+    stats:    (N, >= N_SENSES)
+    kit_exec: (N, KIT_DIM) bounded active kit (= KIT_BOUND * tanh(kit_raw))
+    cereb_call: optional (N, 2) owning Cerebrate's local rally vector (dy, dx) * aura
+    """
+    senses = stats[:, :w.N_SENSES]
+    is_f = senses[:, w.KIND] > 0.5
+    k_w = kit_exec[:, :CASTE_KIT_DIM]
+    k_f = kit_exec[:, CASTE_KIT_DIM:2 * CASTE_KIT_DIM]
+    k = torch.where(is_f[:, None], k_f, k_w)
+
+    # Unpack caste parameters (74 floats): w_dir(9), u_body(2,7), u_dir(2,9), w_act(3,8), w_sig(3,3).
+    o0 = KIT_DIR_FEAT
+    o1 = o0 + KIT_RANK * KIT_BODY_FEAT
+    o2 = o1 + KIT_RANK * KIT_DIR_FEAT
+    o3 = o2 + 3 * (1 + KIT_BODY_FEAT)
+    w_dir = k[:, :o0]
+    u_body = k[:, o0:o1].view(-1, KIT_RANK, KIT_BODY_FEAT)
+    u_dir = k[:, o1:o2].view(-1, KIT_RANK, KIT_DIR_FEAT)
+    w_act = k[:, o2:o3].view(-1, 3, 1 + KIT_BODY_FEAT)
+    w_sig = k[:, o3:CASTE_KIT_DIM].view(-1, 3, 1 + KIT_RANK)
+
+    # Centered body senses (N, 7).
+    x_body = torch.stack((
+        senses[:, w.ENERGY] - 0.5,
+        senses[:, w.HEALTH] - 0.5,
+        senses[:, w.LOAD] - 0.5,
+        senses[:, w.FOOD_HERE],
+        senses[:, w.MEAT_HERE],
+        senses[:, w.ALLIES_NEAR],
+        senses[:, w.FIGHTERS_NEAR],
+    ), dim=-1)
+    b_lat = torch.tanh(torch.bmm(u_body, x_body.unsqueeze(-1)).squeeze(-1))  # (N, 2)
+    eff_w = w_dir + torch.bmm(b_lat.unsqueeze(1), u_dir).squeeze(1)  # (N, 9)
+
+    # 4-way rotation-equivariant directional features (N, 4, 9) for UP, DOWN, LEFT, RIGHT.
+    around = senses[:, w.AROUND:w.AROUND + 16].view(-1, 4, 4)
+    home_s = senses[:, w.HOME]
+    home_dy = home_s * senses[:, w.HOME + 1]
+    home_dx = home_s * senses[:, w.HOME + 2]
+    home_d = torch.stack((-home_dy, home_dy, -home_dx, home_dx), dim=-1)
+    tr_d = []
+    for p in range(w.PHEROMONES):
+        ts = senses[:, w.TRAIL + 3 * p]
+        tdy = ts * senses[:, w.TRAIL + 3 * p + 1]
+        tdx = ts * senses[:, w.TRAIL + 3 * p + 2]
+        tr_d.append(torch.stack((-tdy, tdy, -tdx, tdx), dim=-1))
+    if cereb_call is None:
+        r_d = torch.zeros_like(home_d)
+    else:
+        rdy, rdx = cereb_call[:, 0], cereb_call[:, 1]
+        r_d = torch.stack((-rdy, rdy, -rdx, rdx), dim=-1)
+    x_dir = torch.cat((around, home_d.unsqueeze(-1), *(t.unsqueeze(-1) for t in tr_d), r_d.unsqueeze(-1)), dim=-1)
+    dir_logits = (x_dir * eff_w.unsqueeze(1)).sum(dim=-1)  # (N, 4)
+
+    # Scalar actions: EAT, ATTACK, GATHER (N, 3).
+    x_body_1 = torch.cat((torch.ones((len(senses), 1), device=senses.device, dtype=senses.dtype), x_body), dim=-1)
+    sc_logits = torch.bmm(w_act, x_body_1.unsqueeze(-1)).squeeze(-1)  # (N, 3)
+
+    logits = torch.empty((len(senses), w.N_ACTIONS), device=senses.device, dtype=senses.dtype)
+    logits[:, w.EAT] = sc_logits[:, 0]
+    logits[:, w.UP:w.RIGHT + 1] = dir_logits
+    logits[:, w.ATTACK] = sc_logits[:, 1]
+    logits[:, w.GATHER] = sc_logits[:, 2]
+
+    invalid = torch.zeros_like(logits, dtype=torch.bool)
+    invalid[:, w.EAT] = senses[:, w.CAN_EAT] < 0.5
+    invalid[:, w.ATTACK] = senses[:, w.CAN_ATTACK] < 0.5
+    invalid[:, w.GATHER] = senses[:, w.CAN_GATHER] < 0.5
+    invalid[:, w.UP:w.RIGHT + 1] = around[:, :, 0] > 0.5
+    logits = logits.masked_fill(invalid, -1e9)
+
+    b_lat_1 = torch.cat((torch.ones((len(senses), 1), device=senses.device, dtype=senses.dtype), b_lat), dim=-1)
+    tr_sig = torch.bmm(w_sig, b_lat_1.unsqueeze(-1)).squeeze(-1)  # (N, 3)
+    sig_logits = torch.cat((torch.zeros((len(senses), 1), device=senses.device, dtype=senses.dtype), tr_sig), dim=-1)
+    return F.log_softmax(logits, dim=1), F.log_softmax(sig_logits, dim=1)
+
+
+@njit(cache=True, nogil=True)
+def _drone_act_kit_cpu(
+    wi, alive, ys, xs, stats_all,
+    node_kits, node_rally, has_rally,
+    out_actions, out_signals,
+):
+    """Fused CPU per-node equivariant Brood Starter-Kit forward + Gumbel-max sampling."""
+    population = 0
+    inv_fine = 1.0 / CEREBRATE_CELL
+    n_fine = node_rally.shape[2]
+    max_fine = n_fine - 1.0
+    max_fine_lo = n_fine - 2
+    x_body = np.empty(KIT_BODY_FEAT, np.float32)
+    b_lat = np.empty(KIT_RANK, np.float32)
+    eff_w = np.empty(KIT_DIR_FEAT, np.float32)
+    o0 = KIT_DIR_FEAT
+    o1 = o0 + KIT_RANK * KIT_BODY_FEAT
+    o2 = o1 + KIT_RANK * KIT_DIR_FEAT
+    o3 = o2 + 3 * (1 + KIT_BODY_FEAT)
+
+    for ui in range(len(alive)):
+        if not alive[ui]:
+            continue
+        population += 1
+        y = ys[ui]
+        x = xs[ui]
+        st = stats_all[wi, ui]
+        owner = int(st[w.OWNER])
+        if owner < 0 or owner >= w.MAX_NODES:
+            owner = 0  # feral drones fall back to Core kit
+        is_fighter = st[w.KIND] > 0.5
+        base = CASTE_KIT_DIM if is_fighter else 0
+        kit = node_kits[wi, owner]
+
+        # Sample owning Cerebrate's smooth local rally vector (dy, dx) inside its aura.
+        rdy = 0.0
+        rdx = 0.0
+        if owner > 0 and has_rally[wi, owner]:
+            aura = st[w.CEREB_AURA]
+            if aura > 0.0:
+                fpy = (float(y) + 0.5) * inv_fine - 0.5
+                if fpy < 0.0:
+                    fpy = 0.0
+                elif fpy > max_fine:
+                    fpy = max_fine
+                fly = int(fpy)
+                if fly > max_fine_lo:
+                    fly = max_fine_lo
+                ffy = fpy - fly
+                fpx = (float(x) + 0.5) * inv_fine - 0.5
+                if fpx < 0.0:
+                    fpx = 0.0
+                elif fpx > max_fine:
+                    fpx = max_fine
+                flx = int(fpx)
+                if flx > max_fine_lo:
+                    flx = max_fine_lo
+                ffx = fpx - flx
+                cw00 = (1.0 - ffy) * (1.0 - ffx) * aura
+                cw01 = (1.0 - ffy) * ffx * aura
+                cw10 = ffy * (1.0 - ffx) * aura
+                cw11 = ffy * ffx * aura
+                rc = 2 if is_fighter else 0
+                rdy = (node_rally[wi, owner, fly, flx, rc] * cw00
+                       + node_rally[wi, owner, fly, flx + 1, rc] * cw01
+                       + node_rally[wi, owner, fly + 1, flx, rc] * cw10
+                       + node_rally[wi, owner, fly + 1, flx + 1, rc] * cw11)
+                rdx = (node_rally[wi, owner, fly, flx, rc + 1] * cw00
+                       + node_rally[wi, owner, fly, flx + 1, rc + 1] * cw01
+                       + node_rally[wi, owner, fly + 1, flx, rc + 1] * cw10
+                       + node_rally[wi, owner, fly + 1, flx + 1, rc + 1] * cw11)
+
+        # Centered body state (7).
+        x_body[0] = st[w.ENERGY] - 0.5
+        x_body[1] = st[w.HEALTH] - 0.5
+        x_body[2] = st[w.LOAD] - 0.5
+        x_body[3] = st[w.FOOD_HERE]
+        x_body[4] = st[w.MEAT_HERE]
+        x_body[5] = st[w.ALLIES_NEAR]
+        x_body[6] = st[w.FIGHTERS_NEAR]
+
+        # Rank-2 body latent + modulated directional weights.
+        for r in range(KIT_RANK):
+            acc = 0.0
+            row_off = base + o0 + r * KIT_BODY_FEAT
+            for j in range(KIT_BODY_FEAT):
+                acc += kit[row_off + j] * x_body[j]
+            b_lat[r] = np.tanh(acc)
+        for f in range(KIT_DIR_FEAT):
+            eff_w[f] = (kit[base + f]
+                        + b_lat[0] * kit[base + o1 + f]
+                        + b_lat[1] * kit[base + o1 + KIT_DIR_FEAT + f])
+
+        home_s = st[w.HOME]
+        h_dy = home_s * st[w.HOME + 1]
+        h_dx = home_s * st[w.HOME + 2]
+        t0_s = st[w.TRAIL]
+        t0_dy = t0_s * st[w.TRAIL + 1]
+        t0_dx = t0_s * st[w.TRAIL + 2]
+        t1_s = st[w.TRAIL + 3]
+        t1_dy = t1_s * st[w.TRAIL + 4]
+        t1_dx = t1_s * st[w.TRAIL + 5]
+        t2_s = st[w.TRAIL + 6]
+        t2_dy = t2_s * st[w.TRAIL + 7]
+        t2_dx = t2_s * st[w.TRAIL + 8]
+
+        best_a = 0
+        best_score = -1e30
+        for a in range(w.N_ACTIONS):
+            if a == w.EAT and st[w.CAN_EAT] < 0.5:
+                continue
+            if a == w.ATTACK and st[w.CAN_ATTACK] < 0.5:
+                continue
+            if a == w.GATHER and st[w.CAN_GATHER] < 0.5:
+                continue
+            if w.UP <= a <= w.RIGHT:
+                d = a - w.UP
+                if st[w.AROUND + 4 * d] > 0.5:
+                    continue
+                if d == 0:
+                    dy_d, dx_d = -1.0, 0.0
+                elif d == 1:
+                    dy_d, dx_d = 1.0, 0.0
+                elif d == 2:
+                    dy_d, dx_d = 0.0, -1.0
+                else:
+                    dy_d, dx_d = 0.0, 1.0
+                a_off = w.AROUND + 4 * d
+                logit = (eff_w[0] * st[a_off]
+                         + eff_w[1] * st[a_off + 1]
+                         + eff_w[2] * st[a_off + 2]
+                         + eff_w[3] * st[a_off + 3]
+                         + eff_w[4] * (dy_d * h_dy + dx_d * h_dx)
+                         + eff_w[5] * (dy_d * t0_dy + dx_d * t0_dx)
+                         + eff_w[6] * (dy_d * t1_dy + dx_d * t1_dx)
+                         + eff_w[7] * (dy_d * t2_dy + dx_d * t2_dx)
+                         + eff_w[8] * (dy_d * rdy + dx_d * rdx))
+            else:
+                sc_i = 0 if a == w.EAT else (1 if a == w.ATTACK else 2)
+                s_off = base + o2 + sc_i * (1 + KIT_BODY_FEAT)
+                logit = kit[s_off]
+                for j in range(KIT_BODY_FEAT):
+                    logit += kit[s_off + 1 + j] * x_body[j]
+            u = np.random.random()
+            if u < 1e-12:
+                u = 1e-12
+            elif u > 1.0 - 1e-12:
+                u = 1.0 - 1e-12
+            score = logit - np.log(-np.log(u))
+            if score > best_score:
+                best_score = score
+                best_a = a
+        if best_score < -1e29:
+            best_a = np.random.randint(w.N_ACTIONS)
+        out_actions[wi, ui] = best_a
+
+        # Pheromone signals (0 = silence has logit 0.0; 1..3 use w_sig).
+        best_g = 0
+        best_g_score = -1e30
+        for g in range(w.N_SIGNALS):
+            if g == 0:
+                logit = 0.0
+            else:
+                g_off = base + o3 + (g - 1) * (1 + KIT_RANK)
+                logit = kit[g_off] + kit[g_off + 1] * b_lat[0] + kit[g_off + 2] * b_lat[1]
+            u = np.random.random()
+            if u < 1e-12:
+                u = 1e-12
+            elif u > 1.0 - 1e-12:
+                u = 1.0 - 1e-12
+            score = logit - np.log(-np.log(u))
+            if score > best_g_score:
+                best_g_score = score
+                best_g = g
+        out_signals[wi, ui] = best_g
+    return population
 
 
 def nearest_cells(pos, cell=REGION, grid=REGIONS):
@@ -1284,9 +1585,14 @@ class Hive:
         self.brood_aura = torch.zeros(count, w.CEREBRATE_BROODS, self.n_fine, self.n_fine, device=self.device)
         self._has_aura = False
         self.overmind_voice_on = OVERMIND_DRONE_VOICE
+        self.use_starter_kits = USE_STARTER_KITS
+        self.sample_kits = False
+        self.kit_noise_scale = 1.0
         self.freeze_overmind = False
+        self._cereb_field_ch = torch.tensor(CEREB_FIELD_CHANNELS, device=self.device, dtype=torch.long)
         centers = torch.arange(self.n_fine, device=self.device, dtype=torch.float32) * CEREBRATE_CELL + CEREBRATE_CELL * 0.5
         self._fine_y, self._fine_x = centers[:, None], centers[None, :]
+        self._init_node_kit_state(count)
         self.all_moods = torch.zeros(count, MESSAGES, self.n_regions, self.n_regions, device=self.device)
         self.heard = torch.zeros_like(self.all_moods)
         self.c_moods = torch.zeros(count, MESSAGES, self.n_fine, self.n_fine, device=self.device)
@@ -1360,7 +1666,258 @@ class Hive:
         self.broods[k] = 0
         self.ep_start_bio[k] = swarm_biomass(s)
         self.ep_start_acq[k] = w.total_acquired(s)
+        self._reset_node_kit_world(k)
         self._cpu_voice_ver = None
+
+    def _init_node_kit_state(self, count: int):
+        """Allocate per-world, per-node Starter-Kit DNA, Grade Memory, and local Cerebrate rally buffers."""
+        self.node_kit_raw = np.zeros((count, w.MAX_NODES, KIT_DIM), dtype=np.float32)
+        self.node_kit_exec = np.zeros((count, w.MAX_NODES, KIT_DIM), dtype=np.float32)
+        self.node_kit_active = np.zeros((count, w.MAX_NODES), dtype=np.bool_)
+        self.node_kit_birth_brood = np.full((count, w.MAX_NODES), -1, dtype=np.int64)
+        self.node_last_review = np.full((count, w.MAX_NODES), -1, dtype=np.int64)
+        self.node_grade_mem = np.zeros((count, w.MAX_NODES, GRADE_MEM_DIM), dtype=np.float32)
+        self.node_grade_raw = np.zeros((count, w.MAX_NODES, 9), dtype=np.float32)
+        # Raw grade ledger per node: [last_g, prev_g, ema_g, best_g, last_r, prev_r, ema_r, has_g, has_prev]
+        self.node_prev_acq = np.zeros((count, w.MAX_NODES), dtype=np.float32)
+        self.node_prev_worth = np.zeros((count, w.MAX_NODES), dtype=np.float32)
+        self.node_prev_reg_worth = np.zeros((count, w.MAX_NODES), dtype=np.float32)
+        self.node_prev_pop = np.zeros((count, w.MAX_NODES), dtype=np.float32)
+        self.node_reg_acq_acc = np.zeros((count, w.MAX_NODES), dtype=np.float32)
+        self.node_reviews = np.zeros((count, w.MAX_NODES), dtype=np.int32)
+        self.node_rally = np.zeros((count, w.MAX_NODES, self.n_fine, self.n_fine, 4), dtype=np.float32)
+        self.node_has_rally = np.zeros((count, w.MAX_NODES), dtype=np.bool_)
+        self._last_kit_events = []
+
+    def _reset_node_kit_world(self, k: int):
+        self.node_kit_raw[k].fill(0.0)
+        self.node_kit_exec[k].fill(0.0)
+        self.node_kit_active[k].fill(False)
+        self.node_kit_birth_brood[k].fill(-1)
+        self.node_last_review[k].fill(-1)
+        self.node_grade_mem[k].fill(0.0)
+        self.node_grade_raw[k].fill(0.0)
+        self.node_prev_acq[k].fill(0.0)
+        self.node_prev_worth[k].fill(0.0)
+        self.node_prev_reg_worth[k].fill(0.0)
+        self.node_prev_pop[k].fill(0.0)
+        self.node_reg_acq_acc[k].fill(0.0)
+        self.node_reviews[k].fill(0)
+        self.node_rally[k].fill(0.0)
+        self.node_has_rally[k].fill(False)
+
+    def _accumulate_node_reg_acq(self, world_indices):
+        """Accumulate each living node's regional acquired biomass since the last thought before zeroing."""
+        n_reg = self.n_regions
+        for wi in world_indices:
+            s = self.worlds[wi]
+            for ni in range(w.MAX_NODES):
+                if s.n_alive[ni] and self.node_kit_active[wi, ni]:
+                    ry = min(n_reg - 1, max(0, int(s.n_y[ni]) // REGION))
+                    rx = min(n_reg - 1, max(0, int(s.n_x[ni]) // REGION))
+                    self.node_reg_acq_acc[wi, ni] += float(s.bio_acquired[ry, rx]) / 100.0
+
+    def _sample_kit_noise(self, n_events: int, device, dtype):
+        return torch.randn((n_events, KIT_DIM), device=device, dtype=dtype)
+
+    @torch.no_grad()
+    def _review_node_kits(self, n: int, whole: torch.Tensor, thought_tok: torch.Tensor,
+                          worth: torch.Tensor, reg_worth: torch.Tensor):
+        """Issue birth Starter-Kits and 512-tick Grade-Memory-conditioned fresh kit replacements."""
+        self._last_kit_events = []
+        if not self.use_starter_kits:
+            return
+        if not self.overmind_on:
+            self.node_kit_raw[:n].fill(0.0)
+            self.node_kit_exec[:n].fill(0.0)
+            self.node_has_rally[:n].fill(False)
+            return
+        n_reg = self.n_regions
+        worth_np = worth.detach().float().cpu().numpy()
+        reg_w_np = reg_worth.detach().float().cpu().numpy()
+
+        pending = []  # (wi, ni, reg_idx, node_feat_np, grade_mem_np, prev_kit_np)
+        for wi in range(n):
+            s = self.worlds[wi]
+            if s.clock[w.STRICT_EPISODE] != 0 and s.clock[w.DEFEATED] != 0:
+                continue
+            tick = int(s.clock[w.TICK])
+            acq_now = float(w.total_acquired(s))
+            w_now = float(worth_np[wi])
+            # Count living drones owned by each node slot once per world.
+            alive_u = s.u_alive
+            owners = s.u_owner[alive_u]
+            owner_counts = np.zeros(w.MAX_NODES, dtype=np.float32)
+            valid_o = owners[(owners >= 0) & (owners < w.MAX_NODES)]
+            if len(valid_o):
+                owner_counts = np.bincount(valid_o, minlength=w.MAX_NODES).astype(np.float32)
+
+            # Process Core (ni=0) before Cerebrates (1..9) so Cerebrates immediately see Core's latest grade.
+            for ni in range(w.MAX_NODES):
+                if not s.n_alive[ni]:
+                    self.node_kit_active[wi, ni] = False
+                    self.node_has_rally[wi, ni] = False
+                    continue
+                ry = min(n_reg - 1, max(0, int(s.n_y[ni]) // REGION))
+                rx = min(n_reg - 1, max(0, int(s.n_x[ni]) // REGION))
+                reg_idx = ry * n_reg + rx
+                rw_now = float(reg_w_np[wi, ry, rx])
+                brood_id = int(s.n_brood[ni]) if ni > 0 else 0
+                is_new = (not self.node_kit_active[wi, ni]) or (ni > 0 and self.node_kit_birth_brood[wi, ni] != brood_id)
+                is_due = (not is_new) and (tick - int(self.node_last_review[wi, ni]) >= KIT_REVIEW_TICKS)
+                if not (is_new or is_due):
+                    continue
+
+                if is_new:
+                    self.node_kit_raw[wi, ni].fill(0.0)
+                    self.node_kit_exec[wi, ni].fill(0.0)
+                    self.node_grade_raw[wi, ni].fill(0.0)
+                    self.node_grade_mem[wi, ni].fill(0.0)
+                    self.node_reviews[wi, ni] = 0
+                    self.node_prev_acq[wi, ni] = acq_now
+                    self.node_prev_worth[wi, ni] = w_now
+                    self.node_prev_reg_worth[wi, ni] = rw_now
+                    self.node_prev_pop[wi, ni] = owner_counts[ni]
+                    self.node_reg_acq_acc[wi, ni] = 0.0
+                    self.node_kit_active[wi, ni] = True
+                    self.node_kit_birth_brood[wi, ni] = brood_id
+                else:
+                    # Close completed 512-tick window with AlphaZero-style unified global & regional grades.
+                    g_grade = (acq_now - float(self.node_prev_acq[wi, ni])) + (w_now - float(self.node_prev_worth[wi, ni]))
+                    r_grade = float(self.node_reg_acq_acc[wi, ni]) + (rw_now - float(self.node_prev_reg_worth[wi, ni]))
+                    pop_delta = (float(owner_counts[ni]) - float(self.node_prev_pop[wi, ni])) / 20.0
+                    raw = self.node_grade_raw[wi, ni]
+                    has_g = raw[7] > 0.5
+                    prev_g = float(raw[0]) if has_g else g_grade
+                    prev_r = float(raw[4]) if has_g else r_grade
+                    ema_g = (0.65 * float(raw[2]) + 0.35 * g_grade) if has_g else g_grade
+                    ema_r = (0.65 * float(raw[6]) + 0.35 * r_grade) if has_g else r_grade
+                    best_g = max(float(raw[3]), g_grade) if has_g else g_grade
+                    raw[0], raw[1], raw[2], raw[3] = g_grade, prev_g, ema_g, best_g
+                    raw[4], raw[5], raw[6] = r_grade, prev_r, ema_r
+                    raw[7] = 1.0
+                    raw[8] = 1.0 if has_g else 0.0
+                    self.node_reviews[wi, ni] += 1
+                    self.node_prev_acq[wi, ni] = acq_now
+                    self.node_prev_worth[wi, ni] = w_now
+                    self.node_prev_reg_worth[wi, ni] = rw_now
+                    self.node_prev_pop[wi, ni] = owner_counts[ni]
+                    self.node_reg_acq_acc[wi, ni] = 0.0
+                    # Populate smooth O(1) Grade Memory vector (including Overmind worth & Core baseline).
+                    core_last_g = float(self.node_grade_raw[wi, 0, 0])
+                    delta_g = (g_grade - prev_g) if raw[8] > 0.5 else 0.0
+                    delta_r = (r_grade - prev_r) if raw[8] > 0.5 else 0.0
+                    gm = self.node_grade_mem[wi, ni]
+                    gm[0] = math.asinh(g_grade)
+                    gm[1] = math.asinh(prev_g)
+                    gm[2] = math.asinh(delta_g)
+                    gm[3] = math.asinh(ema_g)
+                    gm[4] = math.asinh(best_g)
+                    gm[5] = math.asinh(r_grade)
+                    gm[6] = math.asinh(prev_r)
+                    gm[7] = math.asinh(delta_r)
+                    gm[8] = math.asinh(ema_r)
+                    gm[9] = math.log1p(max(0.0, float(s.n_inflow[ni]))) / 4.0
+                    gm[10] = float(np.clip(pop_delta, -3.0, 3.0))
+                    gm[11] = math.asinh(w_now)
+                    gm[12] = math.asinh(rw_now)
+                    gm[13] = math.asinh(core_last_g)
+
+                if is_new:
+                    # Even at birth, feed Overmind's current global worth, local regional worth, and Core baseline.
+                    gm = self.node_grade_mem[wi, ni]
+                    gm[11] = math.asinh(w_now)
+                    gm[12] = math.asinh(rw_now)
+                    gm[13] = math.asinh(float(self.node_grade_raw[wi, 0, 0]))
+
+                # Build node feature vector (8 floats).
+                nf = np.zeros(NODE_KIT_FEAT_DIM, dtype=np.float32)
+                nf[0] = 1.0 if ni == 0 else 0.0
+                max_hp = w.CORE_HP if ni == 0 else w.OUTPOST_HP
+                nf[1] = float(np.clip(s.n_hp[ni] / max(1e-6, max_hp), 0.0, 1.0))
+                nf[2] = float(min(1.0, s.n_age[ni] / max(1.0, float(w.YEAR))))
+                nf[3] = math.log1p(max(0.0, float(s.n_inflow[ni]))) / 4.0
+                nf[4] = min(2.0, float(owner_counts[ni]) / 20.0)
+                if ni > 0 and 1 <= int(s.n_role[ni]) <= w.CEREBRATE_BROODS:
+                    nf[5 + int(s.n_role[ni]) - 1] = 1.0
+
+                prev_k = self.node_kit_raw[wi, ni].copy()
+                gm_copy = self.node_grade_mem[wi, ni].copy()
+                pending.append((wi, ni, reg_idx, nf, gm_copy, prev_k, tick))
+
+        if not pending:
+            return
+
+        w_idx = torch.tensor([p[0] for p in pending], device=self.device, dtype=torch.long)
+        r_idx = torch.tensor([p[2] for p in pending], device=self.device, dtype=torch.long)
+        w_tok = whole[w_idx]
+        r_tok = thought_tok[w_idx, r_idx]
+        nf_t = torch.from_numpy(np.stack([p[3] for p in pending])).to(self.device, dtype=w_tok.dtype)
+        gm_t = torch.from_numpy(np.stack([p[4] for p in pending])).to(self.device, dtype=w_tok.dtype)
+        pk_t = torch.from_numpy(np.stack([p[5] for p in pending])).to(self.device, dtype=w_tok.dtype)
+
+        mu, std = self.brain.overmind.generate_kit(w_tok, r_tok, nf_t, gm_t, pk_t)
+        if self.sample_kits and self.kit_noise_scale > 0.0:
+            kit_raw = mu + (std * self.kit_noise_scale) * self._sample_kit_noise(len(pending), mu.device, mu.dtype)
+        else:
+            kit_raw = mu
+        kit_raw_np = kit_raw.detach().float().cpu().numpy()
+        kit_exec_np = (KIT_BOUND * np.tanh(kit_raw_np)).astype(np.float32)
+
+        for idx, (wi, ni, reg_idx, nf, gm_copy, prev_k, tick) in enumerate(pending):
+            self.node_kit_raw[wi, ni] = kit_raw_np[idx]
+            self.node_kit_exec[wi, ni] = kit_exec_np[idx]
+            self.node_last_review[wi, ni] = tick
+            self._last_kit_events.append((wi, ni, reg_idx, nf, gm_copy, prev_k, kit_raw_np[idx].copy()))
+
+    @torch.no_grad()
+    def _compute_kit_cereb_fields(self, n: int, fine_obs: torch.Tensor):
+        """Compute smooth per-Cerebrate (w_dy, w_dx, f_dy, f_dx) rally fields inside each node's aura."""
+        self.node_has_rally[:n].fill(False)
+        if not (self.use_starter_kits and self.overmind_on and self.cerebrates_on):
+            return
+        cer_r = float(w._cerebrate_radius(self.map_size))
+        w_list, n_list, y_list, x_list, ww_list, wf_list = [], [], [], [], [], []
+        c_off = 2 * CASTE_KIT_DIM
+        n_ch = len(CEREB_FIELD_CHANNELS)
+        for wi in range(n):
+            s = self.worlds[wi]
+            for ni in range(1, w.MAX_NODES):
+                if not s.n_alive[ni]:
+                    continue
+                cf = self.node_kit_exec[wi, ni, c_off:c_off + CEREB_KIT_DIM]
+                if not np.any(np.abs(cf) > 1e-6):
+                    continue
+                w_list.append(wi)
+                n_list.append(ni)
+                y_list.append(float(s.n_y[ni]))
+                x_list.append(float(s.n_x[ni]))
+                ww_list.append(cf[:n_ch])
+                wf_list.append(cf[n_ch:])
+        if not w_list:
+            return
+        dev = fine_obs.device
+        wi_t = torch.tensor(w_list, device=dev, dtype=torch.long)
+        ys_t = torch.tensor(y_list, device=dev, dtype=torch.float32)[:, None, None]
+        xs_t = torch.tensor(x_list, device=dev, dtype=torch.float32)[:, None, None]
+        ww_t = torch.from_numpy(np.stack(ww_list)).to(dev, dtype=torch.float32)  # (M, 8)
+        wf_t = torch.from_numpy(np.stack(wf_list)).to(dev, dtype=torch.float32)  # (M, 8)
+        ch = fine_obs[wi_t][:, self._cereb_field_ch].float()  # (M, 8, F, F)
+        dist = torch.hypot(self._fine_y[None] - ys_t, self._fine_x[None] - xs_t)
+        aura = ((cer_r - dist) / 8.0).clamp_(0.0, 1.0)  # (M, F, F)
+        p_w = (ch * ww_t[:, :, None, None]).sum(dim=1) * aura
+        p_f = (ch * wf_t[:, :, None, None]).sum(dim=1) * aura
+        pot = torch.stack((p_w, p_f), dim=1)  # (M, 2, F, F)
+        pot = F.avg_pool2d(pot, 3, stride=1, padding=1)
+        pot = F.avg_pool2d(pot, 3, stride=1, padding=1)
+        pad = F.pad(pot, (1, 1, 1, 1), mode="replicate")
+        dy = 0.5 * (pad[:, :, 2:, 1:-1] - pad[:, :, :-2, 1:-1])
+        dx = 0.5 * (pad[:, :, 1:-1, 2:] - pad[:, :, 1:-1, :-2])
+        rally = torch.tanh(2.0 * torch.stack((dy[:, 0], dx[:, 0], dy[:, 1], dx[:, 1]), dim=-1)) * aura.unsqueeze(-1)
+        rally_np = rally.cpu().numpy().astype(np.float32)
+        for idx, (wi, ni) in enumerate(zip(w_list, n_list)):
+            self.node_rally[wi, ni] = rally_np[idx]
+            self.node_has_rally[wi, ni] = True
 
     def _new_optimizers(self):
         """Drones and the Overmind learn at their own pace. The Overmind's gradients are tiny, so
@@ -1718,6 +2275,9 @@ class Hive:
         film = self.brain.t_film_w.mean(0)
         voice_src = self.c_moods[:1, :MOODS] if use_cerebrates else self.moods[0:1, :MOODS]
         self.info["influence"] = (voice_src[0].flatten(1).T @ film.T).abs().mean()
+        if self.use_starter_kits:
+            self._review_node_kits(n, laying[12], laying[13], laying[2], laying[8])
+            self._compute_kit_cereb_fields(n, fv)
         self._lay(laying, seen[:, 0].cpu().numpy() > 0)
 
     def _voice(self, raw):
@@ -1762,6 +2322,7 @@ class Hive:
                            if self.learning and (self.t == 0 or self.t == ROLLOUT) and self.temporal_kv_valid is not None
                            else None)
         if starting or self.since_thought >= THOUGHT_EVERY:
+            self._accumulate_node_reg_acq(range(n))
             for s in worlds:
                 s.bio_delta[:] = 0.0
                 s.bio_acquired[:] = 0.0
@@ -1772,16 +2333,27 @@ class Hive:
         self._feel()
 
         if not self.learning:
-            self._sync_cpu_inference(n)
-            for wi, s in enumerate(worlds):
-                if s.clock[w.STRICT_EPISODE] != 0 and s.clock[w.DEFEATED] != 0:
-                    continue
-                self._before_drone_act_world(wi)
-                self.crowd[wi] += _drone_act_cpu(
-                    wi, s.u_alive, s.u_y, s.u_x, s.u_morph, self.stats,
-                    self._cpu_macro_hwc, self._cpu_cereb_hwc, self._cpu_has_cereb,
-                    *self._cpu_reflex, self.all_actions, self.all_signals,
-                )
+            if self.use_starter_kits:
+                for wi, s in enumerate(worlds):
+                    if s.clock[w.STRICT_EPISODE] != 0 and s.clock[w.DEFEATED] != 0:
+                        continue
+                    self._before_drone_act_world(wi)
+                    self.crowd[wi] += _drone_act_kit_cpu(
+                        wi, s.u_alive, s.u_y, s.u_x, self.stats,
+                        self.node_kit_exec, self.node_rally, self.node_has_rally,
+                        self.all_actions, self.all_signals,
+                    )
+            else:
+                self._sync_cpu_inference(n)
+                for wi, s in enumerate(worlds):
+                    if s.clock[w.STRICT_EPISODE] != 0 and s.clock[w.DEFEATED] != 0:
+                        continue
+                    self._before_drone_act_world(wi)
+                    self.crowd[wi] += _drone_act_cpu(
+                        wi, s.u_alive, s.u_y, s.u_x, s.u_morph, self.stats,
+                        self._cpu_macro_hwc, self._cpu_cereb_hwc, self._cpu_has_cereb,
+                        *self._cpu_reflex, self.all_actions, self.all_signals,
+                    )
         else:
             alive = np.stack([s.u_alive for s in worlds]).ravel()
             self.crowd[:n] += alive.reshape(n, -1).sum(1)
@@ -2779,6 +3351,32 @@ class Hive:
         w.feel(self.world, self.stats[0])
         return torch.as_tensor(self.stats[0][units], device=self.device)
 
+    def _kit_rally_for(self, wi: int, units):
+        """Sample owning Cerebrate's rally vector (N, 2) on GPU/CPU for diagnostics (compare_actions/explain)."""
+        s = self.worlds[wi]
+        out = np.zeros((len(units), 2), dtype=np.float32)
+        inv_fine = 1.0 / CEREBRATE_CELL
+        n_fine = self.n_fine
+        for idx, u in enumerate(units):
+            owner = int(s.u_owner[u])
+            if owner <= 0 or owner >= w.MAX_NODES or not self.node_has_rally[wi, owner]:
+                continue
+            aura = float(self.stats[wi, u, w.CEREB_AURA])
+            if aura <= 0.0:
+                continue
+            py = min(n_fine - 1.0, max(0.0, (float(s.u_y[u]) + 0.5) * inv_fine - 0.5))
+            px = min(n_fine - 1.0, max(0.0, (float(s.u_x[u]) + 0.5) * inv_fine - 0.5))
+            ly, lx = min(n_fine - 2, int(py)), min(n_fine - 2, int(px))
+            fy, fx = py - ly, px - lx
+            rc = 2 if s.u_kind[u] == w.FIGHTER else 0
+            r = self.node_rally[wi, owner]
+            v = ((1 - fy) * (1 - fx) * r[ly, lx, rc:rc + 2]
+                 + (1 - fy) * fx * r[ly, lx + 1, rc:rc + 2]
+                 + fy * (1 - fx) * r[ly + 1, lx, rc:rc + 2]
+                 + fy * fx * r[ly + 1, lx + 1, rc:rc + 2]) * aura
+            out[idx] = v
+        return torch.from_numpy(out).to(self.device)
+
     @torch.no_grad()
     def compare_actions(self):
         """Compare the active thought (Overmind + Cerebrates) with silence, holding eyes and weights fixed."""
@@ -2787,8 +3385,15 @@ class Hive:
         if not len(alive):
             empty = np.empty((0, w.N_ACTIONS), np.float32)
             return alive, empty, empty
-        pos = torch.as_tensor(np.stack((s.u_y[alive], s.u_x[alive]), 1), device=self.device)
         stats = self._look(alive)
+        if self.use_starter_kits:
+            owners = np.where((s.u_owner[alive] >= 0) & (s.u_owner[alive] < w.MAX_NODES), s.u_owner[alive], 0)
+            kits = torch.from_numpy(self.node_kit_exec[0, owners]).to(self.device)
+            rally = self._kit_rally_for(0, alive)
+            live_lp, _ = kit_action_logp(stats, kits, rally)
+            quiet_lp, _ = kit_action_logp(stats, torch.zeros_like(kits), None)
+            return alive, live_lp.exp().cpu().numpy(), quiet_lp.exp().cpu().numpy()
+        pos = torch.as_tensor(np.stack((s.u_y[alive], s.u_x[alive]), 1), device=self.device)
         morph = torch.from_numpy(s.u_morph[alive]).to(self.device).long()
         c_field = self.c_moods[:1] if (self.overmind_on and self.cerebrates_on and self.aura[0].any()) else None
         active = voice_at(self.moods, c_field, torch.zeros_like(pos[:, 0]), pos, stats[:, w.LINK], stats[:, w.CEREB_AURA])
@@ -2801,10 +3406,18 @@ class Hive:
     def explain(self, i):
         """What unit i currently wants to do: (action probabilities, signal probabilities)."""
         s = self.world
+        stats = self._look([i])
+        if self.use_starter_kits:
+            owner = int(s.u_owner[i])
+            if owner < 0 or owner >= w.MAX_NODES:
+                owner = 0
+            kits = torch.from_numpy(self.node_kit_exec[0, owner:owner + 1]).to(self.device)
+            rally = self._kit_rally_for(0, [i])
+            a, g = kit_action_logp(stats, kits, rally)
+            return a.exp()[0].tolist(), g.exp()[0].tolist()
         pos = torch.tensor([[s.u_y[i], s.u_x[i]]], device=self.device)
         morph = torch.tensor([int(s.u_morph[i])], device=self.device, dtype=torch.long)
         c_field = self.c_moods[:1] if (self.overmind_on and self.cerebrates_on and self.aura[0].any()) else None
-        stats = self._look([i])
         a, g = self.brain(
             stats, voice_at(self.moods, c_field, torch.zeros_like(pos[:, 0]), pos, stats[:, w.LINK], stats[:, w.CEREB_AURA]),
             morph=morph)
@@ -2848,6 +3461,18 @@ class Hive:
                 "last_losses": torch.from_numpy(self.last_losses),
                 "brood_rounds": self.brood_rounds,
                 "payback": self.payback,
+                "node_kit_raw": torch.from_numpy(self.node_kit_raw),
+                "node_kit_active": torch.from_numpy(self.node_kit_active),
+                "node_kit_birth_brood": torch.from_numpy(self.node_kit_birth_brood),
+                "node_last_review": torch.from_numpy(self.node_last_review),
+                "node_grade_mem": torch.from_numpy(self.node_grade_mem),
+                "node_grade_raw": torch.from_numpy(self.node_grade_raw),
+                "node_prev_acq": torch.from_numpy(self.node_prev_acq),
+                "node_prev_worth": torch.from_numpy(self.node_prev_worth),
+                "node_prev_reg_worth": torch.from_numpy(self.node_prev_reg_worth),
+                "node_prev_pop": torch.from_numpy(self.node_prev_pop),
+                "node_reg_acq_acc": torch.from_numpy(self.node_reg_acq_acc),
+                "node_reviews": torch.from_numpy(self.node_reviews),
             },
             partial,
         )
@@ -3035,9 +3660,22 @@ class Hive:
             else:
                 self.last_losses[:n] = data["last_losses"][:n].cpu().numpy()
             self.lifetime_ticks = int(data.get("lifetime_ticks", int(self.worlds[0].clock[w.TICK])))
+            for k in range(n):
+                self._reset_node_kit_world(k)
+            if "node_kit_raw" in data and data["node_kit_raw"].shape[:2] == (n, w.MAX_NODES) and data["node_kit_raw"].shape[2] == KIT_DIM:
+                self.node_kit_raw[:n] = data["node_kit_raw"][:n].cpu().numpy()
+                self.node_kit_exec[:n] = (KIT_BOUND * np.tanh(self.node_kit_raw[:n])).astype(np.float32)
+                for attr in ("node_kit_active", "node_kit_birth_brood", "node_last_review",
+                             "node_grade_mem", "node_grade_raw", "node_prev_acq",
+                             "node_prev_worth", "node_prev_reg_worth", "node_prev_pop",
+                             "node_reg_acq_acc", "node_reviews"):
+                    if attr in data and data[attr].shape == getattr(self, attr)[:n].shape:
+                        getattr(self, attr)[:n] = data[attr][:n].cpu().numpy()
             restore_mode = "full"
         else:
             # Map transfer or brain-only snapshot load: keep fresh map state & fresh episode counters.
+            for k in range(len(self.worlds)):
+                self._reset_node_kit_world(k)
             self.lifetime_ticks = 0
             self.episodes_done = 0
             self.defeats = 0
@@ -3266,6 +3904,12 @@ def read_checkpoint(path, device):
         fresh_cer = Cerebrate().to(device=dev, dtype=dtype).state_dict()
         for k, v in fresh_cer.items():
             b[f"cerebrate.{k}"] = v
+    # v23 migration: attach zero-initialized Overmind Brood Starter-Kit generator head to v13-v22 saves.
+    if "overmind.kit_head.0.weight" not in b:
+        fresh_om = Overmind(_brain_size(b)).to(device=dev, dtype=dtype).state_dict()
+        for k, v in fresh_om.items():
+            if k.startswith("kit_"):
+                b[f"overmind.{k}"] = v
     return data
 
 
