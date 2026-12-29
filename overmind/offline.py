@@ -861,6 +861,16 @@ class ReplayArchive:
             batch["kit_iw"] = torch.cat(kiw_l, dim=0).to(device, non_blocking=True).float()
         return batch
 
+    def advantages(self) -> dict:
+        """Everything training reads from calibrate_advantages, for saving in the middle of a run."""
+        return {"global_w_mean": self.global_w_mean, "kit_w_mean": self.kit_w_mean,
+                "shards": [{key: d[key] for key in ("v_ref", "adv", "kit_adv")} for d in self.shards]}
+
+    def restore_advantages(self, saved: dict):
+        self.global_w_mean, self.kit_w_mean = saved["global_w_mean"], saved["kit_w_mean"]
+        for d, own in zip(self.shards, saved["shards"], strict=True):
+            d.update(own)
+
     @torch.no_grad()
     def calibrate_advantages(self, overmind: b.Overmind, device: torch.device,
                              chunk_len: int = b.TEMPORAL_WINDOW,
@@ -1325,6 +1335,8 @@ def train_xxl_awr(
     device: str | None = None,
     log_every: int = 40,
     final_calibration: bool = True,
+    state_path: Path | None = None,
+    save_every: int = 100,
 ) -> dict:
     """Train a fresh (or warm-started) Overmind purely on GPU via 2-phase global 5-year AWR.
 
@@ -1332,7 +1344,16 @@ def train_xxl_awr(
     sample_kit=False, whose noiseless kits would otherwise collapse kit_logstd.
     final_calibration only fills in the report's final_cal. Turning it off saves a full pass over the archive and
     doesn't change the trained weights.
+    state_path saves the whole run every save_every steps and after each calibration. Calling again with the same
+    settings continues from there exactly. The file is removed once out_path is written.
     """
+    settings = {key: str(value) if isinstance(value, Path) else value for key, value in locals().items()
+                if key not in ("shard_paths", "donor_ckpt", "resume_from", "teacher_ckpt", "out_path", "device", "mmap",
+                               "log_every", "final_calibration", "state_path", "save_every")}
+    settings["sources"] = ["/".join(Path(p).parts[-2:]) if p is not None else None
+                           for p in (donor_ckpt, resume_from, teacher_ckpt)]
+    if state_path is not None and refresh_forecasts:
+        raise ValueError("state_path can't be combined with refresh_forecasts, which rewrites the archive")
     dev = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
     torch.manual_seed(seed)
     rng = np.random.default_rng(seed)
@@ -1429,12 +1450,50 @@ def train_xxl_awr(
                 block.mul_(cap / s1)
 
     history = []
+    settings["shards"] = [[d["name"], *d["biomass"].shape] for d in archive.shards]
+    done = {1: 0, 2: 0}  # finished steps of each phase
+    calibrated = False
+    acc_saved = None
 
-    if phase1_steps > 0:
+    def save_state():
+        if state_path is None:
+            return
+        state_path.parent.mkdir(parents=True, exist_ok=True)
+        part = state_path.with_suffix(".partial")
+        torch.save({
+            "settings": settings, "done": done, "calibrated": calibrated, "acc": acc, "history": history,
+            "elapsed_s": time.perf_counter() - t_start, "brain": brain.state_dict(), "opt": opt.state_dict(),
+            "sched": sched.state_dict(), "advantages": archive.advantages(), "numpy_rng": rng.bit_generator.state,
+            "torch_rng": torch.get_rng_state(),
+            "cuda_rng": torch.cuda.get_rng_state(dev) if dev.type == "cuda" else None,
+        }, part)
+        part.replace(state_path)
+
+    if state_path is not None and state_path.exists():
+        saved = torch.load(state_path, map_location="cpu", weights_only=True)
+        changed = {key: (saved["settings"].get(key), value) for key, value in settings.items()
+                   if saved["settings"].get(key) != value}
+        if changed:
+            raise ValueError(f"{state_path} belongs to a run with other settings (saved, wanted): {changed}")
+        brain.load_state_dict(saved["brain"])
+        opt.load_state_dict(saved["opt"])
+        sched.load_state_dict(saved["sched"])
+        archive.restore_advantages(saved["advantages"])
+        rng.bit_generator.state = saved["numpy_rng"]
+        torch.set_rng_state(saved["torch_rng"])
+        if dev.type == "cuda" and saved["cuda_rng"] is not None:
+            torch.cuda.set_rng_state(saved["cuda_rng"], dev)
+        done, calibrated, acc_saved, history = saved["done"], saved["calibrated"], saved["acc"], saved["history"]
+        t_start -= saved["elapsed_s"]
+        print(f"Continuing from {state_path}: {done[1]} + {done[2]} of {phase1_steps} + {phase2_steps} steps done.", flush=True)
+
+    if done[1] < phase1_steps:
         print(f"\n=== Phase 1: Critic Calibration + Warmup ({phase1_steps} steps x {grad_accum}x{chunk_len} thoughts) ===", flush=True)
         om.train()
         acc = {"total": 0.0, "val": 0.0, "reg_val": 0.0, "fc": 0.0, "voice": 0.0, "lay": 0.0, "kit": 0.0}
-        for step in range(1, phase1_steps + 1):
+        if done[1]:
+            acc = acc_saved
+        for step in range(done[1] + 1, phase1_steps + 1):
             opt.zero_grad(set_to_none=True)
             for _ in range(grad_accum):
                 batch = archive.sample_batch(batch_size, rng, dev)
@@ -1463,6 +1522,9 @@ def train_xxl_awr(
                       f"reg={row['reg_val']:.4f} fc={row['fc']:.4f} lay={row['lay']:.4f} kit={row['kit']:.4f} "
                       f"lr={row['lr']:.2e} | {dt:.0f}s vram={vram:.2f}GB", flush=True)
                 acc = {k: 0.0 for k in acc}
+            done[1] = step
+            if step % save_every == 0:
+                save_state()
 
     if policy_scale == 0.0 and teacher_om is not None and refresh_forecasts:
         print("\n=== Refreshing Archive Forecasts to Frozen Teacher Closed-Loop Scale ===", flush=True)
@@ -1471,7 +1533,7 @@ def train_xxl_awr(
         for d in archive.shards:
             d["globals_orig"] = d["globals"].clone()
 
-    if policy_scale > 0.0:
+    if policy_scale > 0.0 and not calibrated:
         print("\n=== Computing Unbiased 5-Year Episodic Advantages A_t = (G_5yr - V_ref) / std ===", flush=True)
         cal = archive.calibrate_advantages(om, dev, chunk_len=chunk_len, beta=beta, max_weight=max_weight,
                                            refresh_forecasts=refresh_forecasts)
@@ -1487,7 +1549,12 @@ def train_xxl_awr(
           f"kit_w={kit_weight:.1f}->{kw_end:.1f}, kit_lr_mult={kit_lr_mult:.1f}x) ===", flush=True)
     om.train()
     acc = {"total": 0.0, "val": 0.0, "reg_val": 0.0, "fc": 0.0, "voice": 0.0, "lay": 0.0, "kit": 0.0, "kl": 0.0, "w_mean": 0.0, "w_max": 0.0}
-    for step in range(1, phase2_steps + 1):
+    if done[2]:
+        acc = acc_saved
+    elif policy_scale > 0.0 and not calibrated:
+        calibrated = True
+        save_state()
+    for step in range(done[2] + 1, phase2_steps + 1):
         p2_prog = (step - 1) / max(1, phase2_steps - 1)
         cur_kit_w = kw_end + (kit_weight - kw_end) * 0.5 * (1.0 + math.cos(math.pi * p2_prog))
         opt.zero_grad(set_to_none=True)
@@ -1508,7 +1575,8 @@ def train_xxl_awr(
         sched.step()
         if step % 16 == 0:
             stabilize_gru()
-        if policy_scale > 0.0 and recalibrate_mid and phase2_steps >= 200 and step == phase2_steps // 2:
+        recalibrate = policy_scale > 0.0 and recalibrate_mid and phase2_steps >= 200 and step == phase2_steps // 2
+        if recalibrate:
             print("  [Mid-Phase-2 Advantage Recalibration]", flush=True)
             cal = archive.calibrate_advantages(om, dev, chunk_len=chunk_len, beta=beta, max_weight=max_weight,
                                                refresh_forecasts=refresh_forecasts)
@@ -1525,6 +1593,9 @@ def train_xxl_awr(
                   f"kl={row['kl']:.4f} w_avg={row['w_mean']:.2f} lr={row['lr']:.2e} | {dt:.0f}s vram={vram:.2f}GB",
                   flush=True)
             acc = {k: 0.0 for k in acc}
+        done[2] = step
+        if recalibrate or step % save_every == 0:
+            save_state()
 
     for pname, p in om.named_parameters():
         if not bool(torch.isfinite(p).all()):
@@ -1570,5 +1641,7 @@ def train_xxl_awr(
     partial.replace(out_path)
     hist_path = out_path.with_suffix(".history.json")
     hist_path.write_text(json.dumps({"history": history, "final_cal": final_cal}, indent=2))
+    if state_path is not None:
+        state_path.unlink(missing_ok=True)
     print(f"\nSaved {size.upper()} AWR checkpoint -> {out_path} ({time.perf_counter() - t_start:.1f}s)", flush=True)
     return {"out_path": str(out_path), "final_cal": final_cal, "elapsed_s": round(time.perf_counter() - t_start, 1)}

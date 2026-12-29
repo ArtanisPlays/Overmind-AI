@@ -1,5 +1,8 @@
 """Smoke and math tests for v20 variable-size episodic offline archive recording and AWR training."""
 
+import json
+
+import pytest
 import torch
 
 from overmind import brain as b
@@ -239,3 +242,46 @@ def test_elite_voice_filter_ignores_non_elite_episodes():
         _, m_elite = off.awr_loss(om, {**base, "voice_elite": torch.ones((T, B), dtype=torch.bool)}, use_awr=True)
     assert m_none["voice"] < 0.05
     assert m_elite["voice"] > 10.0 * m_none["voice"]
+
+
+@pytest.mark.parametrize("crash_after", [1, 3, 4, 6])
+def test_interrupted_training_continues_exactly(tmp_path, monkeypatch, request, crash_after):
+    """Losing the machine in either phase must give the same brain as an undisturbed run."""
+    threads = torch.get_num_threads()
+    request.addfinalizer(lambda: torch.set_num_threads(threads))
+    torch.set_num_threads(1)  # multithreaded sums on the CPU aren't repeatable to the last bit
+    shard = tmp_path / "s.pt"
+    off.record_shard(None, shard, seeds=[1, 2], thoughts=16, map_size=64, size="standard", device="cpu", log_every=0)
+
+    def train(name, **options):
+        return off.train_xxl_awr([shard], None, tmp_path / f"{name}.pt", size="standard", phase1_steps=3, phase2_steps=5,
+                                 grad_accum=1, batch_size=2, chunk_len=8, device="cpu", log_every=2,
+                                 final_calibration=False, **options)
+
+    train("whole")
+    state = tmp_path / "state.pt"
+    real, calls = off.awr_loss, 0
+
+    def crashing(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls > crash_after:
+            raise KeyboardInterrupt
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(off, "awr_loss", crashing)
+    with pytest.raises(KeyboardInterrupt):
+        train("resumed", state_path=state, save_every=1)
+    monkeypatch.setattr(off, "awr_loss", real)
+    assert state.exists()
+    with pytest.raises(ValueError, match="lr"):
+        train("resumed", state_path=state, save_every=1, lr=1e-5)
+    train("resumed", state_path=state, save_every=1)
+    assert not state.exists()
+
+    whole, resumed = (b.read_checkpoint(tmp_path / f"{name}.pt", "cpu") for name in ("whole", "resumed"))
+    for key, value in whole["brain"].items():
+        assert torch.equal(value, resumed["brain"][key]), key
+    rows = [json.loads((tmp_path / f"{name}.history.json").read_text())["history"] for name in ("whole", "resumed")]
+    for one, other in zip(*rows, strict=True):
+        assert {**one, "elapsed_s": 0} == {**other, "elapsed_s": 0}

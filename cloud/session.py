@@ -1,0 +1,184 @@
+"""One generation on a rented GPU: measure, record, train XL and XXL on the same data, evaluate.
+
+Started by bootstrap.py on the VM. Every stage skips work that is already on disk, so running it again continues.
+"""
+
+import argparse
+import json
+import math
+import sys
+import time
+import traceback
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+import numpy as np
+import torch
+
+import evaluate as ev
+from overmind import offline, parallel
+
+EVAL_ISLANDS = range(20000, 20128)
+FIRST_SEED = 30000  # recordings must never share islands with an evaluation
+
+
+def _speed(checkpoint, folder, index, count, seconds):
+    """World-ticks per second of one recorder while `count` of them run together."""
+    hive = offline._RecordingHive(Path(checkpoint), mode="fresh", seeds=[90000 + 100 * index + k for k in range(32)],
+                                  scatter=0.0, sample_lay=True, kit_noise_scale=0.7, map_size=64)
+    try:
+        for _ in range(80):
+            hive.tick()
+        (Path(folder) / str(index)).touch()
+        deadline = time.time() + 300
+        while len(list(Path(folder).iterdir())) < count:
+            if time.time() > deadline:
+                raise TimeoutError("the other recorders never got ready")
+            time.sleep(0.05)
+        start, ticks = time.perf_counter(), 0
+        while time.perf_counter() - start < seconds:
+            hive.tick()
+            ticks += 1
+        return ticks * 32 / (time.perf_counter() - start)
+    finally:
+        hive.pool.shutdown()
+
+
+def choose_workers(args) -> int:
+    path = args.out / "workers.json"
+    if path.exists():
+        return json.loads(path.read_text())["workers"]
+    speeds = {}
+    for count in args.try_workers:
+        folder = args.shards / f"ready_{count}_{time.time_ns()}"
+        folder.mkdir(parents=True)
+        jobs = [dict(checkpoint=args.checkpoint, folder=folder, index=i, count=count, seconds=args.bench_seconds)
+                for i in range(count)]
+        speeds[count] = sum(parallel.run_jobs(_speed, jobs, workers=count))
+        print(f"  {count:2d} workers: {speeds[count]:7.0f} world-ticks/s", flush=True)
+    best = max(speeds.values())
+    workers = min(count for count, speed in speeds.items() if speed >= 0.95 * best)
+    path.write_text(json.dumps({"workers": workers, "speeds": speeds}))
+    return workers
+
+
+def record(args, workers) -> list[Path]:
+    """60% of the islands are 64x64, 20% are 96x96 and 20% are 128x128. Every fourth shard has Frontier Raids."""
+    jobs, seed = [], FIRST_SEED
+    for map_size, share, size in ((64, 0.6, 32), (96, 0.2, 16), (128, 0.2, 16)):
+        for i in range(max(1, round(args.islands * share / size))):
+            jobs.append(dict(teacher_path=args.checkpoint, out_path=args.shards / f"g2_{map_size}_{i:03d}.pt",
+                             seeds=list(range(seed, seed + size)), map_size=map_size, thoughts=args.thoughts,
+                             kit_noise_scale=0.7, sample_kit=True, frontier_raids=i % 4 == 3, log_every=0))
+            seed += size
+    metas = parallel.record_shards(jobs, workers=workers)
+    (args.out / "recording.json").write_text(json.dumps(metas))
+    print(f"  {len(jobs)} shards, {seed - FIRST_SEED} islands, mean acquired {np.mean([m['mean_ep_acquired'] for m in metas]):.0f}",
+          flush=True)
+    return [job["out_path"] for job in jobs]
+
+
+def train(args, size, shards) -> Path:
+    out = args.out / f"{size}.pt"
+    if out.exists():
+        return out
+    live = sum(int(torch.load(p, map_location="cpu", weights_only=True, mmap=True)["valid_ep"].sum()) for p in shards)
+    accum, batch, chunk = 4, args.batch_size, 64
+    steps = max(4, math.ceil(args.epochs * live / (accum * batch * chunk)))
+    warm = max(1, steps // 8)
+    print(f"  {size}: {live:,} thoughts from living hives, {steps:,} steps for {args.epochs} passes", flush=True)
+    # XL continues from the teacher. XXL can't, so it starts fresh and is also pulled towards the teacher.
+    start = dict(resume_from=args.checkpoint) if size == "xl" else dict(teacher_ckpt=args.checkpoint, kl_weight=0.2)
+    offline.train_xxl_awr(
+        shards, None if size == "xl" else args.checkpoint, out, size=size, **start,
+        phase1_steps=warm, phase2_steps=steps - warm, grad_accum=accum, batch_size=batch, chunk_len=chunk, lr=args.lr,
+        kit_weight=12.0, kit_weight_end=3.0, kit_lr_mult=5.0, freeze_kit_std=True, seed=2402,
+        final_calibration=False, state_path=args.out / f"{size}.state.pt", save_every=args.save_every)
+    return out
+
+
+def _los(difference, rng) -> float:
+    means = difference[rng.integers(0, len(difference), (20000, len(difference)))].mean(1)
+    return float(((means > 0).mean() + 0.5 * (means == 0).mean()) * 100)
+
+
+def compare(args, workers, brains):
+    path = args.out / "evaluation.json"
+    if not path.exists():
+        names, jobs = [], []
+        for brain, checkpoint in brains.items():
+            for kits in (1.0, 0.0):
+                names.append(f"{brain} 64 {'kits' if kits else 'no kits'}")
+                jobs.append(dict(path=checkpoint, islands=EVAL_ISLANDS[:args.eval_islands], map_size=64, ticks=args.eval_ticks,
+                                 use_starter_kits=True, kit_scale=kits))
+            for map_size in (96, 128):
+                names.append(f"{brain} {map_size} kits")
+                jobs.append(dict(path=checkpoint, islands=EVAL_ISLANDS[:args.eval_islands // 2], map_size=map_size,
+                                 ticks=args.eval_ticks, use_starter_kits=True))
+        results = ev.evaluate_many(jobs, workers=workers)
+        partial = path.with_suffix(".partial")
+        partial.write_text(json.dumps(dict(zip(names, results))))
+        partial.replace(path)
+    acquired = {name: np.array([row["acquired_biomass"] for row in result["islands"]])
+                for name, result in json.loads(path.read_text()).items()}
+    rng = np.random.default_rng(0)
+    for name, a in acquired.items():
+        print(f"  {name:18s} mean {a.mean():6.0f} +- {1.96 * a.std(ddof=1) / len(a) ** 0.5:4.0f}  median {np.median(a):6.0f}  n={len(a)}")
+    pairs = [(f"{x} {m} kits", f"{y} {m} kits") for m in (64, 96, 128) for x, y in (("xl", "gen1"), ("xxl", "gen1"), ("xxl", "xl"))]
+    pairs += [(f"{x} 64 kits", f"{x} 64 no kits") for x in brains]
+    for x, y in pairs:
+        if x in acquired and y in acquired:
+            d = acquired[x] - acquired[y]
+            print(f"  LOS {_los(d, rng):5.1f}%  {x} over {y}: {d.mean():+.0f} +- {1.96 * d.std(ddof=1) / len(d) ** 0.5:.0f}", flush=True)
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--checkpoint", type=Path, required=True)
+    p.add_argument("--out", type=Path, required=True, help="small results: checkpoints, training state and reports")
+    p.add_argument("--shards", type=Path, required=True, help="recorded islands, about 12 MB each")
+    p.add_argument("--islands", type=int, default=1280)
+    p.add_argument("--thoughts", type=int, default=2500)
+    p.add_argument("--epochs", type=float, default=2.5)
+    p.add_argument("--batch-size", type=int, default=4)
+    p.add_argument("--lr", type=float, default=2.5e-4)
+    p.add_argument("--save-every", type=int, default=100)
+    p.add_argument("--sizes", nargs="+", default=["xl", "xxl"], choices=("xl", "xxl"))
+    p.add_argument("--try-workers", type=int, nargs="+", default=[4, 8, 16, 24, 32])
+    p.add_argument("--bench-seconds", type=float, default=15)
+    p.add_argument("--eval-islands", type=int, default=128)
+    p.add_argument("--eval-ticks", type=int, default=20000)
+    args = p.parse_args()
+    args.out.mkdir(parents=True, exist_ok=True)
+    args.shards.mkdir(parents=True, exist_ok=True)
+    started = time.time()
+
+    def status(stage, **more):
+        partial = args.out / "status.partial"
+        partial.write_text(json.dumps({"stage": stage, "minutes": round((time.time() - started) / 60, 1), **more}))
+        partial.replace(args.out / "status.json")
+        print(f"\n[{(time.time() - started) / 60:6.1f} min] {stage}", flush=True)
+
+    try:
+        status("choosing the number of workers")
+        workers = choose_workers(args)
+        status(f"recording with {workers} workers")
+        shards = record(args, workers)
+        brains = {"gen1": args.checkpoint}
+        for size in args.sizes:
+            status(f"training {size}")
+            brains[size] = train(args, size, shards)
+        status("evaluating")
+        torch.cuda.empty_cache()
+        compare(args, workers, brains)
+        status("done")
+    except BaseException as error:
+        status("failed", error=f"{type(error).__name__}: {error}")
+        traceback.print_exc()
+        raise
+
+
+if __name__ == "__main__":
+    main()
