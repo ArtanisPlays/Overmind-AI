@@ -510,14 +510,12 @@ class ReplayArchive:
                 self.windows.append((si, wi, w_max_start, w_live))
             total_thoughts += usable * n_w
         self.total_usable_thoughts = total_thoughts
-        win_w = np.array([w_live for (_, _, _, w_live) in self.windows], dtype=np.float64)
-        self._win_probs = win_w / win_w.sum()
 
     def sample_batch(self, batch_size: int | None, rng: np.random.Generator, device: torch.device,
-                     cold_start_prob: float = 0.25):
+                     cold_start_prob: float = 0.45):
         """Sample (T=chunk_len, B=batch_size) causal chunks (same map_size within a microbatch)."""
         t_len = self.chunk_len
-        first_idx = int(rng.choice(len(self.windows), p=self._win_probs))
+        first_idx = int(rng.integers(0, len(self.windows)))
         target_reg = self.shards[self.windows[first_idx][0]]["n_reg"]
         if batch_size is None:
             batch_size = 8 if target_reg <= 4 else (4 if target_reg <= 8 else (2 if target_reg <= 12 else 1))
@@ -525,10 +523,7 @@ class ReplayArchive:
             picks = [first_idx]
         else:
             same = [i for i, (si, _, _, _) in enumerate(self.windows) if self.shards[si]["n_reg"] == target_reg]
-            same_p = self._win_probs[same]
-            same_p = same_p / same_p.sum()
-            extra = rng.choice(same, size=batch_size - 1, replace=True, p=same_p).tolist()
-            picks = [first_idx] + extra
+            picks = [first_idx] + [same[int(rng.integers(0, len(same)))] for _ in range(batch_size - 1)]
 
         nears, globs, raws = [], [], []
         act_l, knd_l, reg_l, stn_l, mph_l, tz_l, leg_l, mw_l = [], [], [], [], [], [], [], []
@@ -596,6 +591,8 @@ class ReplayArchive:
         overmind.eval()
         recall_size = overmind.recall.hidden_size
         all_adv = []
+        all_adv_open = []
+        all_adv_late = []
         per_shard = {}
         for d in self.shards:
             t_len, n_w = d["biomass"].shape
@@ -644,6 +641,14 @@ class ReplayArchive:
                 v_mask = torch.ones((usable, n_w), dtype=torch.bool)
             adv_u = raw_adv[:usable][v_mask]
             all_adv.append(adv_u)
+            if "cer" in d:
+                cer_u = d["cer"][:usable]
+                m_open = v_mask & (cer_u == 0)
+                m_late = v_mask & (cer_u > 0)
+                if bool(m_open.any()):
+                    all_adv_open.append(raw_adv[:usable][m_open])
+                if bool(m_late.any()):
+                    all_adv_late.append(raw_adv[:usable][m_late])
             ret_u = d["returns"][:usable][v_mask]
             vp_u = v_pred[:usable][v_mask]
             corr = float(torch.corrcoef(torch.stack((ret_u, vp_u)))[0, 1].item()) if ret_u.numel() > 1 and ret_u.std() > 1e-6 else 0.0
@@ -658,9 +663,19 @@ class ReplayArchive:
         cat_adv = torch.cat(all_adv)
         mean_a = float(cat_adv.mean().item())
         std_a = max(float(cat_adv.std().item()), 1e-4)
+        use_phase_norm = bool(all_adv_open and all_adv_late)
+        if use_phase_norm:
+            cat_o = torch.cat(all_adv_open)
+            cat_l = torch.cat(all_adv_late)
+            mean_o, std_o = float(cat_o.mean().item()), max(float(cat_o.std().item()), 1e-4)
+            mean_l, std_l = float(cat_l.mean().item()), max(float(cat_l.std().item()), 1e-4)
         all_w = []
         for d in self.shards:
-            d["adv"] = (d["adv"] - mean_a) / std_a
+            if use_phase_norm and "cer" in d:
+                is_late = d["cer"] > 0
+                d["adv"] = torch.where(is_late, (d["adv"] - mean_l) / std_l, (d["adv"] - mean_o) / std_o)
+            else:
+                d["adv"] = (d["adv"] - mean_a) / std_a
             usable = max(1, d["biomass"].shape[0] - self.tail_guard)
             v_mask = d["valid_ep"][:usable] if "valid_ep" in d else torch.ones((usable, d["biomass"].shape[1]), dtype=torch.bool)
             if not bool(v_mask.any()):
@@ -692,8 +707,10 @@ def awr_loss(
     reg_value_weight: float = 2.0,
     forecast_weight: float = 1.0,
     voice_weight: float = 2.0,
+    teacher_overmind: b.Overmind | None = None,
+    kl_weight: float = 0.0,
 ) -> tuple[torch.Tensor, dict[str, float]]:
-    """Compute unified v20 AWR loss across worth, region_worth, absorbed forecast_head, voice, and laying."""
+    """Compute unified v21 AWR loss (+ optional frozen teacher KL distillation) across all Overmind heads."""
     views = reconstruct_views(batch["near"], batch["globals"])
     t_len, b_sz = views.shape[:2]
     n_reg = views.shape[-1]
@@ -703,6 +720,14 @@ def awr_loss(
 
     with torch.autocast(device.type, torch.bfloat16, enabled=device.type == "cuda"):
         raw, laying, _ = overmind(views, recall0)
+
+    t_raw = None
+    t_laying = None
+    if teacher_overmind is not None and kl_weight > 0.0:
+        t_rec0 = torch.zeros((b_sz, n_tok, teacher_overmind.recall.hidden_size), device=device)
+        with torch.no_grad(), torch.autocast(device.type, torch.bfloat16, enabled=device.type == "cuda"):
+            t_raw, t_laying, _ = teacher_overmind(views, t_rec0)
+        t_raw = t_raw.float()
 
     raw = raw.float()
     worth = laying[2].float()
@@ -738,9 +763,10 @@ def awr_loss(
     voice_err = F.smooth_l1_loss(raw, target_raw, reduction="none", beta=0.5).mean(dim=(1, 2, 3))
     voice_loss = (voice_err * w_norm).sum() / n_valid + b.CALM * raw.square().mean()
 
-    # 4. Laying + morph + trait heads.
+    # 4. Laying + morph + trait heads (+ optional frozen teacher KL distillation).
     active = (batch["lay_active"].flatten() & valid).nonzero().flatten()
     lay_loss = torch.zeros((), device=device)
+    kl_loss = torch.zeros((), device=device)
     if len(active):
         lay_act = (*[t.float()[active] for t in laying[:5]], laying[5].float(),
                    laying[6].float()[active], laying[7].float()[active])
@@ -783,11 +809,32 @@ def awr_loss(
         ent_morph = (torch.where(is_f, -(mf_lp.exp() * mf_lp).sum(1), -(mw_lp.exp() * mw_lp).sum(1)) * hatches).sum() / hatches.sum().clamp_min(1.0)
         lay_loss = l_what + 0.5 * l_where + 0.25 * l_strain + 0.5 * l_morph + 0.25 * l_trait - 0.005 * ent_what - 0.005 * ent_morph
 
+        if t_laying is not None and kl_weight > 0.0:
+            t_act = (*[t.float()[active] for t in t_laying[:5]], t_laying[5].float(),
+                     t_laying[6].float()[active], t_laying[7].float()[active])
+            t_what_lp, t_where_lp = b.laying_logp(t_act, legal, may_wait)
+            t_wp = t_what_lp.exp()
+            kl_what = torch.where(t_wp > 1e-8, t_wp * (t_what_lp - what_lp), torch.zeros_like(t_wp)).sum(1).mean()
+            t_place = t_where_lp[rows, kind.clamp(max=w.N_BROODS - 1)]
+            # Mask -inf illegal cells safely when computing KL(t_place || place).
+            t_pp = t_place.exp()
+            kl_where_vec = torch.where(t_pp > 1e-8, t_pp * (t_place - place), torch.zeros_like(t_pp)).sum(1)
+            kl_where = (kl_where_vec * laid).sum() / laid.sum().clamp_min(1.0)
+            t_mw_lp = F.log_softmax(t_act[6], 1)
+            t_mf_lp = F.log_softmax(t_act[7], 1)
+            kl_mw = (t_mw_lp.exp() * (t_mw_lp - mw_lp)).sum(1)
+            kl_mf = (t_mf_lp.exp() * (t_mf_lp - mf_lp)).sum(1)
+            kl_morph = (torch.where(is_f, kl_mf, kl_mw) * hatches).sum() / hatches.sum().clamp_min(1.0)
+            t_mu = t_act[4][rows, region, t_slot]
+            kl_trait = (F.mse_loss(mu, t_mu, reduction="none").sum(-1) * hatches).sum() / hatches.sum().clamp_min(1.0)
+            kl_v = (F.smooth_l1_loss(raw, t_raw, reduction="none", beta=0.5).mean(dim=(1, 2, 3)) * valid).sum() / n_valid
+            kl_loss = kl_what + 0.5 * kl_where + 0.25 * kl_morph + 0.25 * kl_trait + 0.5 * kl_v
+
     critic_total = value_weight * val_loss + reg_value_weight * reg_loss + forecast_weight * fc_loss
-    total = critic_total + policy_scale * (voice_weight * voice_loss + lay_loss)
+    total = critic_total + policy_scale * (voice_weight * voice_loss + lay_loss) + kl_weight * kl_loss
     values = torch.stack((total.detach(), val_loss.detach(), reg_loss.detach(), fc_loss.detach(),
-                          voice_loss.detach(), lay_loss.detach(), w_norm.sum() / n_valid, w_norm.max()))
-    metrics = dict(zip(("total", "val", "reg_val", "fc", "voice", "lay", "w_mean", "w_max"), values.tolist()))
+                          voice_loss.detach(), lay_loss.detach(), kl_loss.detach(), w_norm.sum() / n_valid, w_norm.max()))
+    metrics = dict(zip(("total", "val", "reg_val", "fc", "voice", "lay", "kl", "w_mean", "w_max"), values.tolist()))
     return total, metrics
 
 
@@ -798,6 +845,8 @@ def train_xxl_awr(
     *,
     size: str = "xxl",
     resume_from: Path | None = None,
+    teacher_ckpt: Path | None = None,
+    kl_weight: float = 0.0,
     phase1_steps: int = 240,
     phase2_steps: int = 960,
     grad_accum: int = 2,
@@ -854,6 +903,16 @@ def train_xxl_awr(
     n_params = sum(p.numel() for p in om.parameters())
     print(f"Target {size.upper()} Overmind: {n_params:,} parameters.", flush=True)
 
+    teacher_om = None
+    if teacher_ckpt is not None and kl_weight > 0.0:
+        t_size = b.save_size(teacher_ckpt)
+        t_brain = b.Brain(t_size).to(dev)
+        t_brain.load_state_dict(b.read_checkpoint(teacher_ckpt, "cpu")["brain"])
+        teacher_om = t_brain.overmind.eval()
+        for p in teacher_om.parameters():
+            p.requires_grad_(False)
+        print(f"Loaded frozen {t_size.upper()} teacher Overmind from {teacher_ckpt} (kl_weight={kl_weight}).", flush=True)
+
     recall_w = [p for n, p in om.named_parameters() if n.startswith("recall.weight")]
     think_w = [p for n, p in om.named_parameters()
                if n.startswith(("think.block.", "temporal.layers.")) and p.ndim >= 2]
@@ -896,7 +955,8 @@ def train_xxl_awr(
             opt.zero_grad(set_to_none=True)
             for _ in range(grad_accum):
                 batch = archive.sample_batch(batch_size, rng, dev)
-                loss, m = awr_loss(om, batch, use_awr=False, policy_scale=0.35)
+                loss, m = awr_loss(om, batch, use_awr=False, policy_scale=0.35,
+                                   teacher_overmind=teacher_om, kl_weight=kl_weight)
                 (loss / grad_accum).backward()
                 for k in acc:
                     acc[k] += m[k] / grad_accum
@@ -933,7 +993,8 @@ def train_xxl_awr(
         for _ in range(grad_accum):
             batch = archive.sample_batch(batch_size, rng, dev)
             loss, m = awr_loss(om, batch, beta=beta, max_weight=max_weight,
-                               global_w_mean=archive.global_w_mean, use_awr=True, policy_scale=1.0)
+                               global_w_mean=archive.global_w_mean, use_awr=True, policy_scale=1.0,
+                               teacher_overmind=teacher_om, kl_weight=kl_weight)
             (loss / grad_accum).backward()
             for k in acc:
                 acc[k] += m[k] / grad_accum

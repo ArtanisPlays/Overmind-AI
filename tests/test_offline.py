@@ -132,3 +132,35 @@ def test_calibrate_advantages_ignores_post_defeat_frames(tmp_path):
     assert sinfo["valid_frac"] == 0.25
     # Valid frames have returns [4, 3, 2, 1] -> mean = 2.5 -> 250.0 (unmasked would be 62.5)
     assert abs(sinfo["mean_G"] - 250.0) < 1e-2
+
+
+def test_teacher_kl_distillation_with_illegal_masks_is_finite():
+    """Distilling a larger teacher into a smaller student must produce finite loss & grads even with illegal actions."""
+    torch.manual_seed(0)
+    teacher = b.Overmind("large").eval()
+    student = b.Overmind("standard").train()
+    T, B, R = 4, 2, 4
+    legal = torch.zeros((T, B, b.w.N_BROODS, R * R), dtype=torch.bool)
+    legal[:, :, 0, :4] = True  # only workers legal in first 4 regions; fighters & outposts illegal
+    batch = {
+        "near": torch.randn(T, B, b.KNOWN + 2, R, R),
+        "globals": torch.randn(T, B, b.GLOBALS),
+        "raw_voice": torch.randn(T, B, b.MESSAGES, R, R),
+        "lay_active": torch.ones((T, B), dtype=torch.bool),
+        "lay_kind": torch.zeros((T, B), dtype=torch.long),
+        "lay_region": torch.zeros((T, B), dtype=torch.long),
+        "lay_strain": torch.zeros((T, B), dtype=torch.long),
+        "lay_morph": torch.zeros((T, B), dtype=torch.long),
+        "lay_trait_z": torch.zeros((T, B, b.w.N_TRAITS)),
+        "lay_legal": legal,
+        "lay_may_wait": torch.zeros((T, B), dtype=torch.bool),  # may_wait=False tests -inf masking
+        "returns": torch.ones((T, B)) * 5.0,
+        "reg_returns": torch.zeros((T, B, R, R)),
+        "horizon_targets": torch.ones((T, B, len(b.HORIZONS))) * 5.0,
+        "adv": torch.ones((T, B)) * 0.5,
+        "valid": torch.ones((T, B), dtype=torch.bool),
+    }
+    loss, m = off.awr_loss(student, batch, teacher_overmind=teacher, kl_weight=0.5)
+    assert torch.isfinite(loss) and m["kl"] >= 0.0
+    loss.backward()
+    assert all(torch.isfinite(p.grad).all() for p in student.parameters() if p.grad is not None)
