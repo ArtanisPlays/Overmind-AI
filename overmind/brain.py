@@ -41,8 +41,8 @@ from . import world as w
 
 torch.set_float32_matmul_precision("high")  # plenty for this, and noticeably faster
 
-SAVE_VERSION = 23  # 23: Overmind Brood Starter-Kits (per-node equivariant drone reflexes + Cerebrate rally field) + 512-tick Grade Memory.
-LOADABLE_VERSIONS = (13, 14, 15, 16, 17, 18, 19, 20, 21, 22, SAVE_VERSION)
+SAVE_VERSION = 24  # 24: Compact 34-float equivariant Brood Starter-Kits (13 Worker + 11 Fighter + 10 Cerebrate field, zero dead dims).
+LOADABLE_VERSIONS = (13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, SAVE_VERSION)
 # 7: 4 identical strains. 8: fixed 4 morphs. 9: continuous egg traits + micro.
 # 10: swarm awareness + human colonies + GRU guardrail. 11: topographic elevation + day/night rhythms.
 # 12: Darwinian human camp lineages + archipelago gene pool. 13: 256x256 continent + Cerebrate tactical sub-brains.
@@ -104,26 +104,25 @@ CEREBRATE_WIDTH = 24  # compact ~11k-param tactical conv net per Brood (~33k tot
 CEREBRATE_SCALE = 0.55  # bounded local tactical amplitude inside each Brood's aura
 CEREBRATE_SCATTER = 0.25  # local tactical exploration noise inside Cerebrate auras
 OVERMIND_DRONE_VOICE = False  # Overmind is pure 5-year macro; Brood Cerebrates are the sole local tactical voice
-USE_STARTER_KITS = True  # v23: Overmind designs per-node Starter-Kit DNA (Worker + Fighter reflexes + Cerebrate field)
+USE_STARTER_KITS = True  # v24: Overmind designs compact 34-float per-node Starter-Kit DNA
 KIT_REVIEW_TICKS = 512  # 64 Overmind thoughts (half-season): review & re-mutate each living node's Starter-Kit
 KIT_REVIEW_THOUGHTS = KIT_REVIEW_TICKS // THOUGHT_EVERY
-# Blocked and critter-occupied tiles are illegal moves, so `blocked[d]` and `critter[d]` would read 0 on every legal
-# move `d`. Kits instead feel what is directly BEHIND the move: an adjacent predator pushes straight away from itself.
-KIT_DIR_FEAT = 9  # blocked_opp, food, meat, critter_opp, home_d, trail0..2_d, cereb_rally_d
-KIT_RALLY_FEAT = 8  # index of cereb_rally_d (the Core has no rally field, so this input is silent in Core kits)
-KIT_BODY_FEAT = 8  # energy-0.5, health-0.5, load-0.5, food_here, meat_here, allies_near, fighters_near, critter_near
-KIT_RANK = 2  # rank-2 bilinear body x direction interaction (zero hand-picked pairs)
-CASTE_KIT_DIM = (
-    KIT_DIR_FEAT
-    + KIT_RANK * KIT_BODY_FEAT
-    + KIT_RANK * KIT_DIR_FEAT
-    + 3 * (1 + KIT_BODY_FEAT)
-    + 3 * (1 + KIT_RANK)
-)  # 79 floats per caste (rotation-equivariant movement + EAT/ATTACK/GATHER + pheromone signals)
-CEREB_FIELD_CHANNELS = (1, 2, 5, 6, w.NEST_CHANNEL, w.FIGHTER_CHANNEL, w.COLONY_CHANNEL, w.CASUALTY_CHANNEL)
-CEREB_KIT_DIM = 2 * len(CEREB_FIELD_CHANNELS)  # 16 floats: 8 Worker + 8 Fighter fine-grid spatial field weights
-KIT_DIM = 2 * CASTE_KIT_DIM + CEREB_KIT_DIM  # 174 floats total per Core/Cerebrate Starter-Kit
-KIT_LOGSTD_INIT = -1.2  # std ~0.30 raw, ~0.8 executed after KIT_BOUND * tanh
+# Compact, zero-dead-dim, 4-way rotation-equivariant Brood Starter-Kit (34 floats total):
+#   Worker  (0..12,  13 floats): dir(food, meat, home, crit_opp, rally), load*(food, home),
+#                                GATHER(bias, load-0.5, food_here), EAT(bias, energy-0.5), ATTACK(bias)
+#   Fighter (13..23, 11 floats): dir(meat, home, crit_opp, rally),
+#                                ATTACK(bias, hp-0.5, allies_near, crit_near), EAT(bias, energy-0.5, hp-0.5)
+#   Cerebrate field (24..33, 10 floats): 5 Worker spatial channels + 5 Fighter spatial channels
+W_KIT_DIM = 13
+F_KIT_DIM = 11
+W_KIT_RALLY_IDX = 4
+F_KIT_RALLY_IDX = W_KIT_DIM + 3
+CEREB_W_CHANNELS = (1, 2, 5, 6, w.NEST_CHANNEL)  # food, meat, critter_size, critter_speed, nest
+CEREB_F_CHANNELS = (5, 6, w.NEST_CHANNEL, w.COLONY_CHANNEL, w.FIGHTER_CHANNEL)  # c_size, c_spd, nest, colony, fighters
+CEREB_KIT_OFFSET = W_KIT_DIM + F_KIT_DIM
+CEREB_KIT_DIM = len(CEREB_W_CHANNELS) + len(CEREB_F_CHANNELS)  # 10 floats: 5 Worker + 5 Fighter spatial field weights
+KIT_DIM = CEREB_KIT_OFFSET + CEREB_KIT_DIM  # 34 floats total (22 active for Core, 34 for Cerebrates)
+KIT_LOGSTD_INIT = -1.1  # std ~0.33 raw, ~0.90 executed after KIT_BOUND * tanh
 KIT_LOGSTD_RANGE = (-1.8, 0.0)
 KIT_BOUND = 3.0  # smooth tanh bound on executed kit parameters
 KIT_HIDDEN = 256  # Overmind per-node kit generator hidden width
@@ -877,13 +876,11 @@ class Brain(nn.Module):
 
 
 def _core_kit_mask() -> np.ndarray:
-    """Which kit floats can influence drones of a Core kit: everything but the rally inputs and the Cerebrate field."""
+    """Which kit floats can influence drones of a Core kit: all 22 non-Cerebrate instincts."""
     mask = np.ones(KIT_DIM, dtype=np.bool_)
-    mask[2 * CASTE_KIT_DIM:] = False
-    for base in (0, CASTE_KIT_DIM):
-        u_dir = base + KIT_DIR_FEAT + KIT_RANK * KIT_BODY_FEAT
-        mask[base + KIT_RALLY_FEAT] = False
-        mask[[u_dir + k * KIT_DIR_FEAT + KIT_RALLY_FEAT for k in range(KIT_RANK)]] = False
+    mask[CEREB_KIT_OFFSET:] = False
+    mask[W_KIT_RALLY_IDX] = False
+    mask[F_KIT_RALLY_IDX] = False
     return mask
 
 
@@ -898,75 +895,70 @@ def kit_dim_mask(is_core: torch.Tensor) -> torch.Tensor:
 
 def kit_action_logp(stats: torch.Tensor, kit_exec: torch.Tensor,
                     cereb_call: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor]:
-    """Evaluate v23 rotation-equivariant Brood Starter-Kit DNA in PyTorch (bit-equivalent to CPU Numba).
+    """Evaluate v24 compact 34-float rotation-equivariant Brood Starter-Kit DNA in PyTorch (bit-equivalent to Numba).
 
-    stats:    (N, >= N_SENSES)
-    kit_exec: (N, KIT_DIM) bounded active kit (= KIT_BOUND * tanh(kit_raw))
+    stats:      (N, >= N_SENSES)
+    kit_exec:   (N, KIT_DIM=34) bounded active kit (= KIT_BOUND * tanh(kit_raw))
     cereb_call: optional (N, 2) owning Cerebrate's local rally vector (dy, dx) * aura
     """
     senses = stats[:, :w.N_SENSES]
+    n = len(senses)
+    dev, dtype = senses.device, senses.dtype
     is_f = senses[:, w.KIND] > 0.5
-    k_w = kit_exec[:, :CASTE_KIT_DIM]
-    k_f = kit_exec[:, CASTE_KIT_DIM:2 * CASTE_KIT_DIM]
-    k = torch.where(is_f[:, None], k_f, k_w)
-
-    # Unpack caste parameters (79 floats): w_dir(9), u_body(2,8), u_dir(2,9), w_act(3,9), w_sig(3,3).
-    o0 = KIT_DIR_FEAT
-    o1 = o0 + KIT_RANK * KIT_BODY_FEAT
-    o2 = o1 + KIT_RANK * KIT_DIR_FEAT
-    o3 = o2 + 3 * (1 + KIT_BODY_FEAT)
-    w_dir = k[:, :o0]
-    u_body = k[:, o0:o1].view(-1, KIT_RANK, KIT_BODY_FEAT)
-    u_dir = k[:, o1:o2].view(-1, KIT_RANK, KIT_DIR_FEAT)
-    w_act = k[:, o2:o3].view(-1, 3, 1 + KIT_BODY_FEAT)
-    w_sig = k[:, o3:CASTE_KIT_DIM].view(-1, 3, 1 + KIT_RANK)
-
-    around = senses[:, w.AROUND:w.AROUND + 16].view(-1, 4, 4)
-
-    # Centered body senses (N, 8).
-    x_body = torch.stack((
-        senses[:, w.ENERGY] - 0.5,
-        senses[:, w.HEALTH] - 0.5,
-        senses[:, w.LOAD] - 0.5,
-        senses[:, w.FOOD_HERE],
-        senses[:, w.MEAT_HERE],
-        senses[:, w.ALLIES_NEAR],
-        senses[:, w.FIGHTERS_NEAR],
-        around[:, :, 3].amax(dim=1),
-    ), dim=-1)
-    b_lat = torch.tanh(torch.bmm(u_body, x_body.unsqueeze(-1)).squeeze(-1))  # (N, 2)
-    eff_w = w_dir + torch.bmm(b_lat.unsqueeze(1), u_dir).squeeze(1)  # (N, 9)
-
-    # 4-way rotation-equivariant directional features (N, 4, 9) for UP, DOWN, LEFT, RIGHT.
+    around = senses[:, w.AROUND:w.AROUND + 16].view(n, 4, 4)
     behind = around[:, (1, 0, 3, 2)]  # opp(UP)=DOWN, opp(DOWN)=UP, opp(LEFT)=RIGHT, opp(RIGHT)=LEFT
-    near = torch.stack((behind[:, :, 0], around[:, :, 1], around[:, :, 2], behind[:, :, 3]), dim=-1)
+
+    food_d = around[:, :, 1]
+    meat_d = around[:, :, 2]
+    crit_opp_d = behind[:, :, 3]
     home_s = senses[:, w.HOME]
-    home_dy = home_s * senses[:, w.HOME + 1]
-    home_dx = home_s * senses[:, w.HOME + 2]
-    home_d = torch.stack((-home_dy, home_dy, -home_dx, home_dx), dim=-1)
-    tr_d = []
-    for p in range(w.PHEROMONES):
-        ts = senses[:, w.TRAIL + 3 * p]
-        tdy = ts * senses[:, w.TRAIL + 3 * p + 1]
-        tdx = ts * senses[:, w.TRAIL + 3 * p + 2]
-        tr_d.append(torch.stack((-tdy, tdy, -tdx, tdx), dim=-1))
+    h_dy = home_s * senses[:, w.HOME + 1]
+    h_dx = home_s * senses[:, w.HOME + 2]
+    home_d = torch.stack((-h_dy, h_dy, -h_dx, h_dx), dim=-1)
     if cereb_call is None:
-        r_d = torch.zeros_like(home_d)
+        rally_d = torch.zeros_like(home_d)
     else:
         rdy, rdx = cereb_call[:, 0], cereb_call[:, 1]
-        r_d = torch.stack((-rdy, rdy, -rdx, rdx), dim=-1)
-    x_dir = torch.cat((near, home_d.unsqueeze(-1), *(t.unsqueeze(-1) for t in tr_d), r_d.unsqueeze(-1)), dim=-1)
-    dir_logits = (x_dir * eff_w.unsqueeze(1)).sum(dim=-1)  # (N, 4)
+        rally_d = torch.stack((-rdy, rdy, -rdx, rdx), dim=-1)
 
-    # Scalar actions: EAT, ATTACK, GATHER (N, 3).
-    x_body_1 = torch.cat((torch.ones((len(senses), 1), device=senses.device, dtype=senses.dtype), x_body), dim=-1)
-    sc_logits = torch.bmm(w_act, x_body_1.unsqueeze(-1)).squeeze(-1)  # (N, 3)
+    e_c = senses[:, w.ENERGY] - 0.5
+    hp_c = senses[:, w.HEALTH] - 0.5
+    load_c = senses[:, w.LOAD] - 0.5
+    food_h = senses[:, w.FOOD_HERE]
+    allies = senses[:, w.ALLIES_NEAR]
+    crit_near = around[:, :, 3].amax(dim=1)
 
-    logits = torch.empty((len(senses), w.N_ACTIONS), device=senses.device, dtype=senses.dtype)
-    logits[:, w.EAT] = sc_logits[:, 0]
-    logits[:, w.UP:w.RIGHT + 1] = dir_logits
-    logits[:, w.ATTACK] = sc_logits[:, 1]
-    logits[:, w.GATHER] = sc_logits[:, 2]
+    kw = kit_exec[:, :W_KIT_DIM]
+    kf = kit_exec[:, W_KIT_DIM:CEREB_KIT_OFFSET]
+
+    # Worker logits (13 floats: 0..12).
+    w_dir = (
+        (kw[:, 0] + kw[:, 5] * load_c)[:, None] * food_d
+        + kw[:, 1:2] * meat_d
+        + (kw[:, 2] + kw[:, 6] * load_c)[:, None] * home_d
+        + kw[:, 3:4] * crit_opp_d
+        + kw[:, 4:5] * rally_d
+    )
+    w_gather = kw[:, 7] + kw[:, 8] * load_c + kw[:, 9] * food_h
+    w_eat = kw[:, 10] + kw[:, 11] * e_c
+    w_atk = kw[:, 12]
+
+    # Fighter logits (11 floats: 13..23).
+    f_dir = (
+        kf[:, 0:1] * meat_d
+        + kf[:, 1:2] * home_d
+        + kf[:, 2:3] * crit_opp_d
+        + kf[:, 3:4] * rally_d
+    )
+    f_atk = kf[:, 4] + kf[:, 5] * hp_c + kf[:, 6] * allies + kf[:, 7] * crit_near
+    f_eat = kf[:, 8] + kf[:, 9] * e_c + kf[:, 10] * hp_c
+    f_gather = torch.zeros(n, device=dev, dtype=dtype)
+
+    logits = torch.empty((n, w.N_ACTIONS), device=dev, dtype=dtype)
+    logits[:, w.EAT] = torch.where(is_f, f_eat, w_eat)
+    logits[:, w.UP:w.RIGHT + 1] = torch.where(is_f[:, None], f_dir, w_dir)
+    logits[:, w.ATTACK] = torch.where(is_f, f_atk, w_atk)
+    logits[:, w.GATHER] = torch.where(is_f, f_gather, w_gather)
 
     invalid = torch.zeros_like(logits, dtype=torch.bool)
     invalid[:, w.EAT] = senses[:, w.CAN_EAT] < 0.5
@@ -975,9 +967,9 @@ def kit_action_logp(stats: torch.Tensor, kit_exec: torch.Tensor,
     invalid[:, w.UP:w.RIGHT + 1] = around[:, :, 0] > 0.5
     logits = logits.masked_fill(invalid, -1e9)
 
-    b_lat_1 = torch.cat((torch.ones((len(senses), 1), device=senses.device, dtype=senses.dtype), b_lat), dim=-1)
-    tr_sig = torch.bmm(w_sig, b_lat_1.unsqueeze(-1)).squeeze(-1)  # (N, 3)
-    sig_logits = torch.cat((torch.zeros((len(senses), 1), device=senses.device, dtype=senses.dtype), tr_sig), dim=-1)
+    # Compact v24 kits emit silence (signal 0) cleanly with zero pheromone noise.
+    sig_logits = torch.full((n, w.N_SIGNALS), -1e9, device=dev, dtype=dtype)
+    sig_logits[:, 0] = 0.0
     return F.log_softmax(logits, dim=1), F.log_softmax(sig_logits, dim=1)
 
 
@@ -987,19 +979,12 @@ def _drone_act_kit_cpu(
     node_kits, node_rally, has_rally,
     out_actions, out_signals,
 ):
-    """Fused CPU per-node equivariant Brood Starter-Kit forward + Gumbel-max sampling."""
+    """Fused CPU per-node compact 34-float equivariant Brood Starter-Kit forward + Gumbel-max sampling."""
     population = 0
     inv_fine = 1.0 / CEREBRATE_CELL
     n_fine = node_rally.shape[2]
     max_fine = n_fine - 1.0
     max_fine_lo = n_fine - 2
-    x_body = np.empty(KIT_BODY_FEAT, np.float32)
-    b_lat = np.empty(KIT_RANK, np.float32)
-    eff_w = np.empty(KIT_DIR_FEAT, np.float32)
-    o0 = KIT_DIR_FEAT
-    o1 = o0 + KIT_RANK * KIT_BODY_FEAT
-    o2 = o1 + KIT_RANK * KIT_DIR_FEAT
-    o3 = o2 + 3 * (1 + KIT_BODY_FEAT)
 
     for ui in range(len(alive)):
         if not alive[ui]:
@@ -1012,7 +997,6 @@ def _drone_act_kit_cpu(
         if owner < 0 or owner >= w.MAX_NODES:
             owner = 0  # feral drones fall back to Core kit
         is_fighter = st[w.KIND] > 0.5
-        base = CASTE_KIT_DIM if is_fighter else 0
         kit = node_kits[wi, owner]
 
         # Sample owning Cerebrate's smooth local rally vector (dy, dx) inside its aura.
@@ -1053,111 +1037,110 @@ def _drone_act_kit_cpu(
                        + node_rally[wi, owner, fly + 1, flx, rc + 1] * cw10
                        + node_rally[wi, owner, fly + 1, flx + 1, rc + 1] * cw11)
 
-        # Centered body state (8).
-        x_body[0] = st[w.ENERGY] - 0.5
-        x_body[1] = st[w.HEALTH] - 0.5
-        x_body[2] = st[w.LOAD] - 0.5
-        x_body[3] = st[w.FOOD_HERE]
-        x_body[4] = st[w.MEAT_HERE]
-        x_body[5] = st[w.ALLIES_NEAR]
-        x_body[6] = st[w.FIGHTERS_NEAR]
-        x_body[7] = max(st[w.AROUND + 3], st[w.AROUND + 7], st[w.AROUND + 11], st[w.AROUND + 15])
-
-        # Rank-2 body latent + modulated directional weights.
-        for r in range(KIT_RANK):
-            acc = 0.0
-            row_off = base + o0 + r * KIT_BODY_FEAT
-            for j in range(KIT_BODY_FEAT):
-                acc += kit[row_off + j] * x_body[j]
-            b_lat[r] = np.tanh(acc)
-        for f in range(KIT_DIR_FEAT):
-            eff_w[f] = (kit[base + f]
-                        + b_lat[0] * kit[base + o1 + f]
-                        + b_lat[1] * kit[base + o1 + KIT_DIR_FEAT + f])
-
+        e_c = st[w.ENERGY] - 0.5
+        hp_c = st[w.HEALTH] - 0.5
+        load_c = st[w.LOAD] - 0.5
         home_s = st[w.HOME]
         h_dy = home_s * st[w.HOME + 1]
         h_dx = home_s * st[w.HOME + 2]
-        t0_s = st[w.TRAIL]
-        t0_dy = t0_s * st[w.TRAIL + 1]
-        t0_dx = t0_s * st[w.TRAIL + 2]
-        t1_s = st[w.TRAIL + 3]
-        t1_dy = t1_s * st[w.TRAIL + 4]
-        t1_dx = t1_s * st[w.TRAIL + 5]
-        t2_s = st[w.TRAIL + 6]
-        t2_dy = t2_s * st[w.TRAIL + 7]
-        t2_dx = t2_s * st[w.TRAIL + 8]
 
         best_a = 0
         best_score = -1e30
-        for a in range(w.N_ACTIONS):
-            if a == w.EAT and st[w.CAN_EAT] < 0.5:
-                continue
-            if a == w.ATTACK and st[w.CAN_ATTACK] < 0.5:
-                continue
-            if a == w.GATHER and st[w.CAN_GATHER] < 0.5:
-                continue
-            if w.UP <= a <= w.RIGHT:
-                d = a - w.UP
-                if st[w.AROUND + 4 * d] > 0.5:
+        if not is_fighter:
+            wf_eff = kit[0] + kit[5] * load_c
+            wm_eff = kit[1]
+            wh_eff = kit[2] + kit[6] * load_c
+            wc_eff = kit[3]
+            wr_eff = kit[4]
+            for a in range(w.N_ACTIONS):
+                if a == w.EAT and st[w.CAN_EAT] < 0.5:
                     continue
-                if d == 0:
-                    dy_d, dx_d = -1.0, 0.0
-                elif d == 1:
-                    dy_d, dx_d = 1.0, 0.0
-                elif d == 2:
-                    dy_d, dx_d = 0.0, -1.0
+                if a == w.ATTACK and st[w.CAN_ATTACK] < 0.5:
+                    continue
+                if a == w.GATHER and st[w.CAN_GATHER] < 0.5:
+                    continue
+                if w.UP <= a <= w.RIGHT:
+                    d = a - w.UP
+                    a_off = w.AROUND + 4 * d
+                    if st[a_off] > 0.5:
+                        continue
+                    b_off = w.AROUND + 4 * (d ^ 1)
+                    if d == 0:
+                        dy_d, dx_d = -1.0, 0.0
+                    elif d == 1:
+                        dy_d, dx_d = 1.0, 0.0
+                    elif d == 2:
+                        dy_d, dx_d = 0.0, -1.0
+                    else:
+                        dy_d, dx_d = 0.0, 1.0
+                    logit = (wf_eff * st[a_off + 1]
+                             + wm_eff * st[a_off + 2]
+                             + wh_eff * (dy_d * h_dy + dx_d * h_dx)
+                             + wc_eff * st[b_off + 3]
+                             + wr_eff * (dy_d * rdy + dx_d * rdx))
+                elif a == w.GATHER:
+                    logit = kit[7] + kit[8] * load_c + kit[9] * st[w.FOOD_HERE]
+                elif a == w.EAT:
+                    logit = kit[10] + kit[11] * e_c
                 else:
-                    dy_d, dx_d = 0.0, 1.0
-                a_off = w.AROUND + 4 * d
-                b_off = w.AROUND + 4 * (d ^ 1)  # the tile directly behind this move
-                logit = (eff_w[0] * st[b_off]
-                         + eff_w[1] * st[a_off + 1]
-                         + eff_w[2] * st[a_off + 2]
-                         + eff_w[3] * st[b_off + 3]
-                         + eff_w[4] * (dy_d * h_dy + dx_d * h_dx)
-                         + eff_w[5] * (dy_d * t0_dy + dx_d * t0_dx)
-                         + eff_w[6] * (dy_d * t1_dy + dx_d * t1_dx)
-                         + eff_w[7] * (dy_d * t2_dy + dx_d * t2_dx)
-                         + eff_w[8] * (dy_d * rdy + dx_d * rdx))
-            else:
-                sc_i = 0 if a == w.EAT else (1 if a == w.ATTACK else 2)
-                s_off = base + o2 + sc_i * (1 + KIT_BODY_FEAT)
-                logit = kit[s_off]
-                for j in range(KIT_BODY_FEAT):
-                    logit += kit[s_off + 1 + j] * x_body[j]
-            u = np.random.random()
-            if u < 1e-12:
-                u = 1e-12
-            elif u > 1.0 - 1e-12:
-                u = 1.0 - 1e-12
-            score = logit - np.log(-np.log(u))
-            if score > best_score:
-                best_score = score
-                best_a = a
+                    logit = kit[12]
+                u = np.random.random()
+                if u < 1e-12:
+                    u = 1e-12
+                elif u > 1.0 - 1e-12:
+                    u = 1.0 - 1e-12
+                score = logit - np.log(-np.log(u))
+                if score > best_score:
+                    best_score = score
+                    best_a = a
+        else:
+            crit_near = max(st[w.AROUND + 3], st[w.AROUND + 7], st[w.AROUND + 11], st[w.AROUND + 15])
+            fo = W_KIT_DIM
+            for a in range(w.N_ACTIONS):
+                if a == w.EAT and st[w.CAN_EAT] < 0.5:
+                    continue
+                if a == w.ATTACK and st[w.CAN_ATTACK] < 0.5:
+                    continue
+                if a == w.GATHER and st[w.CAN_GATHER] < 0.5:
+                    continue
+                if w.UP <= a <= w.RIGHT:
+                    d = a - w.UP
+                    a_off = w.AROUND + 4 * d
+                    if st[a_off] > 0.5:
+                        continue
+                    b_off = w.AROUND + 4 * (d ^ 1)
+                    if d == 0:
+                        dy_d, dx_d = -1.0, 0.0
+                    elif d == 1:
+                        dy_d, dx_d = 1.0, 0.0
+                    elif d == 2:
+                        dy_d, dx_d = 0.0, -1.0
+                    else:
+                        dy_d, dx_d = 0.0, 1.0
+                    logit = (kit[fo + 0] * st[a_off + 2]
+                             + kit[fo + 1] * (dy_d * h_dy + dx_d * h_dx)
+                             + kit[fo + 2] * st[b_off + 3]
+                             + kit[fo + 3] * (dy_d * rdy + dx_d * rdx))
+                elif a == w.ATTACK:
+                    logit = kit[fo + 4] + kit[fo + 5] * hp_c + kit[fo + 6] * st[w.ALLIES_NEAR] + kit[fo + 7] * crit_near
+                elif a == w.EAT:
+                    logit = kit[fo + 8] + kit[fo + 9] * e_c + kit[fo + 10] * hp_c
+                else:
+                    logit = 0.0
+                u = np.random.random()
+                if u < 1e-12:
+                    u = 1e-12
+                elif u > 1.0 - 1e-12:
+                    u = 1.0 - 1e-12
+                score = logit - np.log(-np.log(u))
+                if score > best_score:
+                    best_score = score
+                    best_a = a
+
         if best_score < -1e29:
             best_a = np.random.randint(w.N_ACTIONS)
         out_actions[wi, ui] = best_a
-
-        # Pheromone signals (0 = silence has logit 0.0; 1..3 use w_sig).
-        best_g = 0
-        best_g_score = -1e30
-        for g in range(w.N_SIGNALS):
-            if g == 0:
-                logit = 0.0
-            else:
-                g_off = base + o3 + (g - 1) * (1 + KIT_RANK)
-                logit = kit[g_off] + kit[g_off + 1] * b_lat[0] + kit[g_off + 2] * b_lat[1]
-            u = np.random.random()
-            if u < 1e-12:
-                u = 1e-12
-            elif u > 1.0 - 1e-12:
-                u = 1.0 - 1e-12
-            score = logit - np.log(-np.log(u))
-            if score > best_g_score:
-                best_g_score = score
-                best_g = g
-        out_signals[wi, ui] = best_g
+        out_signals[wi, ui] = 0
     return population
 
 
@@ -1631,7 +1614,8 @@ class Hive:
         self.sample_kits = False
         self.kit_noise_scale = 1.0
         self.freeze_overmind = False
-        self._cereb_field_ch = torch.tensor(CEREB_FIELD_CHANNELS, device=self.device, dtype=torch.long)
+        self._cereb_w_ch = torch.tensor(CEREB_W_CHANNELS, device=self.device, dtype=torch.long)
+        self._cereb_f_ch = torch.tensor(CEREB_F_CHANNELS, device=self.device, dtype=torch.long)
         centers = torch.arange(self.n_fine, device=self.device, dtype=torch.float32) * CEREBRATE_CELL + CEREBRATE_CELL * 0.5
         self._fine_y, self._fine_x = centers[:, None], centers[None, :]
         self._init_node_kit_state(count)
@@ -1977,8 +1961,8 @@ class Hive:
             return
         cer_r = float(w._cerebrate_radius(self.map_size))
         w_list, n_list, y_list, x_list, ww_list, wf_list = [], [], [], [], [], []
-        c_off = 2 * CASTE_KIT_DIM
-        n_ch = len(CEREB_FIELD_CHANNELS)
+        c_off = CEREB_KIT_OFFSET
+        nw_ch = len(CEREB_W_CHANNELS)
         for wi in range(n):
             s = self.worlds[wi]
             for ni in range(1, w.MAX_NODES):
@@ -1991,21 +1975,22 @@ class Hive:
                 n_list.append(ni)
                 y_list.append(float(s.n_y[ni]))
                 x_list.append(float(s.n_x[ni]))
-                ww_list.append(cf[:n_ch])
-                wf_list.append(cf[n_ch:])
+                ww_list.append(cf[:nw_ch])
+                wf_list.append(cf[nw_ch:])
         if not w_list:
             return
         dev = fine_obs.device
         wi_t = torch.tensor(w_list, device=dev, dtype=torch.long)
         ys_t = torch.tensor(y_list, device=dev, dtype=torch.float32)[:, None, None]
         xs_t = torch.tensor(x_list, device=dev, dtype=torch.float32)[:, None, None]
-        ww_t = torch.from_numpy(np.stack(ww_list)).to(dev, dtype=torch.float32)  # (M, 8)
-        wf_t = torch.from_numpy(np.stack(wf_list)).to(dev, dtype=torch.float32)  # (M, 8)
-        ch = fine_obs[wi_t][:, self._cereb_field_ch].float()  # (M, 8, F, F)
+        ww_t = torch.from_numpy(np.stack(ww_list)).to(dev, dtype=torch.float32)  # (M, 5)
+        wf_t = torch.from_numpy(np.stack(wf_list)).to(dev, dtype=torch.float32)  # (M, 5)
+        ch_w = fine_obs[wi_t][:, self._cereb_w_ch].float()  # (M, 5, F, F)
+        ch_f = fine_obs[wi_t][:, self._cereb_f_ch].float()  # (M, 5, F, F)
         dist = torch.hypot(self._fine_y[None] - ys_t, self._fine_x[None] - xs_t)
         aura = ((cer_r - dist) / 8.0).clamp_(0.0, 1.0)  # (M, F, F)
-        p_w = (ch * ww_t[:, :, None, None]).sum(dim=1) * aura
-        p_f = (ch * wf_t[:, :, None, None]).sum(dim=1) * aura
+        p_w = (ch_w * ww_t[:, :, None, None]).sum(dim=1) * aura
+        p_f = (ch_f * wf_t[:, :, None, None]).sum(dim=1) * aura
         pot = torch.stack((p_w, p_f), dim=1)  # (M, 2, F, F)
         pot = F.avg_pool2d(pot, 3, stride=1, padding=1)
         pot = F.avg_pool2d(pot, 3, stride=1, padding=1)

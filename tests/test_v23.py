@@ -59,13 +59,15 @@ def test_starter_kit_rotation_equivariance_and_caste_isolation():
         stats[:, w.TRAIL + 3 * p + 2] = 0.3 * (2 - p)
     call = torch.tensor([[0.5, -0.3]] * n, dtype=torch.float32)
 
-    # 1. Zero kit -> exact uniform over all 7 legal actions and 4 signals.
+    # 1. Zero kit -> exact uniform over all 7 legal actions; compact v24 emits silence (signal 0).
     z_kit = torch.zeros((n, b.KIT_DIM), dtype=torch.float32)
     open_ground = stats.clone()
     open_ground[:, w.AROUND:w.AROUND + 16:4] = 0.0
     a_z, s_z = b.kit_action_logp(open_ground, z_kit, call)
     torch.testing.assert_close(a_z.exp(), torch.full((n, w.N_ACTIONS), 1.0 / w.N_ACTIONS), atol=1e-5, rtol=0)
-    torch.testing.assert_close(s_z.exp(), torch.full((n, w.N_SIGNALS), 1.0 / w.N_SIGNALS), atol=1e-5, rtol=0)
+    expected_sig = torch.zeros((n, w.N_SIGNALS), dtype=torch.float32)
+    expected_sig[:, 0] = 1.0
+    torch.testing.assert_close(s_z.exp(), expected_sig, atol=1e-5, rtol=0)
 
     # 2. Random kit -> exact 90-degree CW rotation equivariance.
     kit = b.KIT_BOUND * torch.tanh(torch.randn((n, b.KIT_DIM)))
@@ -85,7 +87,7 @@ def test_starter_kit_rotation_equivariance_and_caste_isolation():
 
     # 3. Worker vs Fighter caste parameters are 100% isolated.
     kit2 = kit.clone()
-    kit2[:, :b.CASTE_KIT_DIM] += 0.5
+    kit2[:, :b.W_KIT_DIM] += 0.5
     a2, _ = b.kit_action_logp(stats, kit2, call)
     assert not torch.allclose(a2[:3], a0[:3])
     torch.testing.assert_close(a2[3:], a0[3:], atol=1e-6, rtol=0)
@@ -114,12 +116,11 @@ def test_cpu_numba_kit_matches_pytorch_deterministic():
     stats_all[0, 3, w.OWNER] = -1.0
 
     node_kits = np.zeros((1, w.MAX_NODES, b.KIT_DIM), dtype=np.float32)
-    o_act = b.KIT_DIR_FEAT + b.KIT_RANK * b.KIT_BODY_FEAT + b.KIT_RANK * b.KIT_DIR_FEAT
-    # Core Worker kit: strong w_dir[food=1]=+12, strong GATHER bias=+14.
-    node_kits[0, 0, 1] = 12.0
-    node_kits[0, 0, o_act + 2 * (1 + b.KIT_BODY_FEAT)] = 14.0
-    # Cerebrate 1 Fighter kit: strong w_dir[rally=8]=+15.
-    node_kits[0, 1, b.CASTE_KIT_DIM + 8] = 15.0
+    # Core Worker kit: strong w_food[0]=+12, strong GATHER bias[7]=+14.
+    node_kits[0, 0, 0] = 12.0
+    node_kits[0, 0, 7] = 14.0
+    # Cerebrate 1 Fighter kit: strong f_rally[W_KIT_DIM + 3]=+15.
+    node_kits[0, 1, b.F_KIT_RALLY_IDX] = 15.0
 
     node_rally = np.zeros((1, w.MAX_NODES, n_fine, n_fine, 4), dtype=np.float32)
     node_rally[0, 1, :, :, 3] = 1.0  # Fighter rally dx = +1.0 (RIGHT)
@@ -199,44 +200,37 @@ def test_shared_seed_gumbel_parity_of_actions_and_signals():
 
     legal = a_lp > -1e8
     w.seed_rng(1234)
-    u = iter(_uniforms(int(legal.sum()) + n * w.N_SIGNALS))
-    for i in range(n):  # Numba draws one uniform per legal action, then one per signal, drone by drone
+    u = iter(_uniforms(int(legal.sum())))
+    for i in range(n):  # Numba draws one uniform per legal action, drone by drone; compact v24 signals silence (0)
         a_score = [a_lp[i, a] - np.log(-np.log(next(u))) if legal[i, a] else -np.inf for a in range(w.N_ACTIONS)]
-        s_score = [s_lp[i, g] - np.log(-np.log(next(u))) for g in range(w.N_SIGNALS)]
         assert act[0, i] == int(np.argmax(a_score))
-        assert sig[0, i] == int(np.argmax(s_score))
-    assert len(np.unique(act)) == w.N_ACTIONS and len(np.unique(sig)) == w.N_SIGNALS
+        assert sig[0, i] == 0 and int(np.argmax(s_lp[i])) == 0
+    assert len(np.unique(act)) == w.N_ACTIONS
 
 
 def test_adjacent_critter_drives_equivariant_fleeing():
-    """One positive critter_opp weight flees a predator on any side; critter_near reaches the body senses."""
+    """One positive critter_opp weight flees a predator on any side; Fighter critter_near drives ATTACK."""
     opp = {w.UP: w.DOWN, w.DOWN: w.UP, w.LEFT: w.RIGHT, w.RIGHT: w.LEFT}
     st = torch.zeros((4, w.N_STATS))
     for d in range(4):  # drone d has a Stalker standing on side d
         st[d, w.AROUND + 4 * d] = 1.0
         st[d, w.AROUND + 4 * d + 3] = w.CRITTER_SIZE[w.STALKER]
     kit = torch.zeros((4, b.KIT_DIM))
-    kit[:, 3] = 3.0
+    kit[:, 3] = 3.0  # Worker w_crit_opp
     flee, _ = b.kit_action_logp(st, kit)
     for d in range(4):
         assert int(flee[d].argmax()) == opp[w.UP + d]
     away = torch.stack([flee[d, opp[w.UP + d]] for d in range(4)])
     torch.testing.assert_close(away, away[:1].expand(4))
 
-    # The same trick with blocked_opp walks away from plain walls.
-    wall = st.clone()
-    wall[:, w.AROUND + 3:w.AROUND + 16:4] = 0.0
+    # Fighter critter_near (W_KIT_DIM + 7 = 20) switches ATTACK on, whichever side the critter is on.
+    fst = st.clone()
+    fst[:, w.KIND] = 1.0
+    fst[:, w.CAN_ATTACK] = 1.0
     kit = torch.zeros((4, b.KIT_DIM))
-    kit[:, 0] = 3.0
-    assert b.kit_action_logp(wall, kit)[0].argmax(1).tolist() == [opp[w.UP + d] for d in range(4)]
-
-    # critter_near is the 8th body sense: it alone switches ATTACK on, whichever side the critter is on.
-    st[:, w.CAN_ATTACK] = 1.0
-    kit = torch.zeros((4, b.KIT_DIM))
-    o_act = b.KIT_DIR_FEAT + b.KIT_RANK * b.KIT_BODY_FEAT + b.KIT_RANK * b.KIT_DIR_FEAT
-    kit[:, o_act + (1 + b.KIT_BODY_FEAT) + 1 + 7] = 3.0
-    near = b.kit_action_logp(st, kit)[0][:, w.ATTACK].exp()
-    far_st = st.clone()
+    kit[:, b.W_KIT_DIM + 7] = 3.0
+    near = b.kit_action_logp(fst, kit)[0][:, w.ATTACK].exp()
+    far_st = fst.clone()
     far_st[:, w.AROUND + 3:w.AROUND + 16:4] = 0.0
     far = b.kit_action_logp(far_st, kit)[0][:, w.ATTACK].exp()
     assert bool((near > far + 0.2).all())
@@ -546,10 +540,8 @@ def _kit_batch(om, nodes, t_len=2, n_reg=4):
 
 def test_core_kits_never_train_cerebrate_only_dims():
     """Core trials leave the Cerebrate field and rally weights untouched; Cerebrate trials train every float."""
-    c = b.CASTE_KIT_DIM
-    o_dir = b.KIT_DIR_FEAT + b.KIT_RANK * b.KIT_BODY_FEAT
-    idle = [base + k for base in (0, c) for k in (8, o_dir + 8, o_dir + b.KIT_DIR_FEAT + 8)] + list(range(2 * c, b.KIT_DIM))
-    assert b.KIT_DIM == 174 and np.flatnonzero(~b.CORE_KIT_MASK).tolist() == sorted(idle)
+    idle = [b.W_KIT_RALLY_IDX, b.F_KIT_RALLY_IDX] + list(range(b.CEREB_KIT_OFFSET, b.KIT_DIM))
+    assert b.KIT_DIM == 34 and np.flatnonzero(~b.CORE_KIT_MASK).tolist() == sorted(idle)
     used = np.flatnonzero(b.CORE_KIT_MASK)
     torch.manual_seed(0)
     om, teacher = b.Overmind("standard"), b.Overmind("standard").eval()
