@@ -1,4 +1,4 @@
-"""One generation on a rented GPU: measure, record, train XL and XXL on the same data, evaluate.
+"""One generation on a rented GPU: measure, record, train, evaluate.
 
 Started by bootstrap.py on the VM. Every stage skips work that is already on disk, so running it again continues.
 """
@@ -145,7 +145,7 @@ def main():
     p.add_argument("--batch-size", type=int, default=4)
     p.add_argument("--lr", type=float, default=2.5e-4)
     p.add_argument("--save-every", type=int, default=100)
-    p.add_argument("--sizes", nargs="+", default=["xl", "xxl"], choices=("xl", "xxl"))
+    p.add_argument("--sizes", nargs="+", default=["xxl"], choices=("xl", "xxl"))
     p.add_argument("--try-workers", type=int, nargs="+", default=[4, 8, 16, 24, 32])
     p.add_argument("--bench-seconds", type=float, default=15)
     p.add_argument("--eval-islands", type=int, default=128)
