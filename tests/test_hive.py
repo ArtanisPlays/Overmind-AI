@@ -227,7 +227,7 @@ def test_replacement_planning_reaches_both_scales_and_seer(hive):
     w._kill_unit(s, 0, hive.reward[0], hive.done[0], w.HUNTED)
     hive._think(hive._survey())
     assert not hive.view[0, due].any() and not hive.view[0, w.INFLOW_CHANNEL].any()
-    lost = -b.DEMOGRAPHICS + 4 * w.STRAINS + (w.STRAINS + 1) * 3 + 1  # fighter Brood I, hunted
+    lost = -b.DEMOGRAPHICS - b.SENSES_LATER + 4 * w.STRAINS + (w.STRAINS + 1) * 3 + 1  # fighter Brood I, hunted
     assert hive.view[0, lost, 0, 0].item() == pytest.approx(np.log(2))
     hive._think(hive._survey())
     assert hive.view[0, lost, 0, 0] == 0
