@@ -1,4 +1,5 @@
 import os
+import sys
 from pathlib import Path
 
 import numpy as np
@@ -6,6 +7,7 @@ import pytest
 import torch
 
 import evaluate as ev
+import overmind
 from overmind import brain as b
 from overmind import offline as off
 from overmind import parallel
@@ -104,3 +106,8 @@ def test_short_teacher_names_match_across_computers():
     windows, linux = r"C:\hive\saves\gen1\awr.pt", "/content/saves/gen1/awr.pt"
     assert parallel._short_name(windows) == parallel._short_name(linux) == "gen1/awr.pt"
     assert parallel._short_name("/content/saves/gen2/awr.pt") != "gen1/awr.pt"
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="only Windows has this efficiency mode")
+def test_windows_accepts_full_speed():
+    assert overmind.forbid_efficiency_mode()
