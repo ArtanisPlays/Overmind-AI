@@ -1,12 +1,11 @@
-"""How Cerebrates find their voice: they learn from the calls they made in recorded games.
+"""How Cerebrates find their voice: by trying calls in copies of the games they are in.
 
-Every 8 ticks a Cerebrate may call its workers to one spot and its fighters to another. Nobody shows it how. It learns
-what its calls do for each of brain.REWARDS. How much it wants those is up to the Overmind, which changes its mind
-with every kit and is judged by biomass alone.
+With every thought a Cerebrate may call its workers to one spot and its fighters to another. Nobody shows it how. Now
+and then a recorded game is copied. In one copy every Cerebrate stays silent, in the others each tries a call and
+sticks to it for a while. All copies share their luck, so what differs between them is what the calls did.
 
-One call changes little and life is noisy. So a voice doesn't chase single successes, it estimates from many
-remembered calls how much more each possible call brings than its usual choice would have. The better a call seems
-for what it wants, the likelier it gets, and enough chance remains to keep trying others.
+That is all a voice learns: what a call changes for each of brain.REWARDS. How much it wants those is up to the
+Overmind, which changes its mind with every kit and is judged by biomass alone.
 """
 
 import time
@@ -20,11 +19,12 @@ import torch.nn.functional as F
 from . import brain as b
 from . import nursery, world as w
 
-GAMMA, LAMBDA = 0.98, 0.95  # per thought: what happens within about 400 ticks counts
-TEMPER = 0.05  # gain, in units of typical luck, which makes a fully wished-for call e times likelier
-KEEP = 0.25  # share of calls that are written down with everything the Cerebrate saw
-CALM = 1e-3  # keeps guesses small until there is evidence
-BATCH = 2048
+HOLD = 8  # thoughts that a tried call lasts
+TRIES = 4  # copies in which something is tried, next to the silent one
+EVERY = 100  # thoughts between two moments that are copied
+SHARE = 0.7  # of its examples that a brood learns from any brood, not only its own
+PATIENCE = 6  # checks without progress on unseen games until learning stops
+BATCH = 1024
 
 
 @njit(cache=True)
@@ -81,13 +81,12 @@ def _measure(cargo0, hp0, alive0, nest0, critter0, s_alive, cargo, hp, max_hp, k
                 out[o, 4] += max(0.0, critter0[target] - left) / hits
 
 
-class CallLog:
-    """Writes down the calls of one recording, what they were worth to the Cerebrate, and some of what it saw."""
+class Ledger:
+    """Adds up the six rewards of every Cerebrate."""
 
-    def __init__(self, hive, seed=0):
-        self.hive, self.rows = hive, []
+    def __init__(self, hive):
+        self.hive = hive
         self.rewards = np.zeros((len(hive.worlds), w.MAX_NODES, len(b.REWARDS)))
-        self.dice = np.random.default_rng(seed)
         self.radius = float(w._cerebrate_radius(hive.map_size))
 
     def before(self):
@@ -100,47 +99,113 @@ class CallLog:
                 _measure(*old, s.u_alive, s.u_cargo, s.u_hp, cache.u_max_hp, s.u_kind, s.u_traits, s.u_age, s.u_max_age, s.u_owner,
                          s.u_y, s.u_x, cache.at_nest, s.n_alive, s.n_y, s.n_x, s.n_hp, s.c_hp, s.events, self.radius, out)
 
-    def close(self):
-        """The last calls have played out: a new thought begins."""
-        if self.rows and "reward" not in self.rows[-1]:
-            row = self.rows[-1]
-            row["reward"] = np.array([self.rewards[k, i] for k, i, _ in row["who"]], np.float32)
-        self.rewards[:] = 0
-        self.rows.append({"who": [], "reward": np.zeros((0, len(b.REWARDS)), np.float32)})  # until somebody calls
 
-    def add(self, logp, worth, inputs, call):
+class Moment:
+    """Everything about a hive that a game can change, to return to later."""
+
+    def __init__(self, hive):
+        self.hive = hive
+        arrays = [a for s in hive.worlds for a in s] + [a for c in hive.caches for a in c if isinstance(a, np.ndarray)]
+        self.own = {k: v for k, v in vars(hive).items() if k != "_maps_buf" and
+                    (torch.is_tensor(v) or isinstance(v, (np.ndarray, int, float, bool, list, dict, type(None))))}
+        arrays += [v for v in self.own.values() if torch.is_tensor(v) or isinstance(v, np.ndarray)]
+        self.saved = [(a, a.clone() if torch.is_tensor(a) else a.copy()) for a in arrays]
+        self.lists = {k: v.copy() for k, v in self.own.items() if isinstance(v, (list, dict))}
+
+    def restore(self):
+        vars(self.hive).update(self.own)
+        vars(self.hive).update({k: v.copy() for k, v in self.lists.items()})
+        for a, saved in self.saved:
+            a.copy_(saved) if torch.is_tensor(a) else np.copyto(a, saved)
+
+
+class Lessons:
+    """Copies the game now and then, and writes down what each tried call changed compared with silence."""
+
+    def __init__(self, hive, seed=0, every=EVERY):
+        self.hive, self.every, self.dice, self.out = hive, every, np.random.default_rng(seed), []
+        self.start = int(self.dice.integers(every))
+
+    def maybe(self, thought):
+        if thought % self.every == self.start and any(s.n_alive[1:].any() for s in self.hive.worlds):
+            self.learn_now()
+
+    def play(self, moment, goals, luck, thoughts=HOLD, wishes=None):
+        """Play a copy of the game and return the rewards (worlds, nodes, 6). goals: calls to stick to. wishes: speak freely."""
+        hive = self.hive
+        torch.manual_seed(luck)
+        hive.luck, hive.log = luck, Ledger(hive)
+        speak = hive._speak
+        try:
+            if goals is not None:
+                def stick(n):
+                    hive.node_goal[:n] = np.where(np.stack([s.n_alive for s in hive.worlds[:n]])[:, :, None, None], goals[:n], -1)
+                hive._speak = stick
+                stick(len(hive.worlds))
+            else:
+                def freely(n):
+                    hive.node_wishes[:] = wishes
+                    speak(n)
+                hive._speak = freely
+                freely(len(hive.worlds))
+            for _ in range(thoughts * b.THOUGHT_EVERY):
+                hive.tick()
+            return hive.log.rewards
+        finally:
+            vars(hive).pop("_speak", None)
+            vars(hive).pop("log", None)
+            vars(hive).pop("luck", None)
+            moment.restore()
+
+    def _try_something(self, inputs):
+        """Random calls for each Cerebrate. Half of them to anywhere, the others to where its voice would send drones for some wish."""
         nodes, land, body, brood = inputs
-        kept = np.flatnonzero(self.dice.random(len(nodes)) < KEEP)
-        at = torch.from_numpy(kept).to(land.device)
-        self.rows[-1] = {
-            "who": [(k, i, int(self.hive.worlds[k].n_brood[i])) for k, i in nodes], "kept": kept,
-            "worth": (worth * self.hive.brain.voice_scale).cpu().numpy(),
-            "saw": dict(land=land[at].half().cpu(), body=body[at].cpu(), brood=brood[at].cpu(), step=call[at].cpu(), habit=logp[at].exp().half().cpu(),
-                        wishes=torch.from_numpy(np.array([self.hive.node_wishes[k, i] for k, i in np.array(nodes)[kept]], np.float32).reshape(-1, len(b.REWARDS))))}
+        allowed = b.can_call(land, body)
+        call = b.Hive._sample(torch.where(allowed[:, :, :-1], 0.0, -1e9))
+        if self.hive.brain.voice_scale.any():
+            wishes = torch.from_numpy(self.dice.uniform(-1, 1, (len(nodes), len(b.REWARDS))).astype(np.float32)).to(land.device)
+            with torch.no_grad():
+                change = self.hive.brain.think_of_calls(land, body, brood) * self.hive.brain.voice_scale[:, None, None]
+            wise = b.best_calls(land, body, change, wishes)
+            call = torch.where(torch.from_numpy(self.dice.random((len(nodes), 1)) < 0.5).to(land.device), wise, call)
+        call = torch.where(allowed[:, :, :-1].any(2), call, b.VOICE_QUIET).cpu().numpy()
+        # Usually only one caste is called, so that it is clear who did what.
+        for row, alone in zip(call, self.dice.integers(0, 3, len(call))):
+            if alone < 2 and (row != b.VOICE_QUIET).all():
+                row[1 - alone] = b.VOICE_QUIET
+        return call
+
+    def learn_now(self):
+        hive = self.hive
+        inputs = hive._voice_inputs(len(hive.worlds))
+        if inputs is None:
+            return
+        nodes, land, body, brood = inputs
+        kept = b.can_call(land, body)[:, :, :-1].any(2).any(1).cpu().numpy()
+        if not kept.any():
+            return
+        states = torch.get_rng_state(), torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None
+        luck, moment = int(self.dice.integers(2**31)), Moment(hive)
+        silent = self.play(moment, np.full_like(hive.node_goal, -1), luck)
+        rows = torch.from_numpy(np.flatnonzero(kept)).to(land.device)
+        saw = dict(land=land[rows].half().cpu(), body=body[rows].cpu(), brood=brood[rows].cpu())
+        for _ in range(TRIES):
+            call = self._try_something(inputs)
+            hive.node_goal.fill(-1)
+            for (k, i), calls in zip(nodes, call):
+                hive._call(k, i, calls)
+            tried = self.play(moment, hive.node_goal.copy(), luck)
+            change = np.array([tried[k, i] - silent[k, i] for k, i in nodes], np.float32)[kept]
+            self.out.append({**saw, "step": torch.from_numpy(call[kept]), "change": torch.from_numpy(change)})
+        torch.set_rng_state(states[0])
+        if states[1] is not None:
+            torch.cuda.set_rng_state_all(states[1])
+        w.seed_rng(int(self.dice.integers(2**31)))
 
     def finish(self) -> dict:
-        """Everything kept, with how much better than expected each call turned out for each reward."""
-        after, last, out = {}, True, []
-        for row in reversed(self.rows):
-            if "reward" not in row:  # the game ended before these calls played out
-                after = {who: (row["worth"][j], np.zeros(len(b.REWARDS), np.float32)) for j, who in enumerate(row["who"])}
-                last = False
-                continue
-            later = {}
-            if row["who"]:
-                advantage = np.zeros_like(row["reward"])
-                for j, who in enumerate(row["who"]):
-                    worth, following = after.get(who, (0.0, 0.0))  # nothing lies ahead of the dead
-                    advantage[j] = row["reward"][j] + GAMMA * worth - row["worth"][j] + GAMMA * LAMBDA * following
-                    later[who] = row["worth"][j], advantage[j]
-                kept = row["kept"]
-                if len(kept) and not last:
-                    out.append({**row["saw"], "advantage": torch.from_numpy(advantage[kept]), "worth": torch.from_numpy(row["worth"][kept]),
-                                "reward": torch.from_numpy(row["reward"][kept])})
-            after, last = later, False
-        if not out:
+        if not self.out:
             return {"count": 0}
-        return {"count": sum(len(o["step"]) for o in out), **{name: torch.cat([o[name] for o in out]) for name in out[0]}}
+        return {"count": sum(len(o["step"]) for o in self.out), **{name: torch.cat([o[name] for o in self.out]) for name in self.out[0]}}
 
 
 def came_from(quarter, flip, device):
@@ -159,28 +224,28 @@ def turn(land, body, call, quarter, flip):
     return land, body, new[call]
 
 
-def gains(effect, call, habit):
-    """What calls (N, castes) seem to bring for each reward, compared with what the Cerebrate usually does, in units of luck."""
-    chosen = effect.gather(3, call[:, None, :, None].expand(-1, effect.shape[1], -1, 1))[..., 0]
-    return TEMPER * (chosen - (habit[:, None] * effect).sum(3)).sum(2)
-
-
-def _guess(brain, x):
-    effect, worth = brain.think_of_calls(x["land"].float(), x["body"], x["brood"])
-    return gains(effect, x["step"], x["habit"].float()), worth
+def foresee(brain, x):
+    """What these calls should change for each reward (N, 6), in units of voice_scale."""
+    change = brain.think_of_calls(x["land"].float(), x["body"], x["brood"])
+    return change.gather(3, x["step"][:, None, :, None].expand(-1, change.shape[1], -1, 1))[..., 0].sum(2)
 
 
 @torch.no_grad()
 def skill(brain, calls, device):
-    """For each reward, how well the voice foresees which calls pay off, in standard errors. Above 2 it isn't luck."""
-    guess = torch.cat([_guess(brain, {k: v[rows].to(device) for k, v in calls.items()})[0].cpu()
-                       for rows in torch.arange(len(calls["step"])).split(BATCH)])
-    product = (guess * (calls["advantage"] - calls["advantage"].mean(0))).numpy()
-    return product.mean(0) / np.maximum(1e-9, product.std(0) / len(product) ** 0.5)
+    """For each reward, how well foreseen and real changes agree: (correlation, standard errors). Above 2 errors it isn't luck."""
+    guess = torch.cat([foresee(brain, {k: v[rows].to(device) for k, v in calls.items()}).cpu() for rows in torch.arange(len(calls["step"])).split(BATCH)])
+    real = calls["change"]
+    product = ((guess - guess.mean(0)) * (real - real.mean(0))).numpy()
+    match = product.mean(0) / np.maximum(1e-9, guess.std(0).numpy() * real.std(0).numpy())
+    return match, product.mean(0) / np.maximum(1e-9, product.std(0) / len(product) ** 0.5)
 
 
-def learn(paths, checkpoint, out, updates=3000, lr=5e-4, device=None):
-    """Teach the voices of a checkpoint with everything the recorded Cerebrates tried so far. The last fifth only tests them."""
+def learn(paths, checkpoint, out, updates=6000, lr=1e-3, device=None):
+    """Teach the voices of a checkpoint with everything Cerebrates tried so far.
+
+    The last fifth, from islands of its own, is only for testing. It decides when to stop and how far to trust what
+    a voice foresees. Otherwise voices learn their examples by heart and promise ten times what comes true.
+    """
     from .offline import load_shard
     start = time.time()
     device = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
@@ -189,47 +254,69 @@ def learn(paths, checkpoint, out, updates=3000, lr=5e-4, device=None):
     data = b.read_checkpoint(checkpoint, "cpu")
     brain = b.Brain(b.save_size(checkpoint)).to(device)
     brain.load_state_dict(data["brain"])
+    for i, voice in enumerate(b.Brain(b.save_size(checkpoint)).voices):  # always from scratch: old promises were scaled down
+        brain.voices[i].load_state_dict(voice.state_dict())
     n = len(calls["step"])
-    test = {k: v[n - n // 5:] for k, v in calls.items()}
-    if not brain.voice_scale.any():
-        brain.voice_scale.copy_(calls["advantage"].std(0).clamp_min(1e-3))
+    known = n - n // 5
+    test = {k: v[known:] for k, v in calls.items()}
     scale = brain.voice_scale
-    before = skill(brain, test, device)
+    scale.copy_(calls["change"][:known].std(0).clamp_min(1e-3))
+    goal = (test["change"] / scale.cpu()).clamp(-10, 10)
 
-    def practise(rows_in, steps):
-        opt = torch.optim.Adam(brain.voices.parameters(), lr, eps=1e-5)
-        for step in range(steps):
-            rows = torch.randint(rows_in, (min(BATCH, rows_in),))
-            x = {k: v[rows].to(device, non_blocking=True) for k, v in calls.items()}
-            quarter, flip = int(torch.randint(4, ())), bool(torch.randint(2, ()))
-            x["land"], x["body"], x["step"] = turn(x["land"], x["body"], x["step"], quarter, flip)
-            x["habit"] = x["habit"][:, :, came_from(quarter, flip, device)]
-            guess, worth = _guess(brain, x)
-            surprise = (x["advantage"] / scale - guess).clamp(-20, 20)
-            loss = (F.smooth_l1_loss(surprise, torch.zeros_like(surprise)) + CALM * (guess / TEMPER).square().mean()
-                    + 0.5 * F.smooth_l1_loss(worth, ((x["worth"] + x["advantage"]) / scale).clamp(-50, 50)))
-            opt.param_groups[0]["lr"] = lr * (1 - 0.9 * step / steps)
-            opt.zero_grad(set_to_none=True)
-            loss.backward()
-            torch.nn.utils.clip_grad_norm_(brain.voices.parameters(), 0.5)
-            opt.step()
+    @torch.no_grad()
+    def on_unseen_games():
+        return torch.cat([foresee(brain, {k: v[rows].to(device) for k, v in test.items()}).cpu() for rows in torch.arange(len(goal)).split(BATCH)])
 
-    practise(n - n // 5, updates)
-    after = skill(brain, test, device)
-    practise(n, updates // 4)  # now with the test calls as well
+    opt = torch.optim.AdamW(brain.voices.parameters(), lr, eps=1e-6, weight_decay=0.1)
+    best, best_state, waited, every, used = float((goal ** 2).mean()), None, 0, max(10, updates // 40), 0
+    for step in range(updates):
+        rows = torch.randint(known, (min(BATCH, known),))
+        x = {k: v[rows].to(device, non_blocking=True) for k, v in calls.items()}
+        x["land"], x["body"], x["step"] = turn(x["land"], x["body"], x["step"], int(torch.randint(4, ())), bool(torch.randint(2, ())))
+        x["brood"] = torch.where(torch.rand(len(rows), device=device) < SHARE, torch.randint(w.CEREBRATE_BROODS, (len(rows),), device=device), x["brood"])
+        loss = (foresee(brain, x) - (x["change"] / scale).clamp(-10, 10)).square().mean()
+        opt.param_groups[0]["lr"] = lr * min(1, (step + 1) / 100) * (1 - 0.95 * step / updates)
+        opt.zero_grad(set_to_none=True)
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(brain.voices.parameters(), 1.0)
+        opt.step()
+        if (step + 1) % every == 0:
+            error = float((on_unseen_games() - goal).square().mean())
+            waited += 1
+            if error < best:
+                best, waited, used = error, 0, step + 1
+                best_state = {k: v.clone() for k, v in brain.voices.state_dict().items()}
+            if waited >= PATIENCE:
+                break
+    if best_state is None:  # nothing learned that holds elsewhere: better to say nothing
+        for voice in brain.voices:
+            torch.nn.init.zeros_(voice.spot.weight)
+            torch.nn.init.zeros_(voice.spot.bias)
+    else:
+        brain.voices.load_state_dict(best_state)
+    guess = on_unseen_games()
+    trust = ((guess * goal).mean(0) / guess.square().mean(0).clamp_min(1e-9)).clamp(0, 1)
+    match, sigma = skill(brain, test, device)
+    trust = torch.where(torch.from_numpy(sigma) > 2, trust, 0.0).float()
+    with torch.no_grad():
+        each = trust.to(device).repeat_interleave(b.CASTES)
+        for voice in brain.voices:
+            voice.spot.weight.mul_(each[:, None, None, None])
+            voice.spot.bias.mul_(each)
     data.update(version=b.SAVE_VERSION, voice=True, brain={k: v.cpu() for k, v in brain.state_dict().items()})
     data.pop("worlds", None)
     partial = Path(out).with_suffix(".partial")
     torch.save(data, partial)
     partial.replace(out)
-    result = {"calls": n, "scale": scale.tolist(), "skill_before": before.tolist(), "skill": after.tolist(), "seconds": time.time() - start}
-    print(f"  voices learned from {n:,} calls in {result['seconds']:.0f}s. Skill on calls they never saw: "
-          + ", ".join(f"{name} {x:+.1f}" for name, x in zip(b.REWARDS, after)), flush=True)
+    result = {"calls": n, "updates": used, "scale": scale.tolist(), "match": match.tolist(), "skill": sigma.tolist(), "trust": trust.tolist(),
+              "seconds": time.time() - start}
+    print(f"  voices learned from {n:,} tried calls in {result['seconds']:.0f}s ({used} updates). On calls they never saw: "
+          + ", ".join(f"{name} r={r:.2f} ({x:+.1f}, trust {t:.2f})" for name, r, x, t in zip(b.REWARDS, match, sigma, trust.tolist())), flush=True)
     return result
 
 
 def give_voice(checkpoint, out):
-    """Copy a brain and let its Cerebrates speak. Without lessons they only try things out."""
+    """Copy a brain and let its Cerebrates speak. Without lessons they stay silent, but try things out in copied games."""
     data = b.read_checkpoint(checkpoint, "cpu")
     data.update(version=b.SAVE_VERSION, voice=True)
     data.pop("worlds", None)

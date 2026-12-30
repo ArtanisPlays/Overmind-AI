@@ -15,7 +15,7 @@ FULL = b.VOICE_VIEW
 
 def always(hive, workers, fighters):
     """Make every Cerebrate choose the same calls."""
-    hive._choose_calls = lambda logp, worth, inputs: torch.tensor([[workers, fighters]] * len(logp))
+    hive._choose_calls = lambda inputs: torch.tensor([[workers, fighters]] * len(inputs[0]))
 
 
 def test_calls_reach_only_the_drones_of_that_cerebrate(hive):
@@ -61,19 +61,24 @@ def test_calls_follow_every_thought_and_end_with_the_cerebrate(hive):
     assert (hive.node_goal == -1).all()
 
 
-def test_newborn_voices_are_mostly_silent_and_call_nobody_who_is_not_there():
+def test_calls_follow_wishes_and_never_reach_water_or_missing_drones():
     voice, n_r = b.CerebrateVoice(), len(b.REWARDS)
     land = torch.rand(3, len(b.MIND_CHANNELS), FULL, FULL) * 0.5
     land[:, 0] = 0
     body = torch.zeros(3, b.MIND_SCALARS + b.KIT_DIM)
     body[:, 7], body[1, 8] = 0.3, 0.6  # 6 drones each, all of them fighters for the second
-    effect, worth = voice(land, body)
-    logp = b.call_logp(land, body, effect, torch.ones(3, n_r))
-    quiet = logp[..., b.VOICE_QUIET].exp()
-    assert torch.allclose(quiet, torch.tensor([[0.731, 1], [1, 0.731], [0.731, 1]]), atol=1e-3) and not worth.any()
-    land[:, 0, 3] = 1
-    logp = b.call_logp(land, body, effect, torch.ones(3, n_r))
-    assert (logp[:, :, 3 * FULL:4 * FULL] < -1e8).all() and torch.allclose(logp.exp().sum(2), torch.ones(3, 2))
+    change = voice(land, body)
+    assert change.shape == (3, n_r, 2, b.VOICE_QUIET + 1) and not change.any()
+    assert (b.best_calls(land, body, change, torch.ones(3, n_r)) == b.VOICE_QUIET).all()  # a newborn has nothing to say
+    change[:, 0, :, 50], change[:, 2, :, 50], change[:, 0, :, 60] = 1.0, -2.0, 0.5
+    greedy, careful, reckless = (torch.eye(6)[[i]].expand(3, -1) * sign for i, sign in ((0, 1), (2, 1), (2, -1)))
+    q = b.VOICE_QUIET
+    assert b.best_calls(land, body, change, greedy).tolist() == [[50, q], [q, 50], [50, q]]
+    assert (b.best_calls(land, body, change, careful) == q).all()
+    assert b.best_calls(land, body, change, reckless)[0].tolist() == [50, q]
+    assert b.best_calls(land, body, change, greedy + 0.4 * careful)[0].tolist() == [60, q]
+    land[:, 0, 50 // FULL, 50 % FULL] = 1
+    assert b.best_calls(land, body, change, greedy)[0].tolist() == [60, q]
 
 
 def test_turning_a_situation_turns_its_calls_alike():
@@ -102,7 +107,7 @@ def test_six_rewards_measure_what_happened(hive):
     s.u_cargo[1] = 0.6
     s.c_kind[2], s.c_hp[2] = w.SOLDIER, 5.0
     hive.caches[0].at_nest[y + 3, x + 1] = True
-    log = choir.CallLog(hive)
+    log = choir.Ledger(hive)
     before = log.before()
     s.u_cargo[0], s.u_cargo[1] = 0.3, 0.0  # one picks up food, one delivers
     s.u_hp[2] = 1.0  # a drone of the Core is hurt nearby
@@ -117,17 +122,33 @@ def test_six_rewards_measure_what_happened(hive):
     assert not log.rewards[0, 2:].any()
 
 
-def test_the_dead_have_nothing_ahead(hive):
-    log = choir.CallLog(hive)
-    hive.brain.voice_scale[:] = 1
-    saw = {k: torch.zeros(1) for k in ("land", "body", "brood", "step", "habit", "wishes")}
-    row = dict(who=[(0, 1, 7)], kept=np.array([0]), worth=np.full((1, 6), 2.0, np.float32), saw=saw)
-    done = {**row, "reward": np.ones((1, 6), np.float32)}
-    nobody = {"who": [], "reward": np.zeros((0, 6), np.float32)}
-    log.rows = [done, nobody]
-    assert np.allclose(log.finish()["advantage"], 1 - 2)
-    log.rows = [done, row]  # still alive when the game ends
-    assert np.allclose(log.finish()["advantage"], 1 + choir.GAMMA * 2 - 2)
+def test_copied_games_share_their_luck_and_leave_no_trace(tmp_path, hive, request):
+    request.addfinalizer(lambda threads=torch.get_num_threads(): torch.set_num_threads(threads))
+    torch.set_num_threads(1)  # multithreaded sums on the CPU aren't repeatable to the last bit
+    path = tmp_path / "brain.pt"
+    hive.save_brain(path)
+    nest = off._RecordingHive(path, mode="fresh", seeds=[1, 2], scatter=0.0, sample_lay=True, map_size=64, device="cpu", use_starter_kits=True)
+    try:
+        nest.voice = True
+        for s in nest.worlds:
+            y, x = settle(s)
+            s.food[y - 7:y + 7, x - 7:x + 7] = 0.6
+            assert sum(w.seed_drone(s, y + 3, x + dx) for dx in range(-3, 4)) == 7
+        for _ in range(3 * b.THOUGHT_EVERY):
+            nest.tick()
+        lessons, moment = choir.Lessons(nest), choir.Moment(nest)
+        then = [a.copy() for s in nest.worlds for a in s]
+        silence = np.full_like(nest.node_goal, -1)
+        one, same, other = (lessons.play(moment, silence, luck) for luck in (5, 5, 6))
+        assert np.array_equal(one, same) and not np.array_equal(one, other)
+        lessons.learn_now()
+        assert all(np.array_equal(a, c) for a, c in zip(then, (a for s in nest.worlds for a in s)))
+        assert nest.log is None and nest.luck is None and "_speak" not in vars(nest)
+        lived = lessons.finish()
+        assert lived["count"] == len(lived["step"]) == len(lived["change"]) > 0 and lived["count"] % choir.TRIES == 0
+        assert (lived["step"] != b.VOICE_QUIET).any(1).all()
+    finally:
+        nest.pool.shutdown()
 
 
 def test_recorded_calls_teach_and_the_overmind_learns_its_wishes(tmp_path, hive):
@@ -139,15 +160,21 @@ def test_recorded_calls_teach_and_the_overmind_learns_its_wishes(tmp_path, hive)
     def with_cerebrates(self, *args, **kwargs):
         real(self, *args, **kwargs)
         for s in self.worlds:
-            settle(s)
+            y, x = settle(s)
+            for dx in range(-3, 4):
+                w.seed_drone(s, y + 3, x + dx)
     try:
         off._RecordingHive.__init__ = with_cerebrates
+        choir.EVERY, every = 8, choir.EVERY
+        real_lessons = choir.Lessons.__init__.__defaults__
+        choir.Lessons.__init__.__defaults__ = (0, 8)
         options = dict(seeds=[1, 2], thoughts=24, map_size=64, device="cpu", log_every=0, use_starter_kits=True)
         off.record_shard(first, tmp_path / "a.pt", **options)
         choir.learn([tmp_path / "a.calls"], first, taught, updates=3, device="cpu")
         off.record_shard(taught, tmp_path / "b.pt", **options)
     finally:
         off._RecordingHive.__init__ = real
+        choir.EVERY, choir.Lessons.__init__.__defaults__ = every, real_lessons
     a, c = (off.load_shard(tmp_path / f"{x}.pt") for x in "ab")
     assert a["kit_wish"].isnan().all()  # nobody could act on them yet
     cerebrate = c["kit_node"] > 0
@@ -200,35 +227,35 @@ def test_recordings_are_packed_without_loss(tmp_path):
 def test_a_voice_finds_out_which_calls_serve_which_wish(tmp_path):
     """Workers sent to the grass bring food but get hurt there. Nothing else tells the voice so."""
     torch.manual_seed(0)
-    brain = b.Brain("standard")
     path = tmp_path / "brain.pt"
-    torch.save({"version": b.SAVE_VERSION, "drone_policy": "kit", "crawl": False, "voice": True, "brain": brain.state_dict(), "rounds": 0}, path)
+    torch.save({"version": b.SAVE_VERSION, "drone_policy": "kit", "crawl": False, "voice": True, "brain": b.Brain("standard").state_dict(),
+                "rounds": 0}, path)
 
-    def life(brain, n=6000, wish=None):
+    def scene(n):
         land = torch.zeros(n, len(b.MIND_CHANNELS), FULL, FULL)
-        grass = torch.randint(b.VOICE_QUIET - 1, (n,))
+        grass = torch.randint(b.VOICE_QUIET, (n,))
         rows, y, x = torch.arange(n), grass // FULL, grass % FULL
         for dy in range(-2, 3):
             for dx in range(-2, 3):
                 land[rows, 1, (y + dy).clamp(0, FULL - 1), (x + dx).clamp(0, FULL - 1)] = 0.7
-        body, brood = torch.zeros(n, b.MIND_SCALARS + b.KIT_DIM), torch.zeros(n, dtype=torch.long)
+        body = torch.zeros(n, b.MIND_SCALARS + b.KIT_DIM)
         body[:, 7] = 0.3
-        with torch.no_grad():
-            effect, worth = brain.think_of_calls(land, body, brood)
-            wishes = torch.rand(n, 6) * 2 - 1 if wish is None else torch.tensor([wish] * n)
-            logp = b.call_logp(land, body, effect, wishes)
-        call = b.Hive._sample(logp)
-        there = torch.cat((land[:, 1].flatten(1), torch.zeros(n, 1)), 1).gather(1, call[:, :1])[:, 0] > 0
-        told = torch.randn(n, 6) + torch.stack((1.6 * there, *[torch.zeros(n)] * 1, -1.6 * there, *[torch.zeros(n)] * 3), 1)
-        return dict(count=n, land=land.half(), body=body, brood=brood, step=call, habit=logp.exp().half(), wishes=wishes,
-                    worth=worth * brain.voice_scale, advantage=told - told.mean(0), reward=told), float(there.float().mean())
+        return land, body, torch.zeros(n, dtype=torch.long)
 
-    calls, before = life(brain)
-    for i in range(3):
-        off.save_shard(tmp_path / f"{i}.calls", calls)
-        lesson = choir.learn([tmp_path / f"{j}.calls" for j in range(i + 1)], path, path, updates=150, lr=2e-3, device="cpu")
-        brain.load_state_dict(b.read_checkpoint(path, "cpu")["brain"])
-        calls, _ = life(brain)
-    assert lesson["skill"][0] > 4 and lesson["skill"][2] > 4 and max(abs(x) for x in (*lesson["skill"][1:2], *lesson["skill"][3:])) < 4
-    greedy, careful = (life(brain, wish=wish)[1] for wish in ([1.0, 0, 0, 0, 0, 0], [0, 0, 1.0, 0, 0, 0]))
-    assert greedy > 2 * before and careful < 0.7 * before
+    land, body, brood = scene(4000)
+    call = torch.stack((torch.randint(b.VOICE_QUIET, (4000,)), torch.full((4000,), b.VOICE_QUIET)), 1)
+    there = (land[:, 1].flatten(1).gather(1, call[:, :1])[:, 0] > 0).float()
+    change = 0.5 * torch.randn(4000, 6)
+    change[:, 0] += 0.8 * there
+    change[:, 2] -= 0.4 * there
+    off.save_shard(tmp_path / "a.calls", dict(count=4000, land=land.half(), body=body, brood=brood, step=call, change=change))
+    lesson = choir.learn([tmp_path / "a.calls"], path, path, updates=250, lr=3e-3, device="cpu")
+    assert min(lesson["skill"][0], lesson["skill"][2]) > 5 and max(abs(lesson["skill"][i]) for i in (1, 3, 4, 5)) < 4
+    brain = b.Brain("standard")
+    brain.load_state_dict(b.read_checkpoint(path, "cpu")["brain"])
+    land, body, brood = scene(300)
+    with torch.no_grad():
+        change = brain.think_of_calls(land, body, brood) * brain.voice_scale[:, None, None]
+    greedy, careful = (b.best_calls(land, body, change, torch.eye(6)[[i]].expand(300, -1))[:, 0] for i in (0, 2))
+    on_grass = [float((torch.cat((land[:, 1].flatten(1), torch.zeros(300, 1)), 1).gather(1, c[:, None]) > 0).float().mean()) for c in (greedy, careful)]
+    assert on_grass[0] > 0.9 and on_grass[1] < 0.1

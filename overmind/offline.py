@@ -144,6 +144,11 @@ def reconstruct_views(near: torch.Tensor, glob: torch.Tensor) -> torch.Tensor:
     return torch.cat((near, g_exp), dim=2)
 
 
+def _step_with_luck(seed, *args):
+    w.seed_rng(seed)
+    w.step_cached(*args)
+
+
 class _RecordingHive(b.Hive):
     """Inference-only Hive subclass capturing exact thought inputs, executed actions, and conserved biomass."""
 
@@ -228,18 +233,17 @@ class _RecordingHive(b.Hive):
         self._last_rec_lay = None
         self._last_executed_raw = None
 
-    calls = None  # a choir.CallLog when the Cerebrates' calls are written down
+    log = None  # a choir.Ledger while something measures the Cerebrates' rewards
+    luck = None  # a seed while copies of a game have to share their luck
 
-    def _speak(self, n):
-        if self.calls is not None:
-            self.calls.close()
-        super()._speak(n)
+    def _luck(self, k, stage):
+        """The same for every copy of a game at the same moment."""
+        return (self.luck * 7919 + k * 1000003 + int(self.worlds[k].clock[w.TICK]) * 31 + stage) % 2**32
 
-    def _choose_calls(self, logp, worth, inputs):
-        call = super()._choose_calls(logp, worth, inputs)
-        if self.calls is not None:
-            self.calls.add(logp, worth, inputs, call)
-        return call
+    def _place(self, k, *args, **kwargs):
+        if self.luck is not None:
+            w.seed_rng(self._luck(k, 3))
+        return super()._place(k, *args, **kwargs)
 
     def _live_indices(self):
         return [k for k in range(self._active_worlds()) if int(self.worlds[k].clock[w.DEFEATED]) == 0]
@@ -266,13 +270,18 @@ class _RecordingHive(b.Hive):
         return torch.from_numpy(self.maps[:n]).to(self.device)
 
     def _step(self):
-        if self.calls is None:
+        if self.log is None:
             return self._step_worlds()
-        before = self.calls.before()
+        before = self.log.before()
         self._step_worlds()
-        self.calls.after(before)
+        self.log.after(before)
 
     def _step_worlds(self):
+        if self.luck is not None:
+            live = self._live_indices()
+            list(self.pool.map(_step_with_luck, [self._luck(k, 1) for k in live], *([x[k] for k in live] for x in (
+                self.worlds, self.caches, self.all_actions, self.all_signals, self.reward, self.done))))
+            return
         live = self._live_indices()
         if len(live) == 1:
             k = live[0]
@@ -309,6 +318,8 @@ class _RecordingHive(b.Hive):
         if self.kits_live:
             for wi in live:
                 s = self.worlds[wi]
+                if self.luck is not None:
+                    w.seed_rng(self._luck(wi, 2))
                 self.crowd[wi] += b._drone_act_kit_cpu(
                     wi, s.u_alive, s.u_y, s.u_x, self.stats,
                     self.node_kit_exec, self.node_rally, self.node_has_rally, self.node_goal,
@@ -453,8 +464,8 @@ def record_shard(
                           use_starter_kits=use_starter_kits, place_explore=place_explore)
     n_w = len(hive.worlds)
     if hive.voice:
-        from .choir import CallLog
-        hive.calls = CallLog(hive, seed=(seeds or [0])[0])
+        from .choir import Lessons
+        lessons = Lessons(hive, seed=(seeds or [0])[0])
     taught = bool(hive.brain.voice_scale.any())
     raids = FrontierRaids(hive.worlds) if frontier_raids else None
     n_reg = hive.n_regions
@@ -543,6 +554,8 @@ def record_shard(
                         heeded = hive.voice and taught and ni > 0
                         kit_wish_l.append(hive.node_wishes_raw[wi, ni].copy() if heeded else np.full(len(b.REWARDS), np.nan, np.float32))
                         open_kit_event[wi, ni] = new_ev
+            if hive.voice:
+                lessons.maybe(th)
             for wi, s in enumerate(hive.worlds):
                 if not defeated_w[wi]:
                     buf_bio_acquired[th, wi].copy_(torch.from_numpy(s.bio_acquired / 100.0).half())
@@ -639,8 +652,8 @@ def record_shard(
         "elapsed_s": round(time.perf_counter() - t0, 1),
     }
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    if hive.calls is not None:
-        save_shard(out_path.with_suffix(".calls"), hive.calls.finish())
+    if hive.voice:
+        save_shard(out_path.with_suffix(".calls"), lessons.finish())
     save_shard(out_path, {
         "version": b.SAVE_VERSION,
         "map_size": hive.map_size,

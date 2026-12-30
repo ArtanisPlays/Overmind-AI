@@ -141,10 +141,10 @@ MIND_CHANNELS = (0, 1, 2, 3, 5, 6, w.NEST_CHANNEL, w.FIGHTER_CHANNEL, w.CASUALTY
 MIND_SCALARS = 9  # order (dy, dx, distance, any), hp, age, inflow, own drones, own fighters
 MIND_STEPS = ((0, 0), (-1, 0), (-1, 1), (0, 1), (1, 1), (1, 0), (1, -1), (0, -1), (-1, -1))  # stay, then clockwise
 # Voice: a Cerebrate can call its workers to one spot and its fighters to another. Drones feel it as a direct pull.
-VOICE_EVERY = 1  # thoughts between two calls
 VOICE_VIEW = 13  # fine cells (52 tiles) across, each a place it can call to
 VOICE_QUIET = VOICE_VIEW ** 2  # the choice after all places: say nothing
-VOICE_WIDTH = 24
+VOICE_WIDTH = 32
+VOICE_MARGIN = 0.02  # biomass that a call must promise to be worth making
 CASTES = 2  # workers, fighters
 # What a Cerebrate can be rewarded for. The Overmind says how much each is worth to it, from -1 to 1.
 # Losses count negative, in the biomass it takes to replace what was hurt. Creep isn't in here: no call changes it.
@@ -867,44 +867,46 @@ class CerebrateMind(nn.Module):
 class CerebrateVoice(nn.Module):
     """One brood's own voice: it calls its workers and fighters to places.
 
-    From the land around, its order and its kit it guesses what each call does for each reward. How much it wants
-    those rewards is up to the Overmind, so the same knowledge can make a farmer or a guard.
+    From the land around, its order and its kit it foresees what each call would change for each reward, compared
+    with saying nothing. How much it wants those rewards is up to the Overmind, so the same knowledge can make a
+    farmer or a guard.
     """
 
     def __init__(self):
         super().__init__()
         self.conv1 = nn.Conv2d(len(MIND_CHANNELS) + 1, VOICE_WIDTH, 3, padding=1)
-        self.conv2 = nn.Conv2d(VOICE_WIDTH, VOICE_WIDTH, 3, padding=1)
+        self.conv2 = nn.Conv2d(VOICE_WIDTH, VOICE_WIDTH, 3, padding=2, dilation=2)
+        self.conv3 = nn.Conv2d(VOICE_WIDTH, VOICE_WIDTH, 3, padding=1)
         self.body = nn.Linear(MIND_SCALARS + KIT_DIM, VOICE_HIDDEN)
-        self.mix = nn.Linear(VOICE_HIDDEN, VOICE_WIDTH)
+        self.mix = nn.Linear(VOICE_HIDDEN + VOICE_WIDTH, VOICE_WIDTH)
         self.spot = nn.Conv2d(VOICE_WIDTH, CASTES * len(REWARDS), 1)
-        self.quiet = nn.Linear(VOICE_WIDTH + VOICE_HIDDEN, CASTES * len(REWARDS))
-        self.worth = nn.Linear(VOICE_WIDTH + VOICE_HIDDEN, len(REWARDS))
-        for layer in (self.spot, self.quiet, self.worth):
-            nn.init.zeros_(layer.weight)
-            nn.init.zeros_(layer.bias)
+        nn.init.zeros_(self.spot.weight)
+        nn.init.zeros_(self.spot.bias)
         axis = (torch.arange(VOICE_VIEW) - VOICE_VIEW // 2) / (VOICE_VIEW // 2)
         self.register_buffer("far", torch.hypot(axis[:, None], axis[None, :])[None, None], persistent=False)
 
     def forward(self, land, body):
-        """What each call does for each reward (N, rewards, castes, places + quiet), and what it expects of each (N, rewards)."""
+        """Expected change (N, rewards, castes, places + quiet), in units of Brain.voice_scale. Silence changes nothing."""
         h = F.silu(self.conv1(torch.cat((land, self.far.expand(len(land), -1, -1, -1)), 1)))
-        inner = F.silu(self.body(body))
-        h = F.silu(self.conv2(h) + self.mix(inner)[:, :, None, None])
-        whole = torch.cat((h.mean((2, 3)), inner), 1)
-        effect = torch.cat((self.spot(h).flatten(2), self.quiet(whole)[:, :, None]), 2)
-        return effect.unflatten(1, (len(REWARDS), CASTES)), self.worth(whole)
+        h = h + F.silu(self.conv2(h))
+        inner = torch.cat((F.silu(self.body(body)), h.mean((2, 3))), 1)
+        h = h + F.silu(self.conv3(h) + self.mix(inner)[:, :, None, None])
+        return F.pad(self.spot(h).flatten(2), (0, 1)).unflatten(1, (len(REWARDS), CASTES))
 
 
-def call_logp(land, body, effect, wishes):
-    """Log-probabilities (N, castes, places + quiet) of the calls of a Cerebrate with these wishes (N, rewards)."""
+def can_call(land, body):
+    """Calls (N, castes, places + quiet) that make sense: not into water or walls, and not to drones it doesn't have."""
     fighters = body[:, 8] * 10
-    present = torch.stack((body[:, 7] * 20 - fighters, fighters), 1) > 0.5  # nobody calls drones it doesn't have
-    spots = land.new_zeros((len(land), VOICE_QUIET)).masked_fill(land[:, 0].flatten(1) > 0.9, -1e9)  # never into water or walls
-    habit = F.pad(spots, (0, 1), value=math.log(VOICE_QUIET) + 1)  # without wishes, silent about three quarters of the time
-    logits = habit[:, None] + (effect * wishes[:, :, None, None]).sum(1)
-    empty = (~present)[:, :, None] & (torch.arange(VOICE_QUIET + 1, device=land.device) < VOICE_QUIET)
-    return logits.masked_fill(empty, -1e9).log_softmax(-1)
+    present = torch.stack((body[:, 7] * 20 - fighters, fighters), 1) > 0.5
+    spots = (land[:, 0].flatten(1) < 0.9)[:, None] & present[:, :, None]
+    return F.pad(spots, (0, 1), value=True)
+
+
+def best_calls(land, body, change, wishes):
+    """The calls (N, castes) that promise most of what a Cerebrate wants, or silence. change: in biomass. wishes: (N, rewards)."""
+    value = (change * wishes[:, :, None, None]).sum(1).masked_fill(~can_call(land, body), -1e9)
+    value[:, :, VOICE_QUIET] = VOICE_MARGIN
+    return value.argmax(-1)
 
 
 def passable_regions(near):
@@ -981,16 +983,13 @@ class Brain(nn.Module):
         return logp, worth
 
     def think_of_calls(self, land, body, brood):
-        """What calls do for each reward, and what each reward should bring, for Cerebrates of mixed broods (0-based)."""
-        effect = torch.zeros((len(brood), len(REWARDS), CASTES, VOICE_QUIET + 1), device=land.device)
-        worth = torch.zeros((len(brood), len(REWARDS)), device=land.device)
+        """What each call would change for each reward, for Cerebrates of mixed broods (0-based)."""
+        change = torch.zeros((len(brood), len(REWARDS), CASTES, VOICE_QUIET + 1), device=land.device)
         for b_idx, voice in enumerate(self.voices):
             rows = (brood == b_idx).nonzero()[:, 0]
             if len(rows):
-                own_effect, own_worth = voice(land[rows], body[rows])
-                effect = effect.index_copy(0, rows, own_effect.float())
-                worth = worth.index_copy(0, rows, own_worth.float())
-        return effect, worth
+                change = change.index_copy(0, rows, voice(land[rows], body[rows]).float())
+        return change
 
     def cold_start_cerebrates(self):
         """Re-initialize all 3 Brood Cerebrate nets with strictly silent zero-init heads."""
@@ -1799,7 +1798,6 @@ class Hive:
         self.kit_noise_scale = 1.0
         self.crawl = False  # whether Cerebrates may move. Follows the checkpoint: older brains never learned to
         self.voice = False  # whether Cerebrates call their drones to places. Follows the checkpoint too
-        self.since_voice = VOICE_EVERY
         self.place_explore = 0.0  # share of orders sent to a random region while recording
         self.freeze_overmind = False
         self._mind_channels = torch.tensor(MIND_CHANNELS, device=self.device)
@@ -2660,37 +2658,31 @@ class Hive:
         kits = torch.from_numpy(self.node_kit_exec[at[:, 0], at[:, 1]] / KIT_BOUND).to(self.device)
         return nodes, land, torch.cat((body, kits), 1), brood
 
-    def _choose_calls(self, logp, worth, inputs):
-        """What Cerebrates call for: (N, 2) indices of places, or VOICE_QUIET. Drawn at random, as in their training."""
-        return self._sample(logp)
+    def _choose_calls(self, inputs):
+        """What Cerebrates call for: (N, 2) indices of places, or VOICE_QUIET."""
+        nodes, land, body, brood = inputs
+        wishes = torch.from_numpy(np.stack([self.node_wishes[k, i] for k, i in nodes])).to(self.device)
+        with torch.no_grad():
+            change = self.brain.think_of_calls(land, body, brood) * self.brain.voice_scale[:, None, None]
+        return best_calls(land, body, change, wishes)
 
     def _speak(self, n):
-        """Every few thoughts, each Cerebrate decides where its workers and fighters should go."""
-        if not (self.voice and self.kits_live and self.overmind_on and self.cerebrates_on):
-            self.node_goal[:n].fill(-1.0)
-            return
-        for goal, s in zip(self.node_goal, self.worlds[:n]):
-            goal[~s.n_alive] = -1.0
-        self.since_voice += 1
-        if self.since_voice < VOICE_EVERY:
-            return
-        self.since_voice = 0
+        """With every thought, each Cerebrate decides where its workers and fighters should go."""
         self.node_goal[:n].fill(-1.0)
-        inputs = self._voice_inputs(n)
-        if inputs is None:
+        if not (self.voice and self.kits_live and self.overmind_on and self.cerebrates_on):
             return
-        nodes, land, body, brood = inputs
-        with torch.no_grad():
-            effect, worth = self.brain.think_of_calls(land, body, brood)
-            wishes = torch.from_numpy(np.stack([self.node_wishes[k, i] for k, i in nodes])).to(self.device)
-            logp = call_logp(land, body, effect, wishes)
-        for (k, i), calls in zip(nodes, self._choose_calls(logp, worth, inputs).tolist()):
-            s = self.worlds[k]
-            for caste, call in enumerate(calls):
-                if call != VOICE_QUIET:
-                    cy = int(s.n_y[i]) // CEREBRATE_CELL + call // VOICE_VIEW - VOICE_VIEW // 2
-                    cx = int(s.n_x[i]) // CEREBRATE_CELL + call % VOICE_VIEW - VOICE_VIEW // 2
-                    self.node_goal[k, i, caste] = (cy + 0.5) * CEREBRATE_CELL - 0.5, (cx + 0.5) * CEREBRATE_CELL - 0.5
+        inputs = self._voice_inputs(n)
+        if inputs is not None:
+            for (k, i), calls in zip(inputs[0], self._choose_calls(inputs).tolist()):
+                self._call(k, i, calls)
+
+    def _call(self, k, i, calls):
+        s = self.worlds[k]
+        for caste, call in enumerate(calls):
+            if call != VOICE_QUIET:
+                cy = int(s.n_y[i]) // CEREBRATE_CELL + call // VOICE_VIEW - VOICE_VIEW // 2
+                cx = int(s.n_x[i]) // CEREBRATE_CELL + call % VOICE_VIEW - VOICE_VIEW // 2
+                self.node_goal[k, i, caste] = (cy + 0.5) * CEREBRATE_CELL - 0.5, (cx + 0.5) * CEREBRATE_CELL - 0.5
 
     def _set_wishes(self, pending, whole, region_tok, node_feat, grade_mem):
         """With each new kit, tell the Cerebrate what it is rewarded for."""
@@ -4363,8 +4355,11 @@ def read_checkpoint(path, device):
     if "overmind.wish_head.0.weight" not in b:
         fresh = Brain(_brain_size(b)).to(device=dev, dtype=dtype).state_dict()
         b.update({k: v for k, v in fresh.items() if k.startswith(("overmind.wish_head.", "voice_scale"))})
-    if "voices.0.spot.weight" not in b or b["voices.0.spot.weight"].shape != (CASTES * len(REWARDS), VOICE_WIDTH, 1, 1):
+    if "voices.0.conv3.weight" not in b:  # also the first voices of v26 and v27, which never learned anything
         data["voice"] = False
+        b["voice_scale"] = torch.zeros(len(REWARDS), dtype=dtype, device=dev)
+        for k in [k for k in b if k.startswith("voices.")]:
+            del b[k]
         b.update({f"voices.{i}.{k}": v.to(device=dev, dtype=dtype) for i in range(w.CEREBRATE_BROODS)
                   for k, v in CerebrateVoice().state_dict().items()})
     return data
