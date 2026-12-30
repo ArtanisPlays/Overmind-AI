@@ -130,7 +130,7 @@ def test_cpu_numba_kit_matches_pytorch_deterministic():
     out_a = np.full((1, 4), -1, dtype=np.int64)
     out_g = np.full((1, 4), -1, dtype=np.int64)
     pop = b._drone_act_kit_cpu(0, alive, ys, xs, stats_all, node_kits, node_rally, has_rally,
-                               np.full((1, w.MAX_NODES, 2, 2), -1, np.float32), out_a, out_g)
+                               np.tile(b.NO_ORDER, (1, w.MAX_UNITS, 1)), out_a, out_g)
     assert pop == 4
     assert out_a[0, 0] == w.GATHER
     assert out_a[0, 1] == w.RIGHT
@@ -182,8 +182,8 @@ def test_shared_seed_gumbel_parity_of_actions_and_signals():
     rally = rng.uniform(-1, 1, (1, w.MAX_NODES, n_fine, n_fine, 4)).astype(np.float32)
     has = np.ones((1, w.MAX_NODES), np.bool_)
     has[0, [0, 3]] = False
-    goals = rng.uniform(0, 64, (1, w.MAX_NODES, 2, 2)).astype(np.float32)
-    goals[0, 5] = -1  # a silent Cerebrate
+    goals = np.concatenate((rng.uniform(0, 64, (1, n, 2)), rng.integers(0, 3, (1, n, 1))), 2).astype(np.float32)
+    goals[0, ::5] = b.NO_ORDER
     act, sig = np.full((1, n), -1, np.int64), np.full((1, n), -1, np.int64)
     w.seed_rng(1234)
     assert b._drone_act_kit_cpu(0, np.ones(n, np.bool_), ys, xs, st[None], kits, rally, has, goals, act, sig) == n
@@ -192,9 +192,9 @@ def test_shared_seed_gumbel_parity_of_actions_and_signals():
     call, voice = np.zeros((n, 2), np.float32), np.zeros((n, 2), np.float32)
     for i in range(n):
         if owner[i]:
-            way = goals[0, owner[i], int(st[i, w.KIND])] - (ys[i], xs[i])
+            way = goals[0, i, :2] - (ys[i], xs[i])
             far = np.hypot(*way)
-            if goals[0, owner[i], 0, 0] >= 0 and far > b.VOICE_NEAR:
+            if goals[0, i, 0] >= 0 and far > b.VOICE_NEAR:
                 voice[i] = b.VOICE_PULL * st[i, w.CEREB_AURA] * (1 if st[i, w.KIND] else 1 - st[i, w.LOAD]) * way / far
         if owner[i] and has[0, owner[i]]:
             c = 2 if st[i, w.KIND] else 0
@@ -203,7 +203,8 @@ def test_shared_seed_gumbel_parity_of_actions_and_signals():
             fy, fx = y - ly, x - lx
             r = rally[0, owner[i], ly:ly + 2, lx:lx + 2, c:c + 2]
             call[i] = np.einsum("y,x,yxc->c", [1 - fy, fy], [1 - fx, fx], r) * st[i, w.CEREB_AURA]
-    a_lp, s_lp = b.kit_action_logp(torch.from_numpy(st), torch.from_numpy(kits[0, owner]), torch.from_numpy(call), torch.from_numpy(voice))
+    a_lp, s_lp = b.kit_action_logp(torch.from_numpy(st), torch.from_numpy(kits[0, owner]), torch.from_numpy(call), torch.from_numpy(voice),
+                                  torch.from_numpy(goals[0, :, 2] * (owner > 0)))
     a_lp, s_lp = a_lp.double().numpy(), s_lp.double().numpy()
 
     legal = a_lp > -1e8

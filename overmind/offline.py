@@ -33,7 +33,7 @@ _FC_ALL_SLICE = slice(14, 14 + 2 * len(b.HORIZONS))
 COLD_START_PROB = 0.45  # share of replay chunks forced to start at the episode opening
 WARMUP_THOUGHTS = 12  # unscored thoughts that rebuild recall in chunks starting mid-episode
 KIT_IW_CAP = 40.0  # ceiling on one kit event's importance weight, relative to the archive mean
-WISH_SHARE = 0.25  # weight of what Cerebrates are rewarded for, next to the kits they carry
+WISH_SHARE = 1.0  # weight of what Cerebrates are rewarded for, next to the kits they carry
 PLACE_SHARE = 0.25  # weight of where Cerebrates are sent, next to the kits they carry
 
 
@@ -318,12 +318,10 @@ class _RecordingHive(b.Hive):
         if self.kits_live:
             for wi in live:
                 s = self.worlds[wi]
-                if self.luck is not None:
-                    w.seed_rng(self._luck(wi, 2))
                 self.crowd[wi] += b._drone_act_kit_cpu(
                     wi, s.u_alive, s.u_y, s.u_x, self.stats,
-                    self.node_kit_exec, self.node_rally, self.node_has_rally, self.node_goal,
-                    self.all_actions, self.all_signals,
+                    self.node_kit_exec, self.node_rally, self.node_has_rally, self.unit_order,
+                    self.all_actions, self.all_signals, 0 if self.luck is None else self._luck(wi, 2) + 1,
                 )
         else:
             self._sync_cpu_inference(n)
