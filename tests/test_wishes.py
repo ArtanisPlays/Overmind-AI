@@ -69,3 +69,32 @@ def test_situations_are_read_from_recordings(tmp_path):
     order = grade.long()
     assert torch.equal(wish, d["kit_wish"][order]) and not usual.any()
     assert np.allclose(sees[:, -b.GRADE_MEM_DIM:], d["kit_grade_mem"][order].float())
+
+
+def test_the_overmind_senses_how_angry_humans_are(tmp_path):
+    """The new sense is the last hive-wide number, and older brains and recordings go on as before."""
+    hive = b.Hive(seed=3, dreams=0, size="standard", map_size=64, device="cpu", use_starter_kits=True)
+    try:
+        hive.set_learning(False)
+        felt = []
+        for camps in (0, 1, 3, 7):
+            hive.world.counters[b.w.CAMPS_SACKED] = camps
+            hive.since_thought = b.THOUGHT_EVERY
+            hive.tick()
+            felt.append(round(float(hive.view[0, -1, 0, 0]), 3))
+        assert felt == [0.0, 0.333, 1.0, 1.0]
+        path = tmp_path / "old.pt"
+        hive.save_brain(path)
+    finally:
+        hive.pool.shutdown()
+    new = torch.load(path, weights_only=True)
+    old = {**new, "version": 28, "brain": {**new["brain"], "overmind.embed_hive.weight": new["brain"]["overmind.embed_hive.weight"][:, :-1]}}
+    torch.save(old, path)
+    weight = b.read_checkpoint(path, "cpu")["brain"]["overmind.embed_hive.weight"]
+    assert weight.shape[1] == b.GLOBALS and torch.equal(weight[:, :-1], new["brain"]["overmind.embed_hive.weight"][:, :-1]) and not weight[:, -1].any()
+    shard = tmp_path / "s.pt"
+    off.record_shard(None, shard, seeds=[1], thoughts=16, map_size=64, size="standard", device="cpu", log_every=0, use_starter_kits=True)
+    data = off.load_shard(shard)
+    data["globals"] = data["globals"][..., :-1]
+    off.save_shard(shard, data)
+    assert off.ReplayArchive([shard], chunk_len=8).shards[0]["globals"].shape[-1] == b.GLOBALS

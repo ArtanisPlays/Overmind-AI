@@ -217,7 +217,7 @@ def test_replacement_planning_reaches_both_scales_and_seer(hive):
         assert view[0, w.INFLOW_CHANNEL, i, i] > 0 and view[0, w.NODE_HP_CHANNEL, i, i] > 0
         assert view[0, w.NODE_ROLE_CHANNEL, i, i] > 0
     assert hive.aura[0, 0, 10, 10] == 1
-    demo = hive.view[0, -b.DEMOGRAPHICS:, 0, 0].cpu()
+    demo = hive.view[0, -b.DEMOGRAPHICS - b.SENSES_LATER:-b.SENSES_LATER, 0, 0].cpu()
     expected = [0.0] * (4 * w.STRAINS)
     expected[w.STRAINS + 1] = 0.1  # retiring: fighter Brood I
     expected[2 * w.STRAINS + 1] = 0.1  # incoming: worker Brood I

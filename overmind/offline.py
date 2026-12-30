@@ -713,6 +713,8 @@ class ReplayArchive:
         total_thoughts = 0
         for si, path in enumerate(shard_paths):
             d = load_shard(path, mmap=use_mmap)
+            if d["globals"].shape[-1] == b.GLOBALS - b.SENSES_LATER:  # from before v29
+                d["globals"] = F.pad(d["globals"], (0, b.SENSES_LATER))
             if not b.OVERMIND_DRONE_VOICE:
                 d.pop("raw_voice", None)  # recordings from before v26 kept what no drone could hear
             missing = [k for k in required_keys if k not in d]

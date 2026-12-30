@@ -42,8 +42,8 @@ from . import world as w
 
 torch.set_float32_matmul_precision("high")  # plenty for this, and noticeably faster
 
-SAVE_VERSION = 28  # 28: Cerebrates give every drone its own order. 27: the Overmind sets what its Cerebrates are rewarded for. 26: Cerebrates have a voice of their own that calls their drones to places. 25: the Overmind sends Cerebrates places and their own minds crawl there. 24: Compact 34-float equivariant Brood Starter-Kits (13 Worker + 11 Fighter + 10 Cerebrate field, zero dead dims).
-LOADABLE_VERSIONS = (13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, SAVE_VERSION)
+SAVE_VERSION = 29  # 29: the Overmind senses how angry humans are. 28: Cerebrates give every drone its own order. 27: the Overmind sets what its Cerebrates are rewarded for. 26: Cerebrates have a voice of their own that calls their drones to places. 25: the Overmind sends Cerebrates places and their own minds crawl there. 24: Compact 34-float equivariant Brood Starter-Kits (13 Worker + 11 Fighter + 10 Cerebrate field, zero dead dims).
+LOADABLE_VERSIONS = (13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, SAVE_VERSION)
 # 7: 4 identical strains. 8: fixed 4 morphs. 9: continuous egg traits + micro.
 # 10: swarm awareness + human colonies + GRU guardrail. 11: topographic elevation + day/night rhythms.
 # 12: Darwinian human camp lineages + archipelago gene pool. 13: 256x256 continent + Cerebrate tactical sub-brains.
@@ -205,7 +205,8 @@ HORIZONS = (w.YEAR // 4, w.YEAR, EPISODE_TICKS)  # absorbed Seer horizons: 1 sea
 # Plus free-drone share, reserve, recent deposits, feral share, and active Cerebrates per banner.
 DEMOGRAPHICS = 2 * w.STRAINS * 5 + 4 + w.CEREBRATE_BROODS
 SITUATION_DIM = 14  # 13 classic ecological scalars + 5-year episode progress clock
-GLOBALS = SITUATION_DIM + 2 * len(HORIZONS) + 2 * w.STRAINS + 2 * w.N_TRAITS + DEMOGRAPHICS
+SENSES_LATER = 1  # hive-wide senses added after v28, always at the end: how angry humans are
+GLOBALS = SITUATION_DIM + 2 * len(HORIZONS) + 2 * w.STRAINS + 2 * w.N_TRAITS + DEMOGRAPHICS + SENSES_LATER
 OVERMIND_CHANNELS = KNOWN + 2 + GLOBALS  # remembered map, weather in sight, and hive globals (no self-echo)
 CEREBRATE_CHANNELS = KNOWN + 2 + 1  # strictly local 4x4 fine map + local weather + aura mask (no globals, no memory)
 CALM = 0.003  # penalty on loud moods, so they never saturate
@@ -2408,6 +2409,11 @@ class Hive:
                 s.u_kind[s.u_alive].sum() / max(1, pop), (s.n_alive.sum() - 1) / (w.MAX_NODES - 1),
                 s.clock[w.STALKERS_ON], s.clock[w.GUARDIANS_ON], s.clock[w.COLONIES_ON], camps, ep_prog)
 
+    @staticmethod
+    def _anger(s):
+        """How far humanity is on its way to total war: every camp it loses makes it angrier, from 0 to 1."""
+        return min(1.0, float(s.counters[w.CAMPS_SACKED]) / w.COLONY_TOTAL_WAR_CAMPS)
+
     def _strains(self, worlds=None):
         """What share of the hive belongs to each caste and brood banner."""
         worlds = self.worlds if worlds is None else worlds
@@ -2552,7 +2558,8 @@ class Hive:
         situation = np.array([self._situation(s) for s in worlds], float)
         demographics = np.stack([self._demographics(s, self.last_losses[k]) for k, s in enumerate(worlds)])
         globals_ = np.concatenate([situation, self.forecast[:n], self.surprise[:n],
-                                   self._strains(worlds), self._mean_traits(worlds), demographics], 1).astype(np.float32)
+                                   self._strains(worlds), self._mean_traits(worlds), demographics,
+                                   np.array([[self._anger(s)] for s in worlds])], 1).astype(np.float32)
         v[:, KNOWN + 2:] = torch.from_numpy(globals_).to(self.device, non_blocking=True)[:, :, None, None]
 
         before = self.recall[:n].clone()
@@ -4243,7 +4250,7 @@ def _migrate_globals_weight(weight, version):
         out[:, :13] = weight[:, :13]
         out[:, 14:16] = weight[:, 13:15]
         out[:, 17:19] = weight[:, 15:17]
-        rest = min(weight.shape[1] - 17, GLOBALS - 20)
+        rest = min(weight.shape[1] - 17, GLOBALS - SENSES_LATER - 20)
         out[:, 20:20 + rest] = weight[:, 17:17 + rest]
         return out
     # v13/v14 layout
@@ -4421,6 +4428,10 @@ def read_checkpoint(path, device):
     if "overmind.place_stay" not in b:
         fresh = Brain(_brain_size(b)).to(device=dev, dtype=dtype).state_dict()
         b.update({k: v for k, v in fresh.items() if k.startswith(("overmind.place_", "minds."))})
+    # v29 migration: a new sense that older brains don't listen to yet.
+    hive = b["overmind.embed_hive.weight"]
+    if hive.shape[1] == GLOBALS - SENSES_LATER:
+        b["overmind.embed_hive.weight"] = F.pad(hive, (0, SENSES_LATER))
     # v26 migration: Cerebrates that never spoke get newborn voices and stay silent.
     data.setdefault("voice", False)
     if "overmind.wish_head.0.weight" not in b:
