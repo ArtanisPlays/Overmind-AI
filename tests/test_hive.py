@@ -692,7 +692,7 @@ def test_fighters_live_on_meat_and_win_in_groups():
 
 def test_outposts_extend_the_hive_and_wither_unpaid():
     s = empty_field()
-    s.store[0] = 20
+    s.store[0] = 40  # a far egg costs extra, and a Cerebrate eats a lot while it grows
     s.clock[w.OUTPOSTS_ON] = 1
     seen = np.ones((w.SIZE, w.SIZE), np.bool_)
     options = w.lay_options(s, seen, 8)
