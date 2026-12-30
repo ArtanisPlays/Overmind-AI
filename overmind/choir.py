@@ -1,120 +1,146 @@
-"""Where Cerebrates find their voice, while a frozen Overmind keeps running the hive.
+"""How Cerebrates find their voice: they learn from the calls they made in recorded games.
 
-    python -m overmind.choir saves/v25_l_gen1/large.pt saves/v26_voices/large.pt
-
-Every 32 ticks a Cerebrate may call its workers to one spot and its fighters to another. Nobody shows it how. It is
-graded only by the biomass its own brood brings home from then on. A dead Cerebrate brings home nothing anymore, so
-whatever it learns about danger, it learns from that.
+Every 8 ticks a Cerebrate may call its workers to one spot and its fighters to another. Nobody shows it how. It learns
+what its calls do for each of brain.REWARDS. How much it wants those is up to the Overmind, which changes its mind
+with every kit and is judged by biomass alone.
 
 One call changes little and life is noisy. So a voice doesn't chase single successes, it estimates from many
-remembered calls how much more food each possible call brings than its usual choice would have. The better a call
-seems, the likelier it gets, and enough chance remains to keep trying others.
+remembered calls how much more each possible call brings than its usual choice would have. The better a call seems
+for what it wants, the likelier it gets, and enough chance remains to keep trying others.
 """
 
-import argparse
-import math
 import time
 from pathlib import Path
 
 from numba import njit
 import numpy as np
 import torch
+import torch.nn.functional as F
 
 from . import brain as b
-from . import nursery, offline, world as w
+from . import nursery, world as w
 
-GAMMA, LAMBDA = 0.99, 0.9  # per call: food within about 3,000 ticks counts
-TEMPER = 0.5  # food that makes a call e times likelier
-NOISE = 10.0  # food by which outcomes typically differ, to keep the losses near 1
-MEMORY = 20  # rounds that are remembered
-UPDATES, BATCH = 100, 2048  # per round
+GAMMA, LAMBDA = 0.98, 0.95  # per thought: what happens within about 400 ticks counts
+TEMPER = 0.05  # gain, in units of typical luck, which makes a fully wished-for call e times likelier
+KEEP = 0.25  # share of calls that are written down with everything the Cerebrate saw
 CALM = 1e-3  # keeps guesses small until there is evidence
-ROUND = 128  # thoughts per round, 32 calls
+BATCH = 2048
 
 
 @njit(cache=True)
-def _bring_home(cargo_before, inflow_before, alive, cargo, owner, ys, xs, at_nest, node_id, inflow, income):
-    """Add to each nest's income what its own drones delivered to any nest this tick, and what it digested itself."""
-    for n in range(len(inflow)):
-        income[n] += max(0.0, inflow[n] - inflow_before[n] * 0.995)
-    for i in range(len(alive)):
-        if alive[i] and cargo_before[i] > 0 and cargo[i] == 0 and at_nest[ys[i], xs[i]]:
-            income[node_id[ys[i], xs[i]]] -= cargo_before[i]
-            if owner[i] >= 0:
-                income[owner[i]] += cargo_before[i]
+def _measure(cargo0, hp0, alive0, nest0, critter0, s_alive, cargo, hp, max_hp, kind, traits, age, max_age, owner, ys, xs, at_nest,
+             n_alive, n_y, n_x, nest, critter, events, radius, out):
+    """Add what happened this tick to every Cerebrate's six rewards (nodes, rewards)."""
+    nodes = len(n_alive)
+    hurt = np.zeros(nodes)  # biomass at stake in what each nest lost, felt by its neighbours
+    for n in range(nodes):
+        if nest0[n] > 0:
+            left = nest[n] if n_alive[n] else 0.0
+            hurt[n] = max(0.0, nest0[n] - left) / w.OUTPOST_HP * w.OUTPOST_TOTAL_COST
+            if n > 0:
+                out[n, 3] -= hurt[n]
+    for n in range(1, nodes):
+        if nest0[n] > 0:
+            for m in range(nodes):
+                if m != n and hurt[m] > 0:
+                    far = np.hypot(float(n_y[m] - n_y[n]), float(n_x[m] - n_x[n]))
+                    out[n, 5] -= hurt[m] * min(1.0, max(0.0, (radius - far) / 8.0))
+    for i in range(len(alive0)):
+        if not alive0[i]:
+            continue
+        o = owner[i]
+        if s_alive[i]:
+            if o > 0:
+                if cargo[i] > cargo0[i]:
+                    out[o, 0] += cargo[i] - cargo0[i]
+                elif cargo[i] == 0 and cargo0[i] > 0 and at_nest[ys[i], xs[i]]:
+                    out[o, 1] += cargo0[i]
+            lost = max(0.0, hp0[i] - hp[i])
+        elif age[i] >= max_age[i] - 1:
+            continue  # nobody is to blame for old age
+        else:
+            lost = hp0[i]
+        if lost > 0:
+            t = traits[i]
+            loss = lost / max(1e-6, max_hp[i]) * w.trait_egg_cost(int(kind[i]), t[0], t[1], t[2], t[3])
+            if o > 0:
+                out[o, 2] -= loss
+            for n in range(1, nodes):
+                if n != o and nest0[n] > 0:
+                    far = np.hypot(float(ys[i] - n_y[n]), float(xs[i] - n_x[n]))
+                    if far < radius:
+                        out[n, 5] -= loss * min(1.0, (radius - far) / 8.0)
+    for j in range(1, events[0, 0] + 1):
+        if events[j, 0] == w.HIT and events[j, 1] > 0 and events[j, 2] < 0:
+            o, target = owner[events[j, 1] - 1], -events[j, 2] - 1
+            if o > 0:
+                hits = 0
+                for m in range(1, events[0, 0] + 1):
+                    hits += events[m, 0] == w.HIT and events[m, 2] == events[j, 2]
+                left = 0.0 if events[j, 7] > 0 else max(0.0, critter[target])
+                out[o, 4] += max(0.0, critter0[target] - left) / hits
 
 
-class Choir(offline._RecordingHive):
-    """Islands where every call is written down."""
+class CallLog:
+    """Writes down the calls of one recording, what they were worth to the Cerebrate, and some of what it saw."""
 
-    def __init__(self, checkpoint, seeds, map_size, device=None):
-        # Half of the choirs hear the noisy kits of recordings, the others the plain ones of evaluations.
-        noisy = seeds[0] // 1000 % 2 == 1
-        super().__init__(checkpoint, mode="fresh", seeds=seeds, scatter=0.0, sample_lay=True, sample_kit=noisy, kit_noise_scale=0.7,
-                         map_size=map_size, device=device, use_starter_kits=True)
-        self.voice = True
-        self.limits = [int(nursery.LIFETIME * (k + 1) / len(self.worlds)) for k in range(len(self.worlds))]
-        self.heard_now = None
-        self.income = np.zeros((len(self.worlds), w.MAX_NODES))
+    def __init__(self, hive, seed=0):
+        self.hive, self.rows = hive, []
+        self.rewards = np.zeros((len(hive.worlds), w.MAX_NODES, len(b.REWARDS)))
+        self.dice = np.random.default_rng(seed)
+        self.radius = float(w._cerebrate_radius(hive.map_size))
 
-    def _step(self):
-        before = [(s.u_cargo.copy(), s.n_inflow.copy()) if s.n_alive[1:].any() else None for s in self.worlds]
-        super()._step()
-        for old, s, cache, income in zip(before, self.worlds, self.caches, self.income):
+    def before(self):
+        return [(s.u_cargo.copy(), s.u_hp.copy(), s.u_alive.copy(), np.where(s.n_alive, s.n_hp, 0.0), s.c_hp.copy())
+                if s.n_alive[1:].any() and not s.clock[w.DEFEATED] else None for s in self.hive.worlds]
+
+    def after(self, before):
+        for old, s, cache, out in zip(before, self.hive.worlds, self.hive.caches, self.rewards):
             if old is not None:
-                _bring_home(*old, s.u_alive, s.u_cargo, s.u_owner, s.u_y, s.u_x, cache.at_nest, cache.node_id, s.n_inflow, income)
+                _measure(*old, s.u_alive, s.u_cargo, s.u_hp, cache.u_max_hp, s.u_kind, s.u_traits, s.u_age, s.u_max_age, s.u_owner,
+                         s.u_y, s.u_x, cache.at_nest, s.n_alive, s.n_y, s.n_x, s.n_hp, s.c_hp, s.events, self.radius, out)
 
-    def _choose_calls(self, logp, worth, inputs):
-        call = self._sample(logp)
+    def close(self):
+        """The last calls have played out: a new thought begins."""
+        if self.rows and "reward" not in self.rows[-1]:
+            row = self.rows[-1]
+            row["reward"] = np.array([self.rewards[k, i] for k, i, _ in row["who"]], np.float32)
+        self.rewards[:] = 0
+        self.rows.append({"who": [], "reward": np.zeros((0, len(b.REWARDS)), np.float32)})  # until somebody calls
+
+    def add(self, logp, worth, inputs, call):
         nodes, land, body, brood = inputs
-        self.heard_now = dict(nodes=nodes, land=land.half().cpu().numpy(), body=body.cpu().numpy(), brood=brood.cpu().numpy(),
-                              step=call.cpu().numpy(), worth=worth.cpu().numpy() * NOISE, habit=logp.exp().half().cpu().numpy())
-        return call
+        kept = np.flatnonzero(self.dice.random(len(nodes)) < KEEP)
+        at = torch.from_numpy(kept).to(land.device)
+        self.rows[-1] = {
+            "who": [(k, i, int(self.hive.worlds[k].n_brood[i])) for k, i in nodes], "kept": kept,
+            "worth": (worth * self.hive.brain.voice_scale).cpu().numpy(),
+            "saw": dict(land=land[at].half().cpu(), body=body[at].cpu(), brood=brood[at].cpu(), step=call[at].cpu(), habit=logp[at].exp().half().cpu(),
+                        wishes=torch.from_numpy(np.array([self.hive.node_wishes[k, i] for k, i in np.array(nodes)[kept]], np.float32).reshape(-1, len(b.REWARDS))))}
 
-    def live(self, thoughts):
-        """Play on for some thoughts and return every call with its advantage."""
-        steps = []
-        while self.since_thought < b.THOUGHT_EVERY:
-            self.tick()
-        self.since_voice = b.VOICE_EVERY  # a call comes with the very next thought
-        for _ in range(thoughts // b.VOICE_EVERY + 1):
-            for k, s in enumerate(self.worlds):
-                if s.clock[w.DEFEATED] or s.clock[w.TICK] >= self.limits[k]:
-                    self._reset_world(k)
-                    self.limits[k] = nursery.LIFETIME
-            self.heard_now = None
-            self.income[:] = 0
-            self.tick()
-            if self.heard_now is not None:
-                who = [(k, i, int(self.worlds[k].n_brood[i]), id(self.worlds[k])) for k, i in self.heard_now["nodes"]]
-            for _ in range(b.VOICE_EVERY * b.THOUGHT_EVERY - 1):
-                self.tick()
-            if self.heard_now is not None:
-                food = np.array([self.income[k, i] for k, i, *_ in who])
-                died = np.array([bool(self.worlds[k].clock[w.DEFEATED]) or not self.worlds[k].n_alive[i] or self.worlds[k].n_brood[i] != brood
-                                 for k, i, brood, _ in who])
-                self.heard_now.update(reward=food, died=died, keys=who)
-            steps.append(self.heard_now)
-        return self._grade(steps)
-
-    @staticmethod
-    def _grade(steps):
-        after, out = {}, []  # key -> (worth, advantage) of the following call
-        for now in reversed(steps):
+    def finish(self) -> dict:
+        """Everything kept, with how much better than expected each call turned out for each reward."""
+        after, last, out = {}, True, []
+        for row in reversed(self.rows):
+            if "reward" not in row:  # the game ended before these calls played out
+                after = {who: (row["worth"][j], np.zeros(len(b.REWARDS), np.float32)) for j, who in enumerate(row["who"])}
+                last = False
+                continue
             later = {}
-            if now is not None:
-                advantage, use = np.zeros(len(now["keys"]), np.float32), np.zeros(len(now["keys"]), bool)
-                for j, key in enumerate(now["keys"]):
-                    worth, following = after.get(key, (0.0, 0.0))
-                    use[j] = now["died"][j] or key in after
-                    if use[j]:
-                        advantage[j] = now["reward"][j] + GAMMA * worth - now["worth"][j] + GAMMA * LAMBDA * following
-                    later[key] = float(now["worth"][j]), float(advantage[j])
-                if use.any():
-                    out.append({**{name: now[name][use] for name in ("land", "body", "brood", "step", "habit", "worth", "reward", "died")},
-                                "advantage": advantage[use]})
-            after = later
-        return {name: np.concatenate([o[name] for o in out]) for name in out[0]} if out else None
+            if row["who"]:
+                advantage = np.zeros_like(row["reward"])
+                for j, who in enumerate(row["who"]):
+                    worth, following = after.get(who, (0.0, 0.0))  # nothing lies ahead of the dead
+                    advantage[j] = row["reward"][j] + GAMMA * worth - row["worth"][j] + GAMMA * LAMBDA * following
+                    later[who] = row["worth"][j], advantage[j]
+                kept = row["kept"]
+                if len(kept) and not last:
+                    out.append({**row["saw"], "advantage": torch.from_numpy(advantage[kept]), "worth": torch.from_numpy(row["worth"][kept]),
+                                "reward": torch.from_numpy(row["reward"][kept])})
+            after, last = later, False
+        if not out:
+            return {"count": 0}
+        return {"count": sum(len(o["step"]) for o in out), **{name: torch.cat([o[name] for o in out]) for name in out[0]}}
 
 
 def came_from(quarter, flip, device):
@@ -133,98 +159,78 @@ def turn(land, body, call, quarter, flip):
     return land, body, new[call]
 
 
-def gains(logp, call, habit):
-    """Food (N, 2) that calls seem to bring compared with what the Cerebrate usually did in that situation."""
-    logits = logp.clamp_min(-30)  # calls into water are never made
-    return TEMPER * (logits.gather(2, call[:, :, None])[:, :, 0] - (habit * logits).sum(2))
+def gains(effect, call, habit):
+    """What calls (N, castes) seem to bring for each reward, compared with what the Cerebrate usually does, in units of luck."""
+    chosen = effect.gather(3, call[:, None, :, None].expand(-1, effect.shape[1], -1, 1))[..., 0]
+    return TEMPER * (chosen - (habit[:, None] * effect).sum(3)).sum(2)
 
 
-def prior(land):
-    """Log-probabilities of a newborn's calls. A voice's opinion is how far it moves away from them."""
-    spots = torch.zeros_like(land[:, 0]).flatten(1).masked_fill(land[:, 0].flatten(1) > 0.9, -1e9)
-    quiet = torch.full((len(land), 1), math.log(b.VOICE_QUIET), device=land.device)
-    return torch.cat((spots, quiet), 1).log_softmax(1)[:, None]
+def _guess(brain, x):
+    effect, worth = brain.think_of_calls(x["land"].float(), x["body"], x["brood"])
+    return gains(effect, x["step"], x["habit"].float()), worth
 
 
-class ChoirSchool(nursery.School):
-    hive_class, part = Choir, "voices"
-
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-        self.memory = []
-
-    def _guess(self, x):
-        logp, worth = self.brain.think_of_calls(x["land"].float(), x["body"], x["brood"])
-        opinion = torch.where(logp > -1e8, logp - prior(x["land"].float()), 0.0)
-        return gains(opinion, x["step"], x["habit"].float()).sum(1), worth
-
-    @torch.no_grad()
-    def skill(self, lived):
-        """How well the voice foresees which of these new calls pay off, in standard errors. Above 2 it isn't luck."""
-        guess, luck = [], []
-        for rows in torch.arange(len(lived["step"])).split(BATCH):
-            guess.append(self._guess({k: torch.from_numpy(v[rows.numpy()]).to(self.device) for k, v in lived.items()})[0].cpu().numpy())
-        guess, luck = np.concatenate(guess), lived["advantage"] - lived["advantage"].mean()
-        product = guess * luck
-        return float(product.mean() / max(1e-9, product.std() / len(product) ** 0.5)), float(guess.std())
-
-    def practise(self, lived):
-        self.memory = [*self.memory[1 - MEMORY:], {k: torch.from_numpy(v).to(self.device) for k, v in lived.items()}]
-        sizes = np.array([len(part["step"]) for part in self.memory], float)
-        for _ in range(UPDATES):
-            picks = np.bincount(np.random.choice(len(sizes), BATCH, p=sizes / sizes.sum()), minlength=len(sizes))
-            parts = []
-            for part, count in zip(self.memory, picks):
-                rows = torch.randint(len(part["step"]), (int(count),), device=self.device)
-                parts.append({k: v[rows] for k, v in part.items()})
-            x = {k: torch.cat([part[k] for part in parts]) for k in parts[0]}
-            quarter, flip = int(torch.randint(4, ())), bool(torch.randint(2, ()))
-            old = x["land"], x["body"]
-            x["land"], x["body"], x["step"] = turn(*old, x["step"], quarter, flip)
-            x["habit"] = x["habit"][:, :, came_from(quarter, flip, self.device)]
-            guess, worth = self._guess(x)
-            surprise = (x["advantage"] - guess) / NOISE
-            total = (x["worth"] + x["advantage"]) / NOISE
-            self._learn(torch.nn.functional.smooth_l1_loss(surprise, torch.zeros_like(surprise)) + CALM * (guess / TEMPER).square().mean()
-                        + 0.5 * torch.nn.functional.smooth_l1_loss(worth, total))
+@torch.no_grad()
+def skill(brain, calls, device):
+    """For each reward, how well the voice foresees which calls pay off, in standard errors. Above 2 it isn't luck."""
+    guess = torch.cat([_guess(brain, {k: v[rows].to(device) for k, v in calls.items()})[0].cpu()
+                       for rows in torch.arange(len(calls["step"])).split(BATCH)])
+    product = (guess * (calls["advantage"] - calls["advantage"].mean(0))).numpy()
+    return product.mean(0) / np.maximum(1e-9, product.std(0) / len(product) ** 0.5)
 
 
-def report(lived):
-    call, goal = lived["step"], lived["worth"] + lived["advantage"]
-    middle = b.VOICE_VIEW // 2
-    text = (f"{len(call):6d} calls | food {lived['reward'].mean():5.2f} | deaths per 1000 {1000 * lived['died'].mean():4.1f} | "
-            f"foresight {1 - (goal - lived['worth']).var() / max(1e-9, goal.var()):+.2f}")
-    for caste, name in enumerate(("workers", "fighters")):
-        spot = call[:, caste][call[:, caste] != b.VOICE_QUIET]
-        far = np.hypot(spot // b.VOICE_VIEW - middle, spot % b.VOICE_VIEW - middle).mean() * b.CEREBRATE_CELL if len(spot) else math.nan
-        text += f" | {name} called {100 * len(spot) / len(call):3.0f}%, {far:4.1f} tiles away"
-    return text
-
-
-def main():
-    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("checkpoint", type=Path)
-    p.add_argument("out", type=Path)
-    p.add_argument("--rounds", type=int, default=100)
-    p.add_argument("--workers", type=int, default=6)
-    p.add_argument("--map-size", type=int, default=64)
-    p.add_argument("--seed", type=int, default=60000)
-    p.add_argument("--save-every", type=int, default=20)
-    args = p.parse_args()
-    school = ChoirSchool(args.checkpoint, args.workers, map_size=args.map_size, seed=args.seed)
+def learn(paths, checkpoint, out, updates=3000, lr=5e-4, device=None):
+    """Teach the voices of a checkpoint with everything the recorded Cerebrates tried so far. The last fifth only tests them."""
+    from .offline import load_shard
     start = time.time()
-    try:
-        for n in range(1, args.rounds + 1):
-            lived = school.play(ROUND)
-            sigma, size = school.skill(lived)
-            school.practise(lived)
-            print(f"[{time.time() - start:5.0f}s] {n:3d} | {report(lived)} | skill {sigma:+.1f} (guesses differ by {size:.2f} food)", flush=True)
-            if n % args.save_every == 0:
-                school.save(args.out)
-    finally:
-        school.close()
-    school.save(args.out)
+    device = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
+    parts = [part for part in (load_shard(Path(path)) for path in paths) if part.pop("count")]
+    calls = {k: torch.cat([part[k] for part in parts]) for k in parts[0]}
+    data = b.read_checkpoint(checkpoint, "cpu")
+    brain = b.Brain(b.save_size(checkpoint)).to(device)
+    brain.load_state_dict(data["brain"])
+    n = len(calls["step"])
+    test = {k: v[n - n // 5:] for k, v in calls.items()}
+    if not brain.voice_scale.any():
+        brain.voice_scale.copy_(calls["advantage"].std(0).clamp_min(1e-3))
+    scale = brain.voice_scale
+    before = skill(brain, test, device)
+
+    def practise(rows_in, steps):
+        opt = torch.optim.Adam(brain.voices.parameters(), lr, eps=1e-5)
+        for step in range(steps):
+            rows = torch.randint(rows_in, (min(BATCH, rows_in),))
+            x = {k: v[rows].to(device, non_blocking=True) for k, v in calls.items()}
+            quarter, flip = int(torch.randint(4, ())), bool(torch.randint(2, ()))
+            x["land"], x["body"], x["step"] = turn(x["land"], x["body"], x["step"], quarter, flip)
+            x["habit"] = x["habit"][:, :, came_from(quarter, flip, device)]
+            guess, worth = _guess(brain, x)
+            surprise = (x["advantage"] / scale - guess).clamp(-20, 20)
+            loss = (F.smooth_l1_loss(surprise, torch.zeros_like(surprise)) + CALM * (guess / TEMPER).square().mean()
+                    + 0.5 * F.smooth_l1_loss(worth, ((x["worth"] + x["advantage"]) / scale).clamp(-50, 50)))
+            opt.param_groups[0]["lr"] = lr * (1 - 0.9 * step / steps)
+            opt.zero_grad(set_to_none=True)
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(brain.voices.parameters(), 0.5)
+            opt.step()
+
+    practise(n - n // 5, updates)
+    after = skill(brain, test, device)
+    practise(n, updates // 4)  # now with the test calls as well
+    data.update(version=b.SAVE_VERSION, voice=True, brain={k: v.cpu() for k, v in brain.state_dict().items()})
+    data.pop("worlds", None)
+    partial = Path(out).with_suffix(".partial")
+    torch.save(data, partial)
+    partial.replace(out)
+    result = {"calls": n, "scale": scale.tolist(), "skill_before": before.tolist(), "skill": after.tolist(), "seconds": time.time() - start}
+    print(f"  voices learned from {n:,} calls in {result['seconds']:.0f}s. Skill on calls they never saw: "
+          + ", ".join(f"{name} {x:+.1f}" for name, x in zip(b.REWARDS, after)), flush=True)
+    return result
 
 
-if __name__ == "__main__":
-    main()
+def give_voice(checkpoint, out):
+    """Copy a brain and let its Cerebrates speak. Without lessons they only try things out."""
+    data = b.read_checkpoint(checkpoint, "cpu")
+    data.update(version=b.SAVE_VERSION, voice=True)
+    data.pop("worlds", None)
+    torch.save(data, out)

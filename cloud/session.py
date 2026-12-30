@@ -18,7 +18,7 @@ import numpy as np
 import torch
 
 import evaluate as ev
-from overmind import brain, offline, parallel
+from overmind import brain, choir, offline, parallel
 
 FIRST_SEED = 30000  # recordings must never share islands with an evaluation
 
@@ -63,7 +63,7 @@ def choose_workers(args) -> int:
     return workers
 
 
-def record(args, workers) -> list[Path]:
+def record(args, workers) -> tuple[list[Path], Path]:
     """--mix shares the islands between 64x64, 96x96 and 128x128. Every fourth shard has Frontier Raids."""
     jobs, seed = [], args.first_seed
     for map_size, share, size in zip((64, 96, 128), args.mix, (32, 16, 16)):
@@ -74,11 +74,28 @@ def record(args, workers) -> list[Path]:
                              # 64x64 rarely has a second place where a Cerebrate could live
                              place_explore=0.0 if map_size == 64 else 0.25))
             seed += size
-    metas = parallel.record_shards(jobs, workers=workers)
+    # With --voice the Cerebrates speak, and learn from all their calls so far after every round of games. So the
+    # recording is their school as well, and the Overmind sees what they do once they know how to follow its wishes.
+    brain_path, rounds = args.checkpoint, args.voice or 1
+    if args.voice:
+        brain_path = args.out / "voice_0.pt"
+        if not brain_path.exists():
+            choir.give_voice(args.checkpoint, brain_path)
+    metas, done = [], []
+    for i in range(rounds):
+        now = [dict(job, teacher_path=brain_path) for job in jobs[i::rounds]]
+        metas += parallel.record_shards(now, workers=workers)
+        done += now
+        if args.voice:
+            taught = args.out / f"voice_{i + 1}.pt"
+            if not taught.exists():
+                lesson = choir.learn([job["out_path"].with_suffix(".calls") for job in done], brain_path, taught)
+                (args.out / f"voice_{i + 1}.json").write_text(json.dumps(lesson))
+            brain_path = taught
     (args.out / "recording.json").write_text(json.dumps(metas))
     print(f"  {len(jobs)} shards, {seed - args.first_seed} islands, mean acquired {np.mean([m['mean_ep_acquired'] for m in metas]):.0f}",
           flush=True)
-    return [job["out_path"] for job in jobs]
+    return [job["out_path"] for job in jobs], brain_path
 
 
 def distill(args, size) -> Path:
@@ -93,7 +110,7 @@ def distill(args, size) -> Path:
     return out
 
 
-def train(args, size, shards) -> Path:
+def train(args, size, shards, recorder) -> Path:
     out = args.out / f"{size}.pt"
     if out.exists():
         return out
@@ -107,11 +124,11 @@ def train(args, size, shards) -> Path:
         brain.SIZE_SPECS["xxl"] = (*brain.SIZE_SPECS["xxl"][:-1], False)
     # XL continues from the recorder's brain. XXL starts with a fresh Overmind and no teacher, so that it can find
     # its own strategies. It only takes over the drone and Cerebrate nets, which this training doesn't touch.
-    start = dict(donor_ckpt=None, resume_from=args.checkpoint) if size == "xl" else dict(donor_ckpt=args.checkpoint)
+    start = dict(donor_ckpt=None, resume_from=recorder) if size == "xl" else dict(donor_ckpt=recorder)
     if size == "large" and args.distill:
         start = dict(donor_ckpt=None, resume_from=distill(args, size))
     elif size == brain.save_size(args.checkpoint):
-        start = dict(donor_ckpt=None, resume_from=args.checkpoint)
+        start = dict(donor_ckpt=None, resume_from=recorder)
     offline.train_xxl_awr(
         shards, out_path=out, size=size, **start,
         phase1_steps=warm, phase2_steps=steps - warm, grad_accum=accum, batch_size=batch, chunk_len=chunk, lr=args.lr,
@@ -142,6 +159,10 @@ def compare(args, workers, brains):
                 names.append(f"{name} 64 {'kits' if kits else 'no kits'}")
                 jobs.append(dict(path=checkpoint, islands=islands[:args.eval_islands], map_size=64, ticks=args.eval_ticks,
                                  use_starter_kits=True, kit_scale=kits))
+            if args.voice and name != "gen1":
+                names.append(f"{name} 64 silent")
+                jobs.append(dict(path=checkpoint, islands=islands[:args.eval_islands], map_size=64, ticks=args.eval_ticks,
+                                 use_starter_kits=True, voice=False))
             for map_size in (size for size, share in zip((96, 128), args.mix[1:]) if share):
                 names.append(f"{name} {map_size} kits")
                 jobs.append(dict(path=checkpoint, islands=islands[:args.eval_islands // 2], map_size=map_size,
@@ -160,7 +181,7 @@ def compare(args, workers, brains):
     for name, a in acquired.items():
         print(f"  {name:18s} mean {a.mean():6.0f} +- {1.96 * a.std(ddof=1) / len(a) ** 0.5:4.0f}  median {np.median(a):6.0f}  n={len(a)}")
     pairs = [(f"{x} {m} kits", f"{y} {m} kits") for m in (64, 96, 128) for x, y in (("large", "gen1"), ("xl", "gen1"), ("xxl", "gen1"), ("xxl", "xl"))]
-    pairs += [(f"{x} 64 kits", f"{x} 64 no kits") for x in brains]
+    pairs += [(f"{x} 64 kits", f"{x} 64 {y}") for x in brains for y in ("no kits", "silent")]
     for x, y in pairs:
         if x in acquired and y in acquired:
             d = acquired[x] - acquired[y]
@@ -175,6 +196,7 @@ def main():
     p.add_argument("--islands", type=int, default=2560)
     p.add_argument("--mix", type=float, nargs=3, default=(0.6, 0.2, 0.2), help="shares of 64x64, 96x96 and 128x128 islands")
     p.add_argument("--pool", nargs="*", default=[], help="older recordings to train on as well, such as saves/v25_l_gen1/shards/g2_64_*.pt")
+    p.add_argument("--voice", type=int, default=0, metavar="ROUNDS", help="let Cerebrates speak, and learn after each of this many rounds of recording")
     p.add_argument("--thoughts", type=int, default=2500)
     p.add_argument("--epochs", type=float, default=2.5)
     p.add_argument("--batch-size", type=int, default=4)
@@ -205,11 +227,12 @@ def main():
         status("choosing the number of workers")
         workers = choose_workers(args)
         status(f"recording with {workers} workers")
-        shards = record(args, workers) + sorted(p for pattern in args.pool for p in Path().glob(pattern))
+        shards, recorder = record(args, workers)
+        shards += sorted(p for pattern in args.pool for p in Path().glob(pattern))
         brains = {"gen1": args.checkpoint}  # gen1 is the recorder in every comparison
         for size in args.sizes:
             status(f"training {size}")
-            brains[size] = train(args, size, shards)
+            brains[size] = train(args, size, shards, recorder)
         status("evaluating")
         torch.cuda.empty_cache()
         compare(args, workers, brains)

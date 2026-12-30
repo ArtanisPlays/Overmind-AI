@@ -43,7 +43,7 @@ def test_calls_reach_only_the_drones_of_that_cerebrate(hive):
     assert went[0] > 280 and (went[1:] < 200).all()
 
 
-def test_calls_last_a_while_and_end_with_the_cerebrate(hive):
+def test_calls_follow_every_thought_and_end_with_the_cerebrate(hive):
     s = hive.world
     settle(s)
     always(hive, 0, 0)
@@ -54,9 +54,6 @@ def test_calls_last_a_while_and_end_with_the_cerebrate(hive):
     first = hive.node_goal.copy()
     assert (first[0, 1] != -1).all()
     always(hive, 5, 5)
-    for _ in range(b.VOICE_EVERY - 1):
-        hive._speak(1)
-        assert np.array_equal(hive.node_goal, first)
     hive._speak(1)
     assert not np.array_equal(hive.node_goal, first)
     s.n_alive[1] = False
@@ -64,14 +61,18 @@ def test_calls_last_a_while_and_end_with_the_cerebrate(hive):
     assert (hive.node_goal == -1).all()
 
 
-def test_newborn_voices_are_half_silent_and_never_call_into_water():
-    voice = b.CerebrateVoice()
+def test_newborn_voices_are_mostly_silent_and_call_nobody_who_is_not_there():
+    voice, n_r = b.CerebrateVoice(), len(b.REWARDS)
     land = torch.rand(3, len(b.MIND_CHANNELS), FULL, FULL) * 0.5
     land[:, 0] = 0
-    logp, worth = voice(land, torch.randn(3, b.MIND_SCALARS + b.KIT_DIM))
-    assert torch.allclose(logp[..., b.VOICE_QUIET].exp(), torch.full((3, 2), 0.5), atol=1e-4) and not worth.any()
+    body = torch.zeros(3, b.MIND_SCALARS + b.KIT_DIM)
+    body[:, 7], body[1, 8] = 0.3, 0.6  # 6 drones each, all of them fighters for the second
+    effect, worth = voice(land, body)
+    logp = b.call_logp(land, body, effect, torch.ones(3, n_r))
+    quiet = logp[..., b.VOICE_QUIET].exp()
+    assert torch.allclose(quiet, torch.tensor([[0.731, 1], [1, 0.731], [0.731, 1]]), atol=1e-3) and not worth.any()
     land[:, 0, 3] = 1
-    logp, _ = voice(land, torch.randn(3, b.MIND_SCALARS + b.KIT_DIM))
+    logp = b.call_logp(land, body, effect, torch.ones(3, n_r))
     assert (logp[:, :, 3 * FULL:4 * FULL] < -1e8).all() and torch.allclose(logp.exp().sum(2), torch.ones(3, 2))
 
 
@@ -90,25 +91,76 @@ def test_turning_a_situation_turns_its_calls_alike():
                 assert land2[i, c].flatten()[call2[i, c]] == 1
 
 
-def test_choir_grades_only_with_food_and_a_death_ends_the_income(tmp_path, hive):
-    path = tmp_path / "brain.pt"
-    hive.save_brain(path)
-    nest = choir.Choir(path, [1, 2], 64, "cpu")
-    try:
-        nest.tick()
-        for s in nest.worlds:
+def test_six_rewards_measure_what_happened(hive):
+    s = hive.world
+    y, x = settle(s)
+    s.u_alive[:] = False
+    for u, (owner, kind) in enumerate(((1, w.WORKER), (1, w.WORKER), (0, w.WORKER), (1, w.FIGHTER))):
+        s.u_alive[u], s.u_owner[u], s.u_kind[u], s.u_y[u], s.u_x[u] = True, owner, kind, y + 3, x + u
+        s.u_traits[u], s.u_age[u], s.u_max_age[u], s.u_hp[u], s.u_cargo[u] = 0.5, 10, 1000, 2.0, 0.0
+    hive.caches[0].u_max_hp[:] = 4.0
+    s.u_cargo[1] = 0.6
+    s.c_kind[2], s.c_hp[2] = w.SOLDIER, 5.0
+    hive.caches[0].at_nest[y + 3, x + 1] = True
+    log = choir.CallLog(hive)
+    before = log.before()
+    s.u_cargo[0], s.u_cargo[1] = 0.3, 0.0  # one picks up food, one delivers
+    s.u_hp[2] = 1.0  # a drone of the Core is hurt nearby
+    s.u_alive[3] = False  # the fighter dies
+    s.n_hp[1] -= 9.0  # half of the Cerebrate's health
+    s.c_hp[2] = 3.5
+    s.events[0, 0], s.events[1] = 1, 0
+    s.events[1, :3] = w.HIT, 1, -3
+    log.after(before)
+    cost = [w.trait_egg_cost(kind, 0.5, 0.5, 0.5, 0.5) for kind in (w.WORKER, w.FIGHTER)]
+    assert np.allclose(log.rewards[0, 1], [0.3, 0.6, -0.5 * cost[1], -0.5 * w.OUTPOST_TOTAL_COST, 1.5, -0.25 * cost[0]], atol=1e-6)
+    assert not log.rewards[0, 2:].any()
+
+
+def test_the_dead_have_nothing_ahead(hive):
+    log = choir.CallLog(hive)
+    hive.brain.voice_scale[:] = 1
+    saw = {k: torch.zeros(1) for k in ("land", "body", "brood", "step", "habit", "wishes")}
+    row = dict(who=[(0, 1, 7)], kept=np.array([0]), worth=np.full((1, 6), 2.0, np.float32), saw=saw)
+    done = {**row, "reward": np.ones((1, 6), np.float32)}
+    nobody = {"who": [], "reward": np.zeros((0, 6), np.float32)}
+    log.rows = [done, nobody]
+    assert np.allclose(log.finish()["advantage"], 1 - 2)
+    log.rows = [done, row]  # still alive when the game ends
+    assert np.allclose(log.finish()["advantage"], 1 + choir.GAMMA * 2 - 2)
+
+
+def test_recorded_calls_teach_and_the_overmind_learns_its_wishes(tmp_path, hive):
+    first, taught, out = tmp_path / "voice_0.pt", tmp_path / "voice_1.pt", tmp_path / "out.pt"
+    hive.save_brain(tmp_path / "plain.pt")
+    choir.give_voice(tmp_path / "plain.pt", first)
+    real = off._RecordingHive.__init__
+
+    def with_cerebrates(self, *args, **kwargs):
+        real(self, *args, **kwargs)
+        for s in self.worlds:
             settle(s)
-        lived = nest.live(3 * b.VOICE_EVERY)
-        assert lived["step"].shape[1] == 2 and len({len(v) for v in lived.values()}) == 1
-        assert np.isfinite(lived["advantage"]).all() and (lived["reward"] >= 0).all()
+    try:
+        off._RecordingHive.__init__ = with_cerebrates
+        options = dict(seeds=[1, 2], thoughts=24, map_size=64, device="cpu", log_every=0, use_starter_kits=True)
+        off.record_shard(first, tmp_path / "a.pt", **options)
+        choir.learn([tmp_path / "a.calls"], first, taught, updates=3, device="cpu")
+        off.record_shard(taught, tmp_path / "b.pt", **options)
     finally:
-        nest.pool.shutdown()
-    blank = {k: np.zeros(1) for k in ("land", "body", "brood", "step", "habit")}
-    step = dict(**blank, keys=[(0, 1, 7, 0)], worth=np.array([2.0]), reward=np.array([1.0]), died=np.array([False]))
-    lives = choir.Choir._grade([step, step])
-    dies = choir.Choir._grade([{**step, "died": np.array([True])}])
-    assert len(lives["advantage"]) == 1  # the last call has no outcome yet
-    assert lives["advantage"][0] == pytest.approx(1 + 0.99 * 2 - 2) and dies["advantage"][0] == pytest.approx(1 - 2)
+        off._RecordingHive.__init__ = real
+    a, c = (off.load_shard(tmp_path / f"{x}.pt") for x in "ab")
+    assert a["kit_wish"].isnan().all()  # nobody could act on them yet
+    cerebrate = c["kit_node"] > 0
+    assert cerebrate.any() and c["kit_wish"][cerebrate].isfinite().all() and c["kit_wish"][~cerebrate].isnan().all()
+    batch = off.ReplayArchive([tmp_path / "b.pt"], chunk_len=8).sample_batch(2, np.random.default_rng(0), torch.device("cpu"), cold_start_prob=1.0)
+    om = b.Overmind("standard")
+    loss, metrics = off.awr_loss(om, batch, use_awr=False)
+    loss.backward()
+    assert metrics["wish"] > 0 and om.wish_head[-1].weight.grad.abs().sum() > 0
+    off.train_xxl_awr([tmp_path / "a.pt", tmp_path / "b.pt"], None, out, size="standard", resume_from=taught, phase1_steps=1, phase2_steps=1,
+                      grad_accum=1, batch_size=2, chunk_len=8, device="cpu", final_calibration=False)
+    trained, teacher = b.read_checkpoint(out, "cpu"), b.read_checkpoint(taught, "cpu")
+    assert trained["voice"] is True and torch.equal(trained["brain"]["voice_scale"], teacher["brain"]["voice_scale"])
 
 
 def test_voice_is_saved_and_older_brains_stay_silent(tmp_path, hive):
@@ -119,7 +171,7 @@ def test_voice_is_saved_and_older_brains_stay_silent(tmp_path, hive):
     data = torch.load(path, weights_only=True)
     data["version"] = 25
     del data["voice"]
-    data["brain"] = {k: v for k, v in data["brain"].items() if not k.startswith("voices.")}
+    data["brain"] = {k: v for k, v in data["brain"].items() if not k.startswith(("voices.", "voice_scale", "overmind.wish_"))}
     torch.save(data, path)
     hive.load(path, weights_only=True)
     assert hive.voice is False
@@ -145,16 +197,14 @@ def test_recordings_are_packed_without_loss(tmp_path):
     assert torch.equal(off.load_shard(older)["half"], data["half"])
 
 
-def test_a_voice_finds_out_which_calls_pay_off(tmp_path, hive):
-    """Food comes in only when workers are called to the grass. Nothing else tells the voice so."""
+def test_a_voice_finds_out_which_calls_serve_which_wish(tmp_path):
+    """Workers sent to the grass bring food but get hurt there. Nothing else tells the voice so."""
     torch.manual_seed(0)
-    np.random.seed(0)
-    school = choir.ChoirSchool.__new__(choir.ChoirSchool)
-    school.brain, school.memory, school.device = b.Brain("standard"), [], torch.device("cpu")
-    school.students = school.brain.voices
-    school.opt = torch.optim.Adam(school.students.parameters(), 1e-3)
+    brain = b.Brain("standard")
+    path = tmp_path / "brain.pt"
+    torch.save({"version": b.SAVE_VERSION, "drone_policy": "kit", "crawl": False, "voice": True, "brain": brain.state_dict(), "rounds": 0}, path)
 
-    def life(n=1500):
+    def life(brain, n=6000, wish=None):
         land = torch.zeros(n, len(b.MIND_CHANNELS), FULL, FULL)
         grass = torch.randint(b.VOICE_QUIET - 1, (n,))
         rows, y, x = torch.arange(n), grass // FULL, grass % FULL
@@ -162,20 +212,23 @@ def test_a_voice_finds_out_which_calls_pay_off(tmp_path, hive):
             for dx in range(-2, 3):
                 land[rows, 1, (y + dy).clamp(0, FULL - 1), (x + dx).clamp(0, FULL - 1)] = 0.7
         body, brood = torch.zeros(n, b.MIND_SCALARS + b.KIT_DIM), torch.zeros(n, dtype=torch.long)
+        body[:, 7] = 0.3
         with torch.no_grad():
-            logp, worth = school.brain.think_of_calls(land, body, brood)
+            effect, worth = brain.think_of_calls(land, body, brood)
+            wishes = torch.rand(n, 6) * 2 - 1 if wish is None else torch.tensor([wish] * n)
+            logp = b.call_logp(land, body, effect, wishes)
         call = b.Hive._sample(logp)
         there = torch.cat((land[:, 1].flatten(1), torch.zeros(n, 1)), 1).gather(1, call[:, :1])[:, 0] > 0
-        food = 8.0 * there + 5 * torch.randn(n)
-        lived = dict(land=land.half(), body=body, brood=brood, step=call, habit=logp.exp().half(), worth=worth * choir.NOISE)
-        return {**{k: v.numpy() for k, v in lived.items()}, "advantage": (food - food.mean()).numpy()}, float(there.float().mean())
+        told = torch.randn(n, 6) + torch.stack((1.6 * there, *[torch.zeros(n)] * 1, -1.6 * there, *[torch.zeros(n)] * 3), 1)
+        return dict(count=n, land=land.half(), body=body, brood=brood, step=call, habit=logp.exp().half(), wishes=wishes,
+                    worth=worth * brain.voice_scale, advantage=told - told.mean(0), reward=told), float(there.float().mean())
 
-    old, choir.UPDATES, batch, choir.BATCH = choir.UPDATES, 40, choir.BATCH, 512
-    try:
-        _, before = life()
-        for _ in range(6):
-            school.practise(life()[0])
-        lived, after = life()
-        assert school.skill(lived)[0] > 4 and after > 3 * before
-    finally:
-        choir.UPDATES, choir.BATCH = old, batch
+    calls, before = life(brain)
+    for i in range(3):
+        off.save_shard(tmp_path / f"{i}.calls", calls)
+        lesson = choir.learn([tmp_path / f"{j}.calls" for j in range(i + 1)], path, path, updates=150, lr=2e-3, device="cpu")
+        brain.load_state_dict(b.read_checkpoint(path, "cpu")["brain"])
+        calls, _ = life(brain)
+    assert lesson["skill"][0] > 4 and lesson["skill"][2] > 4 and max(abs(x) for x in (*lesson["skill"][1:2], *lesson["skill"][3:])) < 4
+    greedy, careful = (life(brain, wish=wish)[1] for wish in ([1.0, 0, 0, 0, 0, 0], [0, 0, 1.0, 0, 0, 0]))
+    assert greedy > 2 * before and careful < 0.7 * before

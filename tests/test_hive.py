@@ -701,7 +701,7 @@ def test_outposts_extend_the_hive_and_wither_unpaid():
     assert options[w.FIGHTER][home]  # hunters are welcome from the start
     ry, rx = map(int, np.argwhere(options[w.OUTPOST])[0])
     assert w.lay(s, w.OUTPOST, ry, rx, 8, seen, 3) == 1
-    for _ in range(310):
+    for _ in range(int(w.EGG_TICKS[w.OUTPOST]) + 10):
         w._brood_lives(s, np.zeros(w.MAX_UNITS, np.bool_))
     assert s.n_alive.sum() == 2
     ny, nx = int(s.n_y[1]), int(s.n_x[1])
@@ -1936,7 +1936,7 @@ def test_rooted_cerebrate_creep_harvests_grass_and_pauses_while_moving():
     s.n_pull[1] = (0.0, 0.0)
 
     assert w.CREEP_RADIUS == w.CEREBRATE_RADIUS == 32
-    assert b.OUTPOST_TOTAL_COST == pytest.approx(7.0)
+    assert b.OUTPOST_TOTAL_COST == pytest.approx(11.5)
 
     # Rooted: should harvest grass uniformly across center AND outer south rim, respecting CREEP_CAP.
     center_before = float(s.food[114:127, 114:127].sum())

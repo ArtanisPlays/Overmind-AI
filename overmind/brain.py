@@ -42,8 +42,8 @@ from . import world as w
 
 torch.set_float32_matmul_precision("high")  # plenty for this, and noticeably faster
 
-SAVE_VERSION = 26  # 26: Cerebrates have a voice of their own that calls their drones to places. 25: the Overmind sends Cerebrates places and their own minds crawl there. 24: Compact 34-float equivariant Brood Starter-Kits (13 Worker + 11 Fighter + 10 Cerebrate field, zero dead dims).
-LOADABLE_VERSIONS = (13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, SAVE_VERSION)
+SAVE_VERSION = 27  # 27: the Overmind sets what its Cerebrates are rewarded for. 26: Cerebrates have a voice of their own that calls their drones to places. 25: the Overmind sends Cerebrates places and their own minds crawl there. 24: Compact 34-float equivariant Brood Starter-Kits (13 Worker + 11 Fighter + 10 Cerebrate field, zero dead dims).
+LOADABLE_VERSIONS = (13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, SAVE_VERSION)
 # 7: 4 identical strains. 8: fixed 4 morphs. 9: continuous egg traits + micro.
 # 10: swarm awareness + human colonies + GRU guardrail. 11: topographic elevation + day/night rhythms.
 # 12: Darwinian human camp lineages + archipelago gene pool. 13: 256x256 continent + Cerebrate tactical sub-brains.
@@ -141,11 +141,20 @@ MIND_CHANNELS = (0, 1, 2, 3, 5, 6, w.NEST_CHANNEL, w.FIGHTER_CHANNEL, w.CASUALTY
 MIND_SCALARS = 9  # order (dy, dx, distance, any), hp, age, inflow, own drones, own fighters
 MIND_STEPS = ((0, 0), (-1, 0), (-1, 1), (0, 1), (1, 1), (1, 0), (1, -1), (0, -1), (-1, -1))  # stay, then clockwise
 # Voice: a Cerebrate can call its workers to one spot and its fighters to another. Drones feel it as a direct pull.
-VOICE_EVERY = 4  # thoughts between two calls
+VOICE_EVERY = 1  # thoughts between two calls
 VOICE_VIEW = 13  # fine cells (52 tiles) across, each a place it can call to
 VOICE_QUIET = VOICE_VIEW ** 2  # the choice after all places: say nothing
-VOICE_WIDTH = 16
+VOICE_WIDTH = 24
 CASTES = 2  # workers, fighters
+# What a Cerebrate can be rewarded for. The Overmind says how much each is worth to it, from -1 to 1.
+# Losses count negative, in the biomass it takes to replace what was hurt. Creep isn't in here: no call changes it.
+REWARDS = ("harvest",  # food its drones pick up
+           "delivery",  # food its drones bring to any nest
+           "vitality",  # health its drones lose
+           "integrity",  # health the Cerebrate loses
+           "pressure",  # damage its drones deal
+           "solidarity")  # health that others of the hive lose nearby
+WISH_NOISE = 0.8  # how much recordings vary what the Overmind wants, before tanh
 VOICE_HIDDEN = 32
 VOICE_PULL = 3.0  # as strong as the strongest instinct in a kit
 VOICE_NEAR = 2.0  # tiles from the spot at which a drone has arrived
@@ -515,6 +524,9 @@ class Overmind(nn.Module):
             nn.Linear(KIT_HIDDEN, KIT_DIM),
         )
         self.kit_logstd = nn.Parameter(torch.full((KIT_DIM,), KIT_LOGSTD_INIT))
+        self.wish_head = nn.Sequential(nn.Linear(kit_in_dim - KIT_DIM, KIT_HIDDEN), nn.SiLU(), nn.Linear(KIT_HIDDEN, len(REWARDS)))
+        nn.init.zeros_(self.wish_head[-1].weight)
+        nn.init.zeros_(self.wish_head[-1].bias)
         self.place_query = nn.Sequential(nn.Linear(kit_in_dim - KIT_DIM, KIT_HIDDEN), nn.SiLU(), nn.Linear(KIT_HIDDEN, PLACE_WIDTH))
         self.place_key = nn.Linear(width, PLACE_WIDTH)
         self.place_stay = nn.Parameter(torch.tensor(PLACE_STAY))
@@ -601,6 +613,10 @@ class Overmind(nn.Module):
         mu = self.kit_head(x)
         std = self.kit_logstd.clamp(*KIT_LOGSTD_RANGE).exp()
         return mu, std
+
+    def wishes(self, whole, region_tok, node_feat, grade_mem):
+        """How much each reward should be worth to a Cerebrate, before tanh. Nothing at birth."""
+        return self.wish_head(torch.cat((whole, region_tok, node_feat, grade_mem), -1))
 
     def place_logp(self, whole, regions, node_feat, grade_mem, here, passable):
         """Where to send each Cerebrate: log-probabilities over all regions. Its own region means stay.
@@ -849,7 +865,11 @@ class CerebrateMind(nn.Module):
 
 
 class CerebrateVoice(nn.Module):
-    """One brood's own voice: from the land around, its order and its kit, it picks where its workers and fighters should go."""
+    """One brood's own voice: it calls its workers and fighters to places.
+
+    From the land around, its order and its kit it guesses what each call does for each reward. How much it wants
+    those rewards is up to the Overmind, so the same knowledge can make a farmer or a guard.
+    """
 
     def __init__(self):
         super().__init__()
@@ -857,24 +877,34 @@ class CerebrateVoice(nn.Module):
         self.conv2 = nn.Conv2d(VOICE_WIDTH, VOICE_WIDTH, 3, padding=1)
         self.body = nn.Linear(MIND_SCALARS + KIT_DIM, VOICE_HIDDEN)
         self.mix = nn.Linear(VOICE_HIDDEN, VOICE_WIDTH)
-        self.spot = nn.Conv2d(VOICE_WIDTH, CASTES, 1)
-        self.quiet = nn.Linear(VOICE_WIDTH + VOICE_HIDDEN, CASTES)
-        self.worth = nn.Linear(VOICE_WIDTH + VOICE_HIDDEN, 1)
+        self.spot = nn.Conv2d(VOICE_WIDTH, CASTES * len(REWARDS), 1)
+        self.quiet = nn.Linear(VOICE_WIDTH + VOICE_HIDDEN, CASTES * len(REWARDS))
+        self.worth = nn.Linear(VOICE_WIDTH + VOICE_HIDDEN, len(REWARDS))
         for layer in (self.spot, self.quiet, self.worth):
             nn.init.zeros_(layer.weight)
             nn.init.zeros_(layer.bias)
-        nn.init.constant_(self.quiet.bias, math.log(VOICE_QUIET))  # a newborn is silent half of the time
         axis = (torch.arange(VOICE_VIEW) - VOICE_VIEW // 2) / (VOICE_VIEW // 2)
         self.register_buffer("far", torch.hypot(axis[:, None], axis[None, :])[None, None], persistent=False)
 
     def forward(self, land, body):
-        """Log-probabilities (N, 2, places + quiet) and the food it expects to come in (N)."""
+        """What each call does for each reward (N, rewards, castes, places + quiet), and what it expects of each (N, rewards)."""
         h = F.silu(self.conv1(torch.cat((land, self.far.expand(len(land), -1, -1, -1)), 1)))
         inner = F.silu(self.body(body))
         h = F.silu(self.conv2(h) + self.mix(inner)[:, :, None, None])
         whole = torch.cat((h.mean((2, 3)), inner), 1)
-        spots = self.spot(h).flatten(2).masked_fill(land[:, :1].flatten(2) > 0.9, -1e9)  # never into water or walls
-        return torch.cat((spots, self.quiet(whole)[:, :, None]), 2).log_softmax(-1), self.worth(whole)[:, 0]
+        effect = torch.cat((self.spot(h).flatten(2), self.quiet(whole)[:, :, None]), 2)
+        return effect.unflatten(1, (len(REWARDS), CASTES)), self.worth(whole)
+
+
+def call_logp(land, body, effect, wishes):
+    """Log-probabilities (N, castes, places + quiet) of the calls of a Cerebrate with these wishes (N, rewards)."""
+    fighters = body[:, 8] * 10
+    present = torch.stack((body[:, 7] * 20 - fighters, fighters), 1) > 0.5  # nobody calls drones it doesn't have
+    spots = land.new_zeros((len(land), VOICE_QUIET)).masked_fill(land[:, 0].flatten(1) > 0.9, -1e9)  # never into water or walls
+    habit = F.pad(spots, (0, 1), value=math.log(VOICE_QUIET) + 1)  # without wishes, silent about three quarters of the time
+    logits = habit[:, None] + (effect * wishes[:, :, None, None]).sum(1)
+    empty = (~present)[:, :, None] & (torch.arange(VOICE_QUIET + 1, device=land.device) < VOICE_QUIET)
+    return logits.masked_fill(empty, -1e9).log_softmax(-1)
 
 
 def passable_regions(near):
@@ -902,6 +932,7 @@ class Brain(nn.Module):
         self.cerebrate = Cerebrate()
         self.minds = nn.ModuleList([CerebrateMind() for _ in range(w.CEREBRATE_BROODS)])
         self.voices = nn.ModuleList([CerebrateVoice() for _ in range(w.CEREBRATE_BROODS)])
+        self.register_buffer("voice_scale", torch.zeros(len(REWARDS)))  # typical luck per reward. Zero: never taught
         self.cold_start_minds()
         self.cold_start_drones()
 
@@ -950,16 +981,16 @@ class Brain(nn.Module):
         return logp, worth
 
     def think_of_calls(self, land, body, brood):
-        """Call log-probabilities and worth for Cerebrates of mixed broods (0-based)."""
-        logp = torch.zeros((len(brood), CASTES, VOICE_QUIET + 1), device=land.device)
-        worth = torch.zeros(len(brood), device=land.device)
+        """What calls do for each reward, and what each reward should bring, for Cerebrates of mixed broods (0-based)."""
+        effect = torch.zeros((len(brood), len(REWARDS), CASTES, VOICE_QUIET + 1), device=land.device)
+        worth = torch.zeros((len(brood), len(REWARDS)), device=land.device)
         for b_idx, voice in enumerate(self.voices):
             rows = (brood == b_idx).nonzero()[:, 0]
             if len(rows):
-                own_logp, own_worth = voice(land[rows], body[rows])
-                logp = logp.index_copy(0, rows, own_logp.float())
+                own_effect, own_worth = voice(land[rows], body[rows])
+                effect = effect.index_copy(0, rows, own_effect.float())
                 worth = worth.index_copy(0, rows, own_worth.float())
-        return logp, worth
+        return effect, worth
 
     def cold_start_cerebrates(self):
         """Re-initialize all 3 Brood Cerebrate nets with strictly silent zero-init heads."""
@@ -1891,6 +1922,8 @@ class Hive:
         self.node_has_rally = np.zeros((count, w.MAX_NODES), dtype=np.bool_)
         self._last_kit_events = []
         self.node_goal = np.full((count, w.MAX_NODES, CASTES, 2), -1.0, dtype=np.float32)  # called spot (y, x) per caste
+        self.node_wishes = np.zeros((count, w.MAX_NODES, len(REWARDS)), dtype=np.float32)  # what each reward is worth to it
+        self.node_wishes_raw = np.zeros_like(self.node_wishes)
         self.node_dest = np.full((count, w.MAX_NODES), -1, dtype=np.int64)  # ordered region, -1 = none
         self.node_places = np.zeros((count, w.MAX_NODES, self.n_regions ** 2), dtype=np.bool_)  # what it could choose from
 
@@ -2119,6 +2152,7 @@ class Hive:
             self.node_last_review[wi, ni] = tick
             self._last_kit_events.append((wi, ni, reg_idx, nf, gm_copy, prev_k, kit_raw_np[idx].copy()))
         self._order_places(pending, whole, thought_tok)
+        self._set_wishes(pending, w_tok, r_tok, nf_t, gm_t)
 
     @torch.no_grad()
     def _compute_kit_cereb_fields(self, n: int, fine_obs: torch.Tensor):
@@ -2647,7 +2681,9 @@ class Hive:
             return
         nodes, land, body, brood = inputs
         with torch.no_grad():
-            logp, worth = self.brain.think_of_calls(land, body, brood)
+            effect, worth = self.brain.think_of_calls(land, body, brood)
+            wishes = torch.from_numpy(np.stack([self.node_wishes[k, i] for k, i in nodes])).to(self.device)
+            logp = call_logp(land, body, effect, wishes)
         for (k, i), calls in zip(nodes, self._choose_calls(logp, worth, inputs).tolist()):
             s = self.worlds[k]
             for caste, call in enumerate(calls):
@@ -2655,6 +2691,16 @@ class Hive:
                     cy = int(s.n_y[i]) // CEREBRATE_CELL + call // VOICE_VIEW - VOICE_VIEW // 2
                     cx = int(s.n_x[i]) // CEREBRATE_CELL + call % VOICE_VIEW - VOICE_VIEW // 2
                     self.node_goal[k, i, caste] = (cy + 0.5) * CEREBRATE_CELL - 0.5, (cx + 0.5) * CEREBRATE_CELL - 0.5
+
+    def _set_wishes(self, pending, whole, region_tok, node_feat, grade_mem):
+        """With each new kit, tell the Cerebrate what it is rewarded for."""
+        raw = self.brain.overmind.wishes(whole, region_tok, node_feat, grade_mem).float()
+        if self.sample_kits:
+            raw = raw + WISH_NOISE * torch.randn_like(raw)
+        raw = raw.cpu().numpy()
+        for (wi, ni, *_), wish in zip(pending, raw):
+            self.node_wishes_raw[wi, ni] = wish if ni > 0 else 0.0
+            self.node_wishes[wi, ni] = np.tanh(self.node_wishes_raw[wi, ni])
 
     def _roomy_regions(self, wi, ni):
         """Regions whose middle is far enough from every other nest for a Cerebrate to settle there."""
@@ -4314,7 +4360,11 @@ def read_checkpoint(path, device):
         b.update({k: v for k, v in fresh.items() if k.startswith(("overmind.place_", "minds."))})
     # v26 migration: Cerebrates that never spoke get newborn voices and stay silent.
     data.setdefault("voice", False)
-    if "voices.0.conv1.weight" not in b:
+    if "overmind.wish_head.0.weight" not in b:
+        fresh = Brain(_brain_size(b)).to(device=dev, dtype=dtype).state_dict()
+        b.update({k: v for k, v in fresh.items() if k.startswith(("overmind.wish_head.", "voice_scale"))})
+    if "voices.0.spot.weight" not in b or b["voices.0.spot.weight"].shape != (CASTES * len(REWARDS), VOICE_WIDTH, 1, 1):
+        data["voice"] = False
         b.update({f"voices.{i}.{k}": v.to(device=dev, dtype=dtype) for i in range(w.CEREBRATE_BROODS)
                   for k, v in CerebrateVoice().state_dict().items()})
     return data

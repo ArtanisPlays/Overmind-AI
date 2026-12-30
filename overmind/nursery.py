@@ -273,7 +273,7 @@ class School:
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
         data = {"version": b.SAVE_VERSION, "drone_policy": "kit", "crawl": self.part == "minds" or self.data["crawl"],
-                "voice": self.part == "voices" or self.data["voice"], "map_size": self.data.get("map_size", 64),
+                "voice": self.data["voice"], "map_size": self.data.get("map_size", 64),
                 "brain": self.brain.state_dict(), "rounds": int(self.data.get("rounds", 0))}
         torch.save(data, path.with_suffix(".partial"))
         path.with_suffix(".partial").replace(path)
