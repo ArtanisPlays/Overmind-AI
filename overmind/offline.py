@@ -33,7 +33,7 @@ _FC_ALL_SLICE = slice(14, 14 + 2 * len(b.HORIZONS))
 COLD_START_PROB = 0.45  # share of replay chunks forced to start at the episode opening
 WARMUP_THOUGHTS = 12  # unscored thoughts that rebuild recall in chunks starting mid-episode
 KIT_IW_CAP = 40.0  # ceiling on one kit event's importance weight, relative to the archive mean
-WISH_SHARE = 1.0  # weight of what Cerebrates are rewarded for, next to the kits they carry
+WISH_SHARE = 0.25  # weight of what Cerebrates are rewarded for, next to their kits. wishes.learn has the last word
 PLACE_SHARE = 0.25  # weight of where Cerebrates are sent, next to the kits they carry
 
 
@@ -494,7 +494,7 @@ def record_shard(
     # kit_end_th is exclusive, in [1..T]: a kit issued at thought a and ended at b is credited with thoughts a..b-1.
     open_kit_event = np.full((n_w, w.MAX_NODES), -1, dtype=np.int64)
     kit_th_l, kit_w_l, kit_n_l, kit_reg_l, kit_end_l = [], [], [], [], []
-    kit_nf_l, kit_gm_l, kit_prev_l, kit_z_l, kit_dest_l, kit_places_l, kit_wish_l = [], [], [], [], [], [], []
+    kit_nf_l, kit_gm_l, kit_prev_l, kit_z_l, kit_dest_l, kit_places_l, kit_wish_l, kit_usual_l = [], [], [], [], [], [], [], []
 
     try:
         for th in range(thoughts):
@@ -550,6 +550,7 @@ def record_shard(
                         kit_places_l.append(hive.node_places[wi, ni].copy())
                         # Wishes teach the Overmind something only if there was a Cerebrate that knew how to act on them.
                         heeded = hive.voice and taught and ni > 0
+                        kit_usual_l.append(hive.node_wishes_usual[wi, ni].copy())
                         kit_wish_l.append(hive.node_wishes_raw[wi, ni].copy() if heeded else np.full(len(b.REWARDS), np.nan, np.float32))
                         open_kit_event[wi, ni] = new_ev
             if hive.voice:
@@ -595,6 +596,7 @@ def record_shard(
             "kit_dest": torch.tensor(kit_dest_l, dtype=torch.int16),
             "kit_places": torch.from_numpy(np.stack(kit_places_l)),
             "kit_wish": torch.from_numpy(np.stack(kit_wish_l)).half(),
+            "kit_wish_usual": torch.from_numpy(np.stack(kit_usual_l)).half(),
         }
     else:
         kit_tensors = {}

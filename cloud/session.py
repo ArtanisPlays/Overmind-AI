@@ -18,7 +18,7 @@ import numpy as np
 import torch
 
 import evaluate as ev
-from overmind import brain, choir, offline, parallel
+from overmind import brain, choir, offline, parallel, wishes
 
 FIRST_SEED = 30000  # recordings must never share islands with an evaluation
 
@@ -137,6 +137,16 @@ def train(args, size, shards, recorder) -> Path:
     return out
 
 
+def want(args, size, shards, trained) -> Path:
+    """The trained Overmind works out what to want from its Cerebrates."""
+    out = args.out / f"{size}_wants.pt"
+    if not out.exists():
+        torch.cuda.empty_cache()
+        lesson = wishes.learn(shards, trained, out)
+        (args.out / f"{size}_wants.json").write_text(json.dumps(lesson))
+    return out
+
+
 def _los(difference, rng) -> float:
     means = difference[rng.integers(0, len(difference), (20000, len(difference)))].mean(1)
     return float(((means > 0).mean() + 0.5 * (means == 0).mean()) * 100)
@@ -233,6 +243,9 @@ def main():
         for size in args.sizes:
             status(f"training {size}")
             brains[size] = train(args, size, shards, recorder)
+            if args.voice:
+                status(f"{size} learns what to want")
+                brains[size] = want(args, size, shards, brains[size])
         status("evaluating")
         torch.cuda.empty_cache()
         compare(args, workers, brains)

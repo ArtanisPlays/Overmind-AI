@@ -1972,7 +1972,7 @@ class Hive:
         self.unit_order = np.empty((count, w.MAX_UNITS, 3), dtype=np.float32)  # spot (y, x), -1 for none, and stance
         self.unit_order[:] = NO_ORDER
         self.node_wishes = np.zeros((count, w.MAX_NODES, len(REWARDS)), dtype=np.float32)  # what each reward is worth to it
-        self.node_wishes_raw = np.zeros_like(self.node_wishes)
+        self.node_wishes_raw, self.node_wishes_usual = np.zeros_like(self.node_wishes), np.zeros_like(self.node_wishes)
         self.node_dest = np.full((count, w.MAX_NODES), -1, dtype=np.int64)  # ordered region, -1 = none
         self.node_places = np.zeros((count, w.MAX_NODES, self.n_regions ** 2), dtype=np.bool_)  # what it could choose from
 
@@ -2758,11 +2758,10 @@ class Hive:
 
     def _set_wishes(self, pending, whole, region_tok, node_feat, grade_mem):
         """With each new kit, tell the Cerebrate what it is rewarded for."""
-        raw = self.brain.overmind.wishes(whole, region_tok, node_feat, grade_mem).float()
-        if self.sample_kits:
-            raw = raw + WISH_NOISE * torch.randn_like(raw)
-        raw = raw.cpu().numpy()
-        for (wi, ni, *_), wish in zip(pending, raw):
+        usual = self.brain.overmind.wishes(whole, region_tok, node_feat, grade_mem).float()
+        raw = usual + WISH_NOISE * torch.randn_like(usual) if self.sample_kits else usual
+        for (wi, ni, *_), wish, plain in zip(pending, raw.cpu().numpy(), usual.cpu().numpy()):
+            self.node_wishes_usual[wi, ni] = plain
             self.node_wishes_raw[wi, ni] = wish if ni > 0 else 0.0
             self.node_wishes[wi, ni] = np.tanh(self.node_wishes_raw[wi, ni])
 
