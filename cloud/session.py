@@ -20,7 +20,6 @@ import torch
 import evaluate as ev
 from overmind import brain, offline, parallel
 
-EVAL_ISLANDS = range(20000, 20128)
 FIRST_SEED = 30000  # recordings must never share islands with an evaluation
 
 
@@ -137,14 +136,15 @@ def compare(args, workers, brains):
     path = args.out / "evaluation.json"
     if not path.exists():
         names, jobs = [], []
+        islands = range(args.eval_seed, args.eval_seed + args.eval_islands)
         for name, checkpoint in brains.items():
             for kits in (1.0, 0.0):
                 names.append(f"{name} 64 {'kits' if kits else 'no kits'}")
-                jobs.append(dict(path=checkpoint, islands=EVAL_ISLANDS[:args.eval_islands], map_size=64, ticks=args.eval_ticks,
+                jobs.append(dict(path=checkpoint, islands=islands[:args.eval_islands], map_size=64, ticks=args.eval_ticks,
                                  use_starter_kits=True, kit_scale=kits))
             for map_size in (size for size, share in zip((96, 128), args.mix[1:]) if share):
                 names.append(f"{name} {map_size} kits")
-                jobs.append(dict(path=checkpoint, islands=EVAL_ISLANDS[:args.eval_islands // 2], map_size=map_size,
+                jobs.append(dict(path=checkpoint, islands=islands[:args.eval_islands // 2], map_size=map_size,
                                  ticks=args.eval_ticks, use_starter_kits=True))
         known = [r for p in args.known_eval for r in json.loads(p.read_text()).values()]
         results = [next((r for r in known if _answers(r, job)), None) for job in jobs]
@@ -187,6 +187,7 @@ def main():
     p.add_argument("--try-workers", type=int, nargs="+", default=[4, 8, 16, 24, 32])
     p.add_argument("--bench-seconds", type=float, default=15)
     p.add_argument("--eval-islands", type=int, default=128)
+    p.add_argument("--eval-seed", type=int, default=20000, help="first island of the evaluation, never one that was recorded")
     p.add_argument("--known-eval", type=Path, nargs="*", default=[], help="older evaluation.json files whose results may be reused")
     p.add_argument("--eval-ticks", type=int, default=20000)
     args = p.parse_args()
