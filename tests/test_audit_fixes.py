@@ -131,7 +131,7 @@ def test_audit_3_defeated_island_freezes_immediately_while_sibling_continues(tmp
         trial.pool.shutdown()
 
 
-def test_audit_5_and_6_small_archive_phase_nan_and_inactive_voice_kl(tmp_path):
+def test_audit_5_and_6_small_archive_phase_nan_and_inactive_voice_kl(tmp_path, monkeypatch):
     # Empty archive rejected.
     with pytest.raises(ValueError, match="at least one shard"):
         off.ReplayArchive([], chunk_len=4)
@@ -180,6 +180,7 @@ def test_audit_5_and_6_small_archive_phase_nan_and_inactive_voice_kl(tmp_path):
     assert np.isfinite(cal["adv_mean"]) and np.isfinite(cal["adv_std"]) and np.isfinite(cal["global_w_mean"])
     assert torch.isfinite(arch.shards[0]["adv"]).all()
 
+    monkeypatch.setattr(b, "OVERMIND_DRONE_VOICE", True)
     # Finding #6b: pure teacher KL distillation with ALL lay_active=False still trains voice heads!
     teacher = b.Overmind("standard").eval()
     with torch.no_grad():

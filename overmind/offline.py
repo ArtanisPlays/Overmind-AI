@@ -14,6 +14,8 @@ import json
 import math
 import time
 import warnings
+import zlib
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import numpy as np
@@ -32,6 +34,43 @@ COLD_START_PROB = 0.45  # share of replay chunks forced to start at the episode 
 WARMUP_THOUGHTS = 12  # unscored thoughts that rebuild recall in chunks starting mid-episode
 KIT_IW_CAP = 40.0  # ceiling on one kit event's importance weight, relative to the archive mean
 PLACE_SHARE = 0.25  # weight of where Cerebrates are sent, next to the kits they carry
+
+
+def _pack(tensor: torch.Tensor) -> torch.Tensor:
+    """Compress a tensor without loss. Values change slowly, so each one's history is stored side by side, byte by byte."""
+    a = np.ascontiguousarray(np.moveaxis(tensor.numpy(), 0, -1)) if tensor.ndim else tensor.numpy()
+    raw = a.reshape(-1).view(np.uint8).reshape(-1, a.itemsize).T.tobytes()
+    return torch.frombuffer(bytearray(zlib.compress(raw, 1)), dtype=torch.uint8)
+
+
+def _unpack(packed: torch.Tensor, dtype: str, shape: list[int]) -> torch.Tensor:
+    raw = np.frombuffer(zlib.decompress(packed.numpy().tobytes()), np.uint8)
+    size = np.dtype(dtype).itemsize
+    moved = np.ascontiguousarray(raw.reshape(size, -1).T).view(dtype).reshape(*shape[1:], shape[0])
+    return torch.from_numpy(np.array(np.moveaxis(moved, -1, 0), order="C"))
+
+
+def save_shard(path: Path, data: dict):
+    """Write a recording with its tensors compressed, about 15x smaller. load_shard gives back exactly the same."""
+    names = [name for name, value in data.items() if torch.is_tensor(value) and value.ndim and value.numel()]
+    with ThreadPoolExecutor(2) as pool:
+        packed = dict(zip(names, pool.map(lambda name: _pack(data[name]), names)))
+    partial = path.with_suffix(".partial")
+    torch.save({**{name: value for name, value in data.items() if name not in packed},
+                "packed": {name: [packed[name], data[name].numpy().dtype.str, list(data[name].shape)] for name in names}}, partial)
+    partial.replace(path)
+
+
+def load_shard(path: Path, mmap: bool = False, names: tuple | None = None) -> dict:
+    """Read a recording, compressed or from before that. `names` limits it to some entries."""
+    data = torch.load(path, map_location="cpu", weights_only=True, mmap=mmap)
+    packed = data.pop("packed", {})
+    if names is not None:
+        data = {name: value for name, value in data.items() if name in names}
+        packed = {name: value for name, value in packed.items() if name in names}
+    with ThreadPoolExecutor(4) as pool:
+        data.update(zip(packed, pool.map(lambda value: _unpack(*value), packed.values())))
+    return data
 
 
 def _warmup(chunk_len: int) -> int:
@@ -251,7 +290,7 @@ class _RecordingHive(b.Hive):
                 s = self.worlds[wi]
                 self.crowd[wi] += b._drone_act_kit_cpu(
                     wi, s.u_alive, s.u_y, s.u_x, self.stats,
-                    self.node_kit_exec, self.node_rally, self.node_has_rally,
+                    self.node_kit_exec, self.node_rally, self.node_has_rally, self.node_goal,
                     self.all_actions, self.all_signals,
                 )
         else:
@@ -397,7 +436,8 @@ def record_shard(
     near_c = b.KNOWN + 2
     buf_near = torch.empty((thoughts, n_w, near_c, n_reg, n_reg), dtype=torch.float16)
     buf_glob = torch.empty((thoughts, n_w, b.GLOBALS), dtype=torch.float16)
-    buf_raw = torch.empty((thoughts, n_w, b.MESSAGES, n_reg, n_reg), dtype=torch.float16)
+    # What the Overmind says to drones is worth keeping only while they can hear it.
+    buf_raw = torch.empty((thoughts, n_w, b.MESSAGES, n_reg, n_reg), dtype=torch.float16) if hive.overmind_voice_on else None
     buf_lay_active = torch.zeros((thoughts, n_w), dtype=torch.bool)
     buf_lay_kind = torch.zeros((thoughts, n_w), dtype=torch.int8)
     buf_lay_region = torch.zeros((thoughts, n_w), dtype=torch.int16)
@@ -435,7 +475,8 @@ def record_shard(
                 if sub == 0:
                     buf_near[th].copy_(hive.view[:, :near_c].half().cpu())
                     buf_glob[th].copy_(hive.view[:, near_c:, 0, 0].half().cpu())
-                    buf_raw[th].copy_(hive._last_executed_raw.half().cpu())
+                    if buf_raw is not None:
+                        buf_raw[th].copy_(hive._last_executed_raw.half().cpu())
                     if hive._last_rec_lay is not None:
                         act, knd, reg, stn, mph, tz, leg, mw = hive._last_rec_lay
                         buf_lay_active[th].copy_(act.cpu())
@@ -542,6 +583,7 @@ def record_shard(
         "kit_noise_scale": float(kit_noise_scale),
         "drone_policy": hive.drone_policy,
         "crawl": hive.crawl,
+        "voice": hive.voice,
         "place_explore": float(place_explore),
         "gamma": gamma,
         "mean_pop": float(buf_pop.float().mean().item()),
@@ -568,13 +610,12 @@ def record_shard(
         "elapsed_s": round(time.perf_counter() - t0, 1),
     }
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    partial = out_path.with_suffix(".partial")
-    torch.save({
+    save_shard(out_path, {
         "version": b.SAVE_VERSION,
         "map_size": hive.map_size,
         "near": buf_near,
         "globals": buf_glob,
-        "raw_voice": buf_raw,
+        **({"raw_voice": buf_raw} if buf_raw is not None else {}),
         "lay_active": buf_lay_active,
         "lay_kind": buf_lay_kind,
         "lay_region": buf_lay_region,
@@ -596,8 +637,7 @@ def record_shard(
         "cer": buf_cer,
         **kit_tensors,
         "meta": meta,
-    }, partial)
-    partial.replace(out_path)
+    })
     return meta
 
 
@@ -620,7 +660,7 @@ class ReplayArchive:
         if not shard_paths:
             raise ValueError("ReplayArchive requires at least one shard path")
         required_keys = (
-            "near", "globals", "raw_voice", "biomass",
+            "near", "globals", "biomass",
             "lay_active", "lay_kind", "lay_region", "lay_strain",
             "lay_morph", "lay_trait_z", "lay_legal", "lay_may_wait",
         )
@@ -628,7 +668,9 @@ class ReplayArchive:
         use_mmap = (total_bytes > 6_000_000_000) if mmap is None else bool(mmap)
         total_thoughts = 0
         for si, path in enumerate(shard_paths):
-            d = torch.load(path, map_location="cpu", weights_only=True, mmap=use_mmap)
+            d = load_shard(path, mmap=use_mmap)
+            if not b.OVERMIND_DRONE_VOICE:
+                d.pop("raw_voice", None)  # recordings from before v26 kept what no drone could hear
             missing = [k for k in required_keys if k not in d]
             if missing:
                 raise ValueError(f"Shard {path} is missing required keys: {missing}")
@@ -795,7 +837,8 @@ class ReplayArchive:
             nears.append(d["near"][sl, wi])
             globs.append(d["globals"][sl, wi])
             globs_t.append(d["globals_orig"][sl, wi])
-            raws.append(d["raw_voice"][sl, wi])
+            if "raw_voice" in d:
+                raws.append(d["raw_voice"][sl, wi])
             act_l.append(d["lay_active"][sl, wi])
             knd_l.append(d["lay_kind"][sl, wi])
             reg_l.append(d["lay_region"][sl, wi])
@@ -849,7 +892,7 @@ class ReplayArchive:
             "near": _stack(nears, torch.float32),
             "globals": _stack(globs, torch.float32),
             "globals_teacher": _stack(globs_t, torch.float32),
-            "raw_voice": _stack(raws, torch.float32),
+            **({"raw_voice": _stack(raws, torch.float32)} if len(raws) == len(picks) else {}),
             "lay_active": _stack(act_l),
             "lay_kind": _stack(knd_l, torch.long),
             "lay_region": _stack(reg_l, torch.long),
@@ -1187,9 +1230,12 @@ def awr_loss(
     # 3. Voice / micro / Cerebrate migration field.
     #    When voice_elite mask is provided in AWR mode, imitate ONLY top-K% 5-year winners
     #    so zero-mean noise from losing/average episodes cannot average voice back to zero.
-    target_raw = batch["raw_voice"].flatten(0, 1)
-    voice_err = F.smooth_l1_loss(raw, target_raw, reduction="none", beta=0.5).mean(dim=(1, 2, 3))
-    if use_awr and "voice_elite" in batch:
+    heard = "raw_voice" in batch
+    if heard:
+        voice_err = F.smooth_l1_loss(raw, batch["raw_voice"].flatten(0, 1), reduction="none", beta=0.5).mean(dim=(1, 2, 3))
+    if not heard:
+        voice_loss = torch.zeros((), device=device)
+    elif use_awr and "voice_elite" in batch:
         v_mask = valid & batch["voice_elite"].flatten()
         if bool(v_mask.any()):
             voice_loss = (voice_err * w_norm * v_mask).sum() / v_mask.sum().clamp_min(1) + 0.1 * b.CALM * raw.square().mean()
@@ -1205,7 +1251,7 @@ def awr_loss(
     # Voice KL lives outside the active egg-laying branch so all-inactive batches still distill voice.
     # During elite-filtered AWR (use_awr=True and policy_scale>0), skip quiet-teacher voice KL so
     # top-K% elite voice learning can wake up raw_voice freely without being dragged back to zero.
-    if t_raw is not None and kl_weight > 0.0 and (policy_scale == 0.0 or not use_awr):
+    if b.OVERMIND_DRONE_VOICE and t_raw is not None and kl_weight > 0.0 and (policy_scale == 0.0 or not use_awr):
         kl_v = (F.smooth_l1_loss(raw, t_raw, reduction="none", beta=0.5).mean(dim=(1, 2, 3)) * valid).sum() / n_valid
         kl_loss = kl_loss + 0.5 * kl_v
     if len(active):
@@ -1397,17 +1443,17 @@ def train_xxl_awr(
 
     brain = b.Brain(size).to(dev)
     rounds_base = 0
-    crawls = False
+    crawls = speaks = False
     if resume_from is not None:
         res_data = b.read_checkpoint(resume_from, "cpu")
         brain.load_state_dict(res_data["brain"])
         rounds_base = int(res_data.get("rounds", 0))
-        crawls = res_data["crawl"]
+        crawls, speaks = res_data["crawl"], res_data["voice"]
         print(f"Warm-started full {size.upper()} brain from {resume_from}.", flush=True)
     elif donor_ckpt is not None:
         donor = b.read_checkpoint(donor_ckpt, "cpu")
         rounds_base = int(donor.get("rounds", 0))
-        crawls = donor["crawl"]
+        crawls, speaks = donor["crawl"], donor["voice"]
         own_sd = brain.state_dict()
         copied = 0
         for k, v in donor["brain"].items():
@@ -1638,6 +1684,7 @@ def train_xxl_awr(
         "version": b.SAVE_VERSION,
         "drone_policy": "kit" if trains_kits else "legacy",
         "crawl": bool(crawls or (trains_kits and archive.has_orders)),
+        "voice": bool(speaks),
         "map_size": max(d["n_reg"] * b.REGION for d in archive.shards),
         "brain": brain.state_dict(),
         "rounds": rounds_base,

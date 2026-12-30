@@ -42,8 +42,8 @@ from . import world as w
 
 torch.set_float32_matmul_precision("high")  # plenty for this, and noticeably faster
 
-SAVE_VERSION = 25  # 25: the Overmind sends Cerebrates places and their own minds crawl there. 24: Compact 34-float equivariant Brood Starter-Kits (13 Worker + 11 Fighter + 10 Cerebrate field, zero dead dims).
-LOADABLE_VERSIONS = (13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, SAVE_VERSION)
+SAVE_VERSION = 26  # 26: Cerebrates have a voice of their own that calls their drones to places. 25: the Overmind sends Cerebrates places and their own minds crawl there. 24: Compact 34-float equivariant Brood Starter-Kits (13 Worker + 11 Fighter + 10 Cerebrate field, zero dead dims).
+LOADABLE_VERSIONS = (13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, SAVE_VERSION)
 # 7: 4 identical strains. 8: fixed 4 morphs. 9: continuous egg traits + micro.
 # 10: swarm awareness + human colonies + GRU guardrail. 11: topographic elevation + day/night rhythms.
 # 12: Darwinian human camp lineages + archipelago gene pool. 13: 256x256 continent + Cerebrate tactical sub-brains.
@@ -140,6 +140,15 @@ MIND_CHANNELS = (0, 1, 2, 3, 5, 6, w.NEST_CHANNEL, w.FIGHTER_CHANNEL, w.CASUALTY
                  w.ELEVATION_CHANNEL, w.N_CHANNELS, w.N_CHANNELS + 1, w.N_CHANNELS + 2)  # ...then freshness, rain, storm
 MIND_SCALARS = 9  # order (dy, dx, distance, any), hp, age, inflow, own drones, own fighters
 MIND_STEPS = ((0, 0), (-1, 0), (-1, 1), (0, 1), (1, 1), (1, 0), (1, -1), (0, -1), (-1, -1))  # stay, then clockwise
+# Voice: a Cerebrate can call its workers to one spot and its fighters to another. Drones feel it as a direct pull.
+VOICE_EVERY = 4  # thoughts between two calls
+VOICE_VIEW = 13  # fine cells (52 tiles) across, each a place it can call to
+VOICE_QUIET = VOICE_VIEW ** 2  # the choice after all places: say nothing
+VOICE_WIDTH = 16
+CASTES = 2  # workers, fighters
+VOICE_HIDDEN = 32
+VOICE_PULL = 3.0  # as strong as the strongest instinct in a kit
+VOICE_NEAR = 2.0  # tiles from the spot at which a drone has arrived
 MIND_TEMPLATE = Path(__file__).with_name("cerebrate_mind.pt")  # what every newborn Cerebrate mind starts from
 MOODS = 3
 DRONE_CALLS = 1 + 2 * w.STRAINS  # loaded workers, then empty workers and fighters by brood banner
@@ -839,6 +848,35 @@ class CerebrateMind(nn.Module):
         return self.step(h).log_softmax(-1), self.worth(h)[:, 0]
 
 
+class CerebrateVoice(nn.Module):
+    """One brood's own voice: from the land around, its order and its kit, it picks where its workers and fighters should go."""
+
+    def __init__(self):
+        super().__init__()
+        self.conv1 = nn.Conv2d(len(MIND_CHANNELS) + 1, VOICE_WIDTH, 3, padding=1)
+        self.conv2 = nn.Conv2d(VOICE_WIDTH, VOICE_WIDTH, 3, padding=1)
+        self.body = nn.Linear(MIND_SCALARS + KIT_DIM, VOICE_HIDDEN)
+        self.mix = nn.Linear(VOICE_HIDDEN, VOICE_WIDTH)
+        self.spot = nn.Conv2d(VOICE_WIDTH, CASTES, 1)
+        self.quiet = nn.Linear(VOICE_WIDTH + VOICE_HIDDEN, CASTES)
+        self.worth = nn.Linear(VOICE_WIDTH + VOICE_HIDDEN, 1)
+        for layer in (self.spot, self.quiet, self.worth):
+            nn.init.zeros_(layer.weight)
+            nn.init.zeros_(layer.bias)
+        nn.init.constant_(self.quiet.bias, math.log(VOICE_QUIET))  # a newborn is silent half of the time
+        axis = (torch.arange(VOICE_VIEW) - VOICE_VIEW // 2) / (VOICE_VIEW // 2)
+        self.register_buffer("far", torch.hypot(axis[:, None], axis[None, :])[None, None], persistent=False)
+
+    def forward(self, land, body):
+        """Log-probabilities (N, 2, places + quiet) and the food it expects to come in (N)."""
+        h = F.silu(self.conv1(torch.cat((land, self.far.expand(len(land), -1, -1, -1)), 1)))
+        inner = F.silu(self.body(body))
+        h = F.silu(self.conv2(h) + self.mix(inner)[:, :, None, None])
+        whole = torch.cat((h.mean((2, 3)), inner), 1)
+        spots = self.spot(h).flatten(2).masked_fill(land[:, :1].flatten(2) > 0.9, -1e9)  # never into water or walls
+        return torch.cat((spots, self.quiet(whole)[:, :, None]), 2).log_softmax(-1), self.worth(whole)[:, 0]
+
+
 def passable_regions(near):
     """Regions (..., R*R) the hive knows as land. near: (..., channels, R, R) in the Overmind's view."""
     return ((near[..., 0, :, :] < 0.45) & (near[..., w.N_CHANNELS, :, :] > 0.005)).flatten(-2)
@@ -863,6 +901,7 @@ class Brain(nn.Module):
         self.overmind = Overmind(size)
         self.cerebrate = Cerebrate()
         self.minds = nn.ModuleList([CerebrateMind() for _ in range(w.CEREBRATE_BROODS)])
+        self.voices = nn.ModuleList([CerebrateVoice() for _ in range(w.CEREBRATE_BROODS)])
         self.cold_start_minds()
         self.cold_start_drones()
 
@@ -906,6 +945,18 @@ class Brain(nn.Module):
             rows = (brood == b_idx).nonzero()[:, 0]
             if len(rows):
                 own_logp, own_worth = mind(land[rows], body[rows])
+                logp = logp.index_copy(0, rows, own_logp.float())
+                worth = worth.index_copy(0, rows, own_worth.float())
+        return logp, worth
+
+    def think_of_calls(self, land, body, brood):
+        """Call log-probabilities and worth for Cerebrates of mixed broods (0-based)."""
+        logp = torch.zeros((len(brood), CASTES, VOICE_QUIET + 1), device=land.device)
+        worth = torch.zeros(len(brood), device=land.device)
+        for b_idx, voice in enumerate(self.voices):
+            rows = (brood == b_idx).nonzero()[:, 0]
+            if len(rows):
+                own_logp, own_worth = voice(land[rows], body[rows])
                 logp = logp.index_copy(0, rows, own_logp.float())
                 worth = worth.index_copy(0, rows, own_worth.float())
         return logp, worth
@@ -972,12 +1023,14 @@ def kit_dim_mask(is_core: torch.Tensor) -> torch.Tensor:
 
 
 def kit_action_logp(stats: torch.Tensor, kit_exec: torch.Tensor,
-                    cereb_call: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor]:
+                    cereb_call: torch.Tensor | None = None,
+                    voice: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor]:
     """Evaluate v24 compact 34-float rotation-equivariant Brood Starter-Kit DNA in PyTorch (bit-equivalent to Numba).
 
     stats:      (N, >= N_SENSES)
     kit_exec:   (N, KIT_DIM=34) bounded active kit (= KIT_BOUND * tanh(kit_raw))
     cereb_call: optional (N, 2) owning Cerebrate's local rally vector (dy, dx) * aura
+    voice:      optional (N, 2) pull (dy, dx) of the owning Cerebrate's voice, felt whatever the kit says
     """
     senses = stats[:, :w.N_SENSES]
     n = len(senses)
@@ -1035,6 +1088,8 @@ def kit_action_logp(stats: torch.Tensor, kit_exec: torch.Tensor,
     logits = torch.empty((n, w.N_ACTIONS), device=dev, dtype=dtype)
     logits[:, w.EAT] = torch.where(is_f, f_eat, w_eat)
     logits[:, w.UP:w.RIGHT + 1] = torch.where(is_f[:, None], f_dir, w_dir)
+    if voice is not None:
+        logits[:, w.UP:w.RIGHT + 1] += torch.stack((-voice[:, 0], voice[:, 0], -voice[:, 1], voice[:, 1]), 1)
     logits[:, w.ATTACK] = torch.where(is_f, f_atk, w_atk)
     logits[:, w.GATHER] = torch.where(is_f, f_gather, w_gather)
 
@@ -1052,9 +1107,20 @@ def kit_action_logp(stats: torch.Tensor, kit_exec: torch.Tensor,
 
 
 @njit(cache=True, nogil=True)
+def voice_pull(y, x, goal_y, goal_x, aura, load):
+    """How a drone feels the call to a spot: (dy, dx). Full workers care less, as they have to get home."""
+    dy, dx = goal_y - y, goal_x - x
+    far = np.sqrt(dy * dy + dx * dx)
+    if goal_y < 0.0 or aura <= 0.0 or far <= VOICE_NEAR:
+        return 0.0, 0.0
+    pull = VOICE_PULL * aura * (1.0 - load) / far
+    return pull * dy, pull * dx
+
+
+@njit(cache=True, nogil=True)
 def _drone_act_kit_cpu(
     wi, alive, ys, xs, stats_all,
-    node_kits, node_rally, has_rally,
+    node_kits, node_rally, has_rally, node_goals,
     out_actions, out_signals,
 ):
     """Fused CPU per-node compact 34-float equivariant Brood Starter-Kit forward + Gumbel-max sampling."""
@@ -1115,6 +1181,13 @@ def _drone_act_kit_cpu(
                        + node_rally[wi, owner, fly + 1, flx, rc + 1] * cw10
                        + node_rally[wi, owner, fly + 1, flx + 1, rc + 1] * cw11)
 
+        # The voice of its Cerebrate pulls directly, without passing through the kit.
+        vdy, vdx = 0.0, 0.0
+        if owner > 0:
+            caste = 1 if is_fighter else 0
+            vdy, vdx = voice_pull(float(y), float(x), float(node_goals[wi, owner, caste, 0]), float(node_goals[wi, owner, caste, 1]),
+                                  float(st[w.CEREB_AURA]), 0.0 if is_fighter else float(st[w.LOAD]))
+
         e_c = st[w.ENERGY] - 0.5
         hp_c = st[w.HEALTH] - 0.5
         load_c = st[w.LOAD] - 0.5
@@ -1155,7 +1228,8 @@ def _drone_act_kit_cpu(
                              + wm_eff * st[a_off + 2]
                              + wh_eff * (dy_d * h_dy + dx_d * h_dx)
                              + wc_eff * st[b_off + 3]
-                             + wr_eff * (dy_d * rdy + dx_d * rdx))
+                             + wr_eff * (dy_d * rdy + dx_d * rdx)
+                             + dy_d * vdy + dx_d * vdx)
                 elif a == w.GATHER:
                     logit = kit[7] + kit[8] * load_c + kit[9] * st[w.FOOD_HERE]
                 elif a == w.EAT:
@@ -1198,7 +1272,8 @@ def _drone_act_kit_cpu(
                     logit = (kit[fo + 0] * st[a_off + 2]
                              + kit[fo + 1] * (dy_d * h_dy + dx_d * h_dx)
                              + kit[fo + 2] * st[b_off + 3]
-                             + kit[fo + 3] * (dy_d * rdy + dx_d * rdx))
+                             + kit[fo + 3] * (dy_d * rdy + dx_d * rdx)
+                             + dy_d * vdy + dx_d * vdx)
                 elif a == w.ATTACK:
                     logit = kit[fo + 4] + kit[fo + 5] * hp_c + kit[fo + 6] * st[w.ALLIES_NEAR] + kit[fo + 7] * crit_near
                 elif a == w.EAT:
@@ -1692,6 +1767,8 @@ class Hive:
         self.sample_kits = False
         self.kit_noise_scale = 1.0
         self.crawl = False  # whether Cerebrates may move. Follows the checkpoint: older brains never learned to
+        self.voice = False  # whether Cerebrates call their drones to places. Follows the checkpoint too
+        self.since_voice = VOICE_EVERY
         self.place_explore = 0.0  # share of orders sent to a random region while recording
         self.freeze_overmind = False
         self._mind_channels = torch.tensor(MIND_CHANNELS, device=self.device)
@@ -1792,6 +1869,7 @@ class Hive:
             override = self._starter_kits_override
         self.use_starter_kits = data["drone_policy"] == "kit" if override is None else bool(override)
         self.crawl = bool(data["crawl"])
+        self.voice = bool(data["voice"])
 
     def _init_node_kit_state(self, count: int):
         """Allocate per-world, per-node Starter-Kit DNA, Grade Memory, and local Cerebrate rally buffers."""
@@ -1812,6 +1890,7 @@ class Hive:
         self.node_rally = np.zeros((count, w.MAX_NODES, self.n_fine, self.n_fine, 4), dtype=np.float32)
         self.node_has_rally = np.zeros((count, w.MAX_NODES), dtype=np.bool_)
         self._last_kit_events = []
+        self.node_goal = np.full((count, w.MAX_NODES, CASTES, 2), -1.0, dtype=np.float32)  # called spot (y, x) per caste
         self.node_dest = np.full((count, w.MAX_NODES), -1, dtype=np.int64)  # ordered region, -1 = none
         self.node_places = np.zeros((count, w.MAX_NODES, self.n_regions ** 2), dtype=np.bool_)  # what it could choose from
 
@@ -1832,6 +1911,7 @@ class Hive:
         self.node_rally[k].fill(0.0)
         self.node_has_rally[k].fill(False)
         self.node_dest[k].fill(-1)
+        self.node_goal[k].fill(-1.0)
 
     def _retire_node_kits(self, n: int):
         """Drop kits that are not driving drones, so every living node gets a fresh one once kits act again."""
@@ -1840,6 +1920,7 @@ class Hive:
         self.node_kit_active[:n].fill(False)
         self.node_last_review[:n].fill(-1)
         self.node_has_rally[:n].fill(False)
+        self.node_goal[:n].fill(-1.0)
 
     def _restore_node_kits(self, data: dict, pairs) -> bool:
         """Restore saved Starter-Kits and Grade Memory for (world, saved_world) index pairs."""
@@ -2382,7 +2463,8 @@ class Hive:
         self.brood_aura[:n] = brood_aura
         self.aura[:n] = aura
         self._has_aura = any(s.n_alive[1:].any() for s in worlds)
-        use_cerebrates = self.overmind_on and self.cerebrates_on and self._has_aura
+        # The older per-tile Cerebrate voice speaks only to template drones. Kit drones follow Hive._speak.
+        use_cerebrates = self.overmind_on and self.cerebrates_on and self._has_aura and not self.kits_live
 
         situation = np.array([self._situation(s) for s in worlds], float)
         demographics = np.stack([self._demographics(s, self.last_losses[k]) for k, s in enumerate(worlds)])
@@ -2444,6 +2526,7 @@ class Hive:
         self.thoughts += 1
         self._review_node_kits(n, laying[12], laying[13], laying[2], laying[8])
         self._compute_kit_cereb_fields(n, fv)
+        self._speak(n)
         if self.kits_live:
             self.info["influence"] = self._kit_influence()
         else:
@@ -2485,7 +2568,7 @@ class Hive:
         for k, node, pull in zip(w_idx, n_idx, pulls):
             worlds[k].n_pull[node] = pull
 
-    def _mind_inputs(self, n):
+    def _mind_inputs(self, n, size=MIND_VIEW):
         """What every living Cerebrate sees and feels: (nodes, land, body, brood), or None without Cerebrates."""
         nodes = [(k, i) for k, s in enumerate(self.worlds[:n]) if not s.clock[w.DEFEATED]
                  for i in np.flatnonzero(s.n_alive[1:]) + 1]
@@ -2507,12 +2590,12 @@ class Hive:
                            min(2.0, own.sum() / 20), min(2.0, (own & (s.u_kind == w.FIGHTER)).sum() / 10))
             cells[j] = k, y // CEREBRATE_CELL, x // CEREBRATE_CELL
             brood[j] = max(1, min(w.CEREBRATE_BROODS, int(s.n_role[i]))) - 1
-        margin = MIND_VIEW // 2
+        margin = size // 2
         view = F.pad(self.fine_view[:n, self._mind_channels], (margin,) * 4)
         view[:, 0] = 1.0  # beyond the edge counts as blocked
         view[:, 0, margin:-margin, margin:-margin] = self.fine_view[:n, 0]
         at = torch.from_numpy(cells).to(self.device)
-        span = torch.arange(MIND_VIEW, device=self.device)
+        span = torch.arange(size, device=self.device)
         land = view[at[:, 0, None, None], :, (at[:, 1, None] + span)[:, :, None], (at[:, 2, None] + span)[:, None, :]]
         return nodes, land.permute(0, 3, 1, 2), torch.from_numpy(body).to(self.device), torch.from_numpy(brood).to(self.device)
 
@@ -2532,6 +2615,46 @@ class Hive:
             dy, dx = MIND_STEPS[step]
             far = max(1.0, math.hypot(dy, dx))
             self.worlds[k].n_pull[i] = dy / far, dx / far
+
+    def _voice_inputs(self, n):
+        """As _mind_inputs, with a wider view and the kit that the Overmind gave this Cerebrate."""
+        inputs = self._mind_inputs(n, VOICE_VIEW)
+        if inputs is None:
+            return None
+        nodes, land, body, brood = inputs
+        at = np.array(nodes)
+        kits = torch.from_numpy(self.node_kit_exec[at[:, 0], at[:, 1]] / KIT_BOUND).to(self.device)
+        return nodes, land, torch.cat((body, kits), 1), brood
+
+    def _choose_calls(self, logp, worth, inputs):
+        """What Cerebrates call for: (N, 2) indices of places, or VOICE_QUIET. Drawn at random, as in their training."""
+        return self._sample(logp)
+
+    def _speak(self, n):
+        """Every few thoughts, each Cerebrate decides where its workers and fighters should go."""
+        if not (self.voice and self.kits_live and self.overmind_on and self.cerebrates_on):
+            self.node_goal[:n].fill(-1.0)
+            return
+        for goal, s in zip(self.node_goal, self.worlds[:n]):
+            goal[~s.n_alive] = -1.0
+        self.since_voice += 1
+        if self.since_voice < VOICE_EVERY:
+            return
+        self.since_voice = 0
+        self.node_goal[:n].fill(-1.0)
+        inputs = self._voice_inputs(n)
+        if inputs is None:
+            return
+        nodes, land, body, brood = inputs
+        with torch.no_grad():
+            logp, worth = self.brain.think_of_calls(land, body, brood)
+        for (k, i), calls in zip(nodes, self._choose_calls(logp, worth, inputs).tolist()):
+            s = self.worlds[k]
+            for caste, call in enumerate(calls):
+                if call != VOICE_QUIET:
+                    cy = int(s.n_y[i]) // CEREBRATE_CELL + call // VOICE_VIEW - VOICE_VIEW // 2
+                    cx = int(s.n_x[i]) // CEREBRATE_CELL + call % VOICE_VIEW - VOICE_VIEW // 2
+                    self.node_goal[k, i, caste] = (cy + 0.5) * CEREBRATE_CELL - 0.5, (cx + 0.5) * CEREBRATE_CELL - 0.5
 
     def _roomy_regions(self, wi, ni):
         """Regions whose middle is far enough from every other nest for a Cerebrate to settle there."""
@@ -2597,7 +2720,7 @@ class Hive:
                     self._before_drone_act_world(wi)
                     self.crowd[wi] += _drone_act_kit_cpu(
                         wi, s.u_alive, s.u_y, s.u_x, self.stats,
-                        self.node_kit_exec, self.node_rally, self.node_has_rally,
+                        self.node_kit_exec, self.node_rally, self.node_has_rally, self.node_goal,
                         self.all_actions, self.all_signals,
                     )
             else:
@@ -3639,6 +3762,17 @@ class Hive:
             out[idx] = v
         return torch.from_numpy(out).to(self.device)
 
+    def _voice_for(self, wi: int, units):
+        """Pull (N, 2) of the owning Cerebrates' voices on some drones, for diagnostics."""
+        s, out = self.worlds[wi], np.zeros((len(units), 2), np.float32)
+        for row, u in zip(out, units):
+            owner, fighter = int(s.u_owner[u]), s.u_kind[u] == w.FIGHTER
+            if 0 < owner < w.MAX_NODES:
+                stats = self.stats[wi, u]
+                row[:] = voice_pull(float(s.u_y[u]), float(s.u_x[u]), *map(float, self.node_goal[wi, owner, int(fighter)]),
+                                    float(stats[w.CEREB_AURA]), 0.0 if fighter else float(stats[w.LOAD]))
+        return torch.from_numpy(out).to(self.device)
+
     @torch.no_grad()
     def compare_actions(self):
         """Compare the active thought (Overmind + Cerebrates) with silence, holding eyes and weights fixed."""
@@ -3652,7 +3786,7 @@ class Hive:
             owners = np.where((s.u_owner[alive] >= 0) & (s.u_owner[alive] < w.MAX_NODES), s.u_owner[alive], 0)
             kits = torch.from_numpy(self.node_kit_exec[0, owners]).to(self.device)
             rally = self._kit_rally_for(0, alive)
-            live_lp, _ = kit_action_logp(stats, kits, rally)
+            live_lp, _ = kit_action_logp(stats, kits, rally, self._voice_for(0, alive))
             quiet_lp, _ = kit_action_logp(stats, torch.zeros_like(kits), None)
             return alive, live_lp.exp().cpu().numpy(), quiet_lp.exp().cpu().numpy()
         pos = torch.as_tensor(np.stack((s.u_y[alive], s.u_x[alive]), 1), device=self.device)
@@ -3675,7 +3809,7 @@ class Hive:
                 owner = 0
             kits = torch.from_numpy(self.node_kit_exec[0, owner:owner + 1]).to(self.device)
             rally = self._kit_rally_for(0, [i])
-            a, g = kit_action_logp(stats, kits, rally)
+            a, g = kit_action_logp(stats, kits, rally, self._voice_for(0, [i]))
             return a.exp()[0].tolist(), g.exp()[0].tolist()
         pos = torch.tensor([[s.u_y[i], s.u_x[i]]], device=self.device)
         morph = torch.tensor([int(s.u_morph[i])], device=self.device, dtype=torch.long)
@@ -3695,6 +3829,7 @@ class Hive:
                 "version": SAVE_VERSION,
                 "drone_policy": self.drone_policy,
                 "crawl": self.crawl,
+                "voice": self.voice,
                 "map_size": self.map_size,
                 "episode_ticks": self.episode_ticks,
                 "brain": self.brain.state_dict(),
@@ -3734,7 +3869,7 @@ class Hive:
     def save_brain(self, path):
         path.parent.mkdir(parents=True, exist_ok=True)
         partial = path.with_suffix(".partial")
-        torch.save({"version": SAVE_VERSION, "drone_policy": self.drone_policy, "crawl": self.crawl,
+        torch.save({"version": SAVE_VERSION, "drone_policy": self.drone_policy, "crawl": self.crawl, "voice": self.voice,
                     "map_size": self.map_size,
                     "brain": self.brain.state_dict(), "rounds": self.rounds,
                     "lifetime_ticks": int(self.lifetime_ticks)}, partial)
@@ -4177,6 +4312,11 @@ def read_checkpoint(path, device):
     if "overmind.place_stay" not in b:
         fresh = Brain(_brain_size(b)).to(device=dev, dtype=dtype).state_dict()
         b.update({k: v for k, v in fresh.items() if k.startswith(("overmind.place_", "minds."))})
+    # v26 migration: Cerebrates that never spoke get newborn voices and stay silent.
+    data.setdefault("voice", False)
+    if "voices.0.conv1.weight" not in b:
+        b.update({f"voices.{i}.{k}": v.to(device=dev, dtype=dtype) for i in range(w.CEREBRATE_BROODS)
+                  for k, v in CerebrateVoice().state_dict().items()})
     return data
 
 

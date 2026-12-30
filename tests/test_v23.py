@@ -129,7 +129,8 @@ def test_cpu_numba_kit_matches_pytorch_deterministic():
 
     out_a = np.full((1, 4), -1, dtype=np.int64)
     out_g = np.full((1, 4), -1, dtype=np.int64)
-    pop = b._drone_act_kit_cpu(0, alive, ys, xs, stats_all, node_kits, node_rally, has_rally, out_a, out_g)
+    pop = b._drone_act_kit_cpu(0, alive, ys, xs, stats_all, node_kits, node_rally, has_rally,
+                               np.full((1, w.MAX_NODES, 2, 2), -1, np.float32), out_a, out_g)
     assert pop == 4
     assert out_a[0, 0] == w.GATHER
     assert out_a[0, 1] == w.RIGHT
@@ -181,13 +182,20 @@ def test_shared_seed_gumbel_parity_of_actions_and_signals():
     rally = rng.uniform(-1, 1, (1, w.MAX_NODES, n_fine, n_fine, 4)).astype(np.float32)
     has = np.ones((1, w.MAX_NODES), np.bool_)
     has[0, [0, 3]] = False
+    goals = rng.uniform(0, 64, (1, w.MAX_NODES, 2, 2)).astype(np.float32)
+    goals[0, 5] = -1  # a silent Cerebrate
     act, sig = np.full((1, n), -1, np.int64), np.full((1, n), -1, np.int64)
     w.seed_rng(1234)
-    assert b._drone_act_kit_cpu(0, np.ones(n, np.bool_), ys, xs, st[None], kits, rally, has, act, sig) == n
+    assert b._drone_act_kit_cpu(0, np.ones(n, np.bool_), ys, xs, st[None], kits, rally, has, goals, act, sig) == n
 
     owner = np.maximum(st[:, w.OWNER].astype(int), 0)
-    call = np.zeros((n, 2), np.float32)
+    call, voice = np.zeros((n, 2), np.float32), np.zeros((n, 2), np.float32)
     for i in range(n):
+        if owner[i]:
+            way = goals[0, owner[i], int(st[i, w.KIND])] - (ys[i], xs[i])
+            far = np.hypot(*way)
+            if goals[0, owner[i], 0, 0] >= 0 and far > b.VOICE_NEAR:
+                voice[i] = b.VOICE_PULL * st[i, w.CEREB_AURA] * (1 if st[i, w.KIND] else 1 - st[i, w.LOAD]) * way / far
         if owner[i] and has[0, owner[i]]:
             c = 2 if st[i, w.KIND] else 0
             y, x = (np.clip((np.array([ys[i], xs[i]]) + 0.5) / b.CEREBRATE_CELL - 0.5, 0, n_fine - 1))
@@ -195,7 +203,7 @@ def test_shared_seed_gumbel_parity_of_actions_and_signals():
             fy, fx = y - ly, x - lx
             r = rally[0, owner[i], ly:ly + 2, lx:lx + 2, c:c + 2]
             call[i] = np.einsum("y,x,yxc->c", [1 - fy, fy], [1 - fx, fx], r) * st[i, w.CEREB_AURA]
-    a_lp, s_lp = b.kit_action_logp(torch.from_numpy(st), torch.from_numpy(kits[0, owner]), torch.from_numpy(call))
+    a_lp, s_lp = b.kit_action_logp(torch.from_numpy(st), torch.from_numpy(kits[0, owner]), torch.from_numpy(call), torch.from_numpy(voice))
     a_lp, s_lp = a_lp.double().numpy(), s_lp.double().numpy()
 
     legal = a_lp > -1e8
@@ -306,7 +314,7 @@ def test_offline_record_and_awr_trains_overmind_kit_head(tmp_path):
         device="cpu", log_every=0,
     )
     assert meta["kit_events"] >= 4  # at least birth + 1 review per island
-    d = torch.load(shard_path, map_location="cpu", weights_only=True)
+    d = off.load_shard(shard_path)
     assert "kit_th" in d and "kit_z" in d and "kit_grade_mem" in d
     assert d["end_acquired"].shape == (2,)
     # Exclusive ends in [1..T]: windows tile each node's life and the last one covers the final thought.
@@ -666,7 +674,7 @@ def test_recorded_defeat_closes_kits_after_the_fatal_thought(tmp_path, monkeypat
         monkeypatch.setattr(off._RecordingHive, "_step", step)
         off.record_shard(None, tmp_path / "lost.pt", seeds=[1, 2], thoughts=6, map_size=64, device="cpu", log_every=0)
         monkeypatch.undo()
-        d = torch.load(tmp_path / "lost.pt", weights_only=True)
+        d = off.load_shard(tmp_path / "lost.pt")
         assert d["valid_ep"][:, 0].tolist() == [True] * 4 + [False] * 2
         assert d["kit_world"].tolist() == [0, 1]
         assert d["kit_end_th"].tolist() == [4, 6]

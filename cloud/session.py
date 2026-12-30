@@ -65,10 +65,10 @@ def choose_workers(args) -> int:
 
 
 def record(args, workers) -> list[Path]:
-    """60% of the islands are 64x64, 20% are 96x96 and 20% are 128x128. Every fourth shard has Frontier Raids."""
+    """--mix shares the islands between 64x64, 96x96 and 128x128. Every fourth shard has Frontier Raids."""
     jobs, seed = [], args.first_seed
-    for map_size, share, size in ((64, 0.6, 32), (96, 0.2, 16), (128, 0.2, 16)):
-        for i in range(max(1, round(args.islands * share / size))):
+    for map_size, share, size in zip((64, 96, 128), args.mix, (32, 16, 16)):
+        for i in range(max(1, round(args.islands * share / size)) if share else 0):
             jobs.append(dict(teacher_path=args.checkpoint, out_path=args.shards / f"g2_{map_size}_{i:03d}.pt",
                              seeds=list(range(seed, seed + size)), map_size=map_size, thoughts=args.thoughts,
                              kit_noise_scale=0.7, sample_kit=True, frontier_raids=i % 4 == 3, log_every=0,
@@ -98,7 +98,7 @@ def train(args, size, shards) -> Path:
     out = args.out / f"{size}.pt"
     if out.exists():
         return out
-    live = sum(int(torch.load(p, map_location="cpu", weights_only=True, mmap=True)["valid_ep"].sum()) for p in shards)
+    live = sum(int(offline.load_shard(p, mmap=True, names=("valid_ep",))["valid_ep"].sum()) for p in shards)
     accum, batch, chunk = 4, args.batch_size, 64
     steps = max(4, math.ceil(args.epochs * live / (accum * batch * chunk)))
     warm = max(1, steps // 8)
@@ -111,6 +111,8 @@ def train(args, size, shards) -> Path:
     start = dict(donor_ckpt=None, resume_from=args.checkpoint) if size == "xl" else dict(donor_ckpt=args.checkpoint)
     if size == "large" and args.distill:
         start = dict(donor_ckpt=None, resume_from=distill(args, size))
+    elif size == brain.save_size(args.checkpoint):
+        start = dict(donor_ckpt=None, resume_from=args.checkpoint)
     offline.train_xxl_awr(
         shards, out_path=out, size=size, **start,
         phase1_steps=warm, phase2_steps=steps - warm, grad_accum=accum, batch_size=batch, chunk_len=chunk, lr=args.lr,
@@ -124,6 +126,13 @@ def _los(difference, rng) -> float:
     return float(((means > 0).mean() + 0.5 * (means == 0).mean()) * 100)
 
 
+def _answers(result, job) -> bool:
+    """Whether an older result is of the same brain under the same conditions."""
+    return (Path(result["checkpoint"]).resolve() == Path(job["path"]).resolve() and result["map_size"] == job["map_size"]
+            and result["ticks"] == job["ticks"] and result["kit_scale"] == job.get("kit_scale", 1.0) and not result["frontier_raids"]
+            and [row["island"] for row in result["islands"]] == list(job["islands"]))
+
+
 def compare(args, workers, brains):
     path = args.out / "evaluation.json"
     if not path.exists():
@@ -133,11 +142,15 @@ def compare(args, workers, brains):
                 names.append(f"{name} 64 {'kits' if kits else 'no kits'}")
                 jobs.append(dict(path=checkpoint, islands=EVAL_ISLANDS[:args.eval_islands], map_size=64, ticks=args.eval_ticks,
                                  use_starter_kits=True, kit_scale=kits))
-            for map_size in (96, 128):
+            for map_size in (size for size, share in zip((96, 128), args.mix[1:]) if share):
                 names.append(f"{name} {map_size} kits")
                 jobs.append(dict(path=checkpoint, islands=EVAL_ISLANDS[:args.eval_islands // 2], map_size=map_size,
                                  ticks=args.eval_ticks, use_starter_kits=True))
-        results = ev.evaluate_many(jobs, workers=workers)
+        known = [r for p in args.known_eval for r in json.loads(p.read_text()).values()]
+        results = [next((r for r in known if _answers(r, job)), None) for job in jobs]
+        missing = [i for i, r in enumerate(results) if r is None]
+        for i, r in zip(missing, ev.evaluate_many([jobs[i] for i in missing], workers=workers)):
+            results[i] = r
         partial = path.with_suffix(".partial")
         partial.write_text(json.dumps(dict(zip(names, results))))
         partial.replace(path)
@@ -158,8 +171,10 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--checkpoint", type=Path, required=True)
     p.add_argument("--out", type=Path, required=True, help="small results: checkpoints, training state and reports")
-    p.add_argument("--shards", type=Path, required=True, help="recorded islands, about 12 MB each")
+    p.add_argument("--shards", type=Path, required=True, help="recorded islands, about 1 MB each")
     p.add_argument("--islands", type=int, default=2560)
+    p.add_argument("--mix", type=float, nargs=3, default=(0.6, 0.2, 0.2), help="shares of 64x64, 96x96 and 128x128 islands")
+    p.add_argument("--pool", nargs="*", default=[], help="older recordings to train on as well, such as saves/v25_l_gen1/shards/g2_64_*.pt")
     p.add_argument("--thoughts", type=int, default=2500)
     p.add_argument("--epochs", type=float, default=2.5)
     p.add_argument("--batch-size", type=int, default=4)
@@ -172,6 +187,7 @@ def main():
     p.add_argument("--try-workers", type=int, nargs="+", default=[4, 8, 16, 24, 32])
     p.add_argument("--bench-seconds", type=float, default=15)
     p.add_argument("--eval-islands", type=int, default=128)
+    p.add_argument("--known-eval", type=Path, nargs="*", default=[], help="older evaluation.json files whose results may be reused")
     p.add_argument("--eval-ticks", type=int, default=20000)
     args = p.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
@@ -188,8 +204,8 @@ def main():
         status("choosing the number of workers")
         workers = choose_workers(args)
         status(f"recording with {workers} workers")
-        shards = record(args, workers)
-        brains = {"gen1": args.checkpoint}
+        shards = record(args, workers) + sorted(p for pattern in args.pool for p in Path().glob(pattern))
+        brains = {"gen1": args.checkpoint}  # gen1 is the recorder in every comparison
         for size in args.sizes:
             status(f"training {size}")
             brains[size] = train(args, size, shards)

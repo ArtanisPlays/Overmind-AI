@@ -165,12 +165,12 @@ class Nursery(offline._RecordingHive):
         return {name: np.concatenate([o[name] for o in out]) for name in out[0]} if out else None
 
 
-def _nurse(pipe, checkpoint, seeds, map_size, device):
-    hive = Nursery(checkpoint, seeds, map_size, device)
+def _nurse(pipe, hive_class, part, checkpoint, seeds, map_size, device):
+    hive = hive_class(checkpoint, seeds, map_size, device)
     try:
         while (order := pipe.recv()) is not None:
-            minds, thoughts = order
-            hive.brain.minds.load_state_dict(minds)
+            weights, thoughts = order
+            getattr(hive.brain, part).load_state_dict(weights)
             pipe.send(hive.live(thoughts))
     finally:
         hive.pool.shutdown()
@@ -192,20 +192,24 @@ def turn(land, body, step, quarter, flip):
 class School:
     """Worker processes with islands, and the learner."""
 
+    hive_class, part = Nursery, "minds"  # who lives on the islands, and which nets of the brain learn
+
     def __init__(self, checkpoint, workers=4, islands=32, map_size=64, seed=50000, lr=5e-4, device=None):
         self.device = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
         self.data = b.read_checkpoint(checkpoint, "cpu")
         self.brain = b.Brain(b.save_size(checkpoint)).to(self.device)
         self.brain.load_state_dict(self.data["brain"])
-        self.brain.cold_start_minds()
-        self.opt = torch.optim.Adam(self.brain.minds.parameters(), lr, eps=1e-5)
+        self.students = getattr(self.brain, self.part)
+        if self.part == "minds":
+            self.brain.cold_start_minds()
+        self.opt = torch.optim.Adam(self.students.parameters(), lr, eps=1e-5)
         context = get_context("spawn")
         self.pipes, self.nurses = [], []
         with _worker_environment(2):
             for i in range(workers):
                 mine, theirs = context.Pipe()
                 seeds = list(range(seed + 1000 * i, seed + 1000 * i + islands))
-                nurse = context.Process(target=_nurse, args=(theirs, checkpoint, seeds, map_size, str(self.device)), daemon=True)
+                nurse = context.Process(target=_nurse, args=(theirs, self.hive_class, self.part, checkpoint, seeds, map_size, str(self.device)), daemon=True)
                 nurse.start()
                 theirs.close()
                 self.pipes.append(mine)
@@ -218,9 +222,9 @@ class School:
         return lived
 
     def _play(self, thoughts):
-        minds = {k: v.detach().cpu() for k, v in self.brain.minds.state_dict().items()}
+        weights = {k: v.detach().cpu() for k, v in self.students.state_dict().items()}
         for pipe in self.pipes:
-            pipe.send((minds, thoughts))
+            pipe.send((weights, thoughts))
         parts = [part for part in (pipe.recv() for pipe in self.pipes) if part is not None]
         if sum(len(p["step"]) for p in parts) < 32 * len(self.pipes):
             return None
@@ -262,13 +266,14 @@ class School:
     def _learn(self, loss):
         self.opt.zero_grad(set_to_none=True)
         loss.backward()
-        torch.nn.utils.clip_grad_norm_(self.brain.minds.parameters(), 0.5)
+        torch.nn.utils.clip_grad_norm_(self.students.parameters(), 0.5)
         self.opt.step()
 
     def save(self, path):
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
-        data = {"version": b.SAVE_VERSION, "drone_policy": "kit", "crawl": True, "map_size": self.data.get("map_size", 64),
+        data = {"version": b.SAVE_VERSION, "drone_policy": "kit", "crawl": self.part == "minds" or self.data["crawl"],
+                "voice": self.part == "voices" or self.data["voice"], "map_size": self.data.get("map_size", 64),
                 "brain": self.brain.state_dict(), "rounds": int(self.data.get("rounds", 0))}
         torch.save(data, path.with_suffix(".partial"))
         path.with_suffix(".partial").replace(path)

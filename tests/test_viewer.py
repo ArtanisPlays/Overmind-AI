@@ -202,6 +202,7 @@ def test_starter_kit_mode_draws_rallies_instead_of_moods(viewer, monkeypatch):
     hive.node_kit_active[0, 1] = hive.node_has_rally[0, 1] = True
     hive.node_last_review[0, 1] = 0
     hive.node_rally[0, 1, :, :, 0] = 0.8
+    hive.node_goal[0, 1, 0] = 20, 30  # its voice calls workers there
     assert hive.kit_rally_field(role=1)[..., 0].min() == np.float32(0.8)
     assert not hive.kit_rally_field(role=2).any() and not hive.kit_rally_field(role=0).any()
     monkeypatch.setattr(Hive, "tactical_moods", property(lambda _: pytest.fail("stale FiLM voice was shown")))

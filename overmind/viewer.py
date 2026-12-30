@@ -660,6 +660,12 @@ class Viewer:
                     a, b = point(y + dy * reach, x + dx * reach)
                     pygame.draw.line(self.screen, color, point(y, x), (a, b), 1)
                     pygame.draw.circle(self.screen, color, (a, b), 2)
+        # The Cerebrates' own voices: a line from each nest to the spot it calls workers or fighters to.
+        for ni, caste in zip(*np.nonzero(hive.node_goal[0, :, :, 0] >= 0)):
+            if self.kit_role() in (None, int(s.n_role[ni])):
+                a, b = point(s.n_y[ni], s.n_x[ni]), point(*map(float, hive.node_goal[0, ni, caste]))
+                pygame.draw.line(self.screen, (MINT, FIGHTER)[caste], a, b, 2)
+                pygame.draw.circle(self.screen, (MINT, FIGHTER)[caste], b, 6, 2)
         kits, rallies = int(hive.node_kit_active[0].sum()), int((hive.node_has_rally[0] & s.n_alive).sum())
         who = ("All broods together", *w.BROOD_LABELS)[k]
         self.card(["STARTER-KITS" if hive.overmind_on else "OVERMIND MUTED", f"{who}    /    K for next brood",

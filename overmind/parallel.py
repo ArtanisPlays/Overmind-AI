@@ -88,7 +88,7 @@ def _short_name(teacher) -> str:
 
 def _existing_meta(job: dict) -> dict:
     """Metadata of a shard that is already on disk, or an error if it was recorded with other settings."""
-    meta = torch.load(job["out_path"], map_location="cpu", weights_only=True, mmap=True)["meta"]
+    meta = offline.load_shard(job["out_path"], mmap=True, names=("meta",))["meta"]
     saved = {"place_explore": 0.0, **meta, "teacher": _short_name(meta["teacher"])}
     different = {key: (saved.get(key), want) for key, want in _recipe(job).items() if saved.get(key) != want}
     if different:

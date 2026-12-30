@@ -64,7 +64,7 @@ def _step_island(run_seed, island_id, world, cache, actions, signals, reward, do
 
 class Trial(Hive):
     def __init__(self, path, islands, seed, device=None, map_size=None, episode_ticks=EPISODE_TICKS,
-                 *, overmind_on=True, use_starter_kits=None, kit_scale=1.0, crawl=None):
+                 *, overmind_on=True, use_starter_kits=None, kit_scale=1.0, crawl=None, voice=None):
         self.islands = tuple(islands)
         self.kit_scale = float(kit_scale)
         self._eval_seed = int(seed)
@@ -78,6 +78,8 @@ class Trial(Hive):
         self._adopt_drone_policy(data)
         if crawl is not None:
             self.crawl = bool(crawl)
+        if voice is not None:
+            self.voice = bool(voice)
         self.set_learning(False)
         self.overmind_on = bool(overmind_on)
         self.genomes = [[], []]
@@ -113,6 +115,14 @@ class Trial(Hive):
             noise = torch.stack(gumbels, dim=0).to(device=logp.device, dtype=logp.dtype)
             return (logp + noise).argmax(-1)
         return super()._sample(logp)
+
+    def _choose_calls(self, logp, worth, inputs):
+        """Every Cerebrate has its own random stream, whatever other islands are in the batch."""
+        noise = np.empty(tuple(logp.shape), np.float32)
+        for row, (k, i) in zip(noise, inputs[0]):
+            row[:] = np.random.default_rng(_island_rng_seed(self._eval_seed, self.islands[k], int(self.worlds[k].clock[w.TICK]),
+                                                            100 + i)).gumbel(size=row.shape)
+        return (logp + torch.from_numpy(noise).to(logp.device)).argmax(-1)
 
     def _review_node_kits(self, n, *args):
         super()._review_node_kits(n, *args)
@@ -174,10 +184,10 @@ class Trial(Hive):
 
 def _run_trial(path, ticks=EPISODE_TICKS, islands=ISLANDS, seed=7, device=None, *,
                reveal=False, map_size=None, episode_ticks=EPISODE_TICKS, muted=False,
-               use_starter_kits=None, frontier_raids=False, kit_scale=1.0, crawl=None):
+               use_starter_kits=None, frontier_raids=False, kit_scale=1.0, crawl=None, voice=None):
     """Live through some islands together and return what _summarise needs."""
     trial = Trial(path, islands, seed, device, map_size=map_size, episode_ticks=episode_ticks,
-                  overmind_on=not muted, use_starter_kits=use_starter_kits, kit_scale=kit_scale, crawl=crawl)
+                  overmind_on=not muted, use_starter_kits=use_starter_kits, kit_scale=kit_scale, crawl=crawl, voice=voice)
     population = np.zeros(len(trial.worlds))
     lived_ticks = np.zeros(len(trial.worlds), dtype=np.int64)
     raids = FrontierRaids(trial.worlds) if frontier_raids else None
@@ -230,7 +240,7 @@ def _run_trial(path, ticks=EPISODE_TICKS, islands=ISLANDS, seed=7, device=None, 
     about = {
         "checkpoint": str(path), "size": trial.size, "map_size": trial.map_size,
         "episode_ticks": trial.episode_ticks, "ticks": ticks, "seed": seed,
-        "frontier_raids": frontier_raids, "kit_scale": trial.kit_scale, "crawl": trial.crawl,
+        "frontier_raids": frontier_raids, "kit_scale": trial.kit_scale, "crawl": trial.crawl, "voice": trial.voice,
         "muted": bool(muted), "reveal_at_start": reveal, "drone_policy": trial.drone_policy,
         "candidate_spectral_radius": torch.linalg.eigvals(candidate.cpu().double()).abs().max().item(),
     }
@@ -288,7 +298,7 @@ def evaluate(path, ticks=EPISODE_TICKS, islands=ISLANDS, seed=7, device=None, **
 
     Drones follow the checkpoint's saved drone policy unless use_starter_kits forces kits (True) or templates (False).
     kit_scale multiplies the raw Starter-Kits, so 0 shows how the drones do without them.
-    crawl=False keeps Cerebrates where they hatched, whatever the checkpoint learned.
+    crawl=False keeps Cerebrates where they hatched, and voice=False keeps them silent, whatever the checkpoint learned.
     """
     return _summarise([_run_trial(path, ticks, islands, seed, device, **options)])
 
