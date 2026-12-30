@@ -66,18 +66,32 @@ def choose_workers(args) -> int:
 
 def record(args, workers) -> list[Path]:
     """60% of the islands are 64x64, 20% are 96x96 and 20% are 128x128. Every fourth shard has Frontier Raids."""
-    jobs, seed = [], FIRST_SEED
+    jobs, seed = [], args.first_seed
     for map_size, share, size in ((64, 0.6, 32), (96, 0.2, 16), (128, 0.2, 16)):
         for i in range(max(1, round(args.islands * share / size))):
             jobs.append(dict(teacher_path=args.checkpoint, out_path=args.shards / f"g2_{map_size}_{i:03d}.pt",
                              seeds=list(range(seed, seed + size)), map_size=map_size, thoughts=args.thoughts,
-                             kit_noise_scale=0.7, sample_kit=True, frontier_raids=i % 4 == 3, log_every=0))
+                             kit_noise_scale=0.7, sample_kit=True, frontier_raids=i % 4 == 3, log_every=0,
+                             # 64x64 rarely has a second place where a Cerebrate could live
+                             place_explore=0.0 if map_size == 64 else 0.25))
             seed += size
     metas = parallel.record_shards(jobs, workers=workers)
     (args.out / "recording.json").write_text(json.dumps(metas))
-    print(f"  {len(jobs)} shards, {seed - FIRST_SEED} islands, mean acquired {np.mean([m['mean_ep_acquired'] for m in metas]):.0f}",
+    print(f"  {len(jobs)} shards, {seed - args.first_seed} islands, mean acquired {np.mean([m['mean_ep_acquired'] for m in metas]):.0f}",
           flush=True)
     return [job["out_path"] for job in jobs]
+
+
+def distill(args, size) -> Path:
+    """A smaller Overmind first copies the recorder's brain on games that are already on disk."""
+    out = args.out / f"{size}_copy.pt"
+    if not out.exists():
+        shards = sorted(p for folder in args.distill for p in folder.glob("*.pt"))
+        offline.train_xxl_awr(
+            shards, args.checkpoint, out, size=size, teacher_ckpt=args.checkpoint, kl_weight=1.0, policy_scale=0.0,
+            refresh_forecasts=True, phase1_steps=0, phase2_steps=args.distill_steps, grad_accum=4, batch_size=args.batch_size,
+            chunk_len=64, lr=3e-4, kit_lr_mult=2.0, freeze_kit_std=True, seed=2501, final_calibration=False)
+    return out
 
 
 def train(args, size, shards) -> Path:
@@ -95,6 +109,8 @@ def train(args, size, shards) -> Path:
     # XL continues from the recorder's brain. XXL starts with a fresh Overmind and no teacher, so that it can find
     # its own strategies. It only takes over the drone and Cerebrate nets, which this training doesn't touch.
     start = dict(donor_ckpt=None, resume_from=args.checkpoint) if size == "xl" else dict(donor_ckpt=args.checkpoint)
+    if size == "large" and args.distill:
+        start = dict(donor_ckpt=None, resume_from=distill(args, size))
     offline.train_xxl_awr(
         shards, out_path=out, size=size, **start,
         phase1_steps=warm, phase2_steps=steps - warm, grad_accum=accum, batch_size=batch, chunk_len=chunk, lr=args.lr,
@@ -130,7 +146,7 @@ def compare(args, workers, brains):
     rng = np.random.default_rng(0)
     for name, a in acquired.items():
         print(f"  {name:18s} mean {a.mean():6.0f} +- {1.96 * a.std(ddof=1) / len(a) ** 0.5:4.0f}  median {np.median(a):6.0f}  n={len(a)}")
-    pairs = [(f"{x} {m} kits", f"{y} {m} kits") for m in (64, 96, 128) for x, y in (("xl", "gen1"), ("xxl", "gen1"), ("xxl", "xl"))]
+    pairs = [(f"{x} {m} kits", f"{y} {m} kits") for m in (64, 96, 128) for x, y in (("large", "gen1"), ("xl", "gen1"), ("xxl", "gen1"), ("xxl", "xl"))]
     pairs += [(f"{x} 64 kits", f"{x} 64 no kits") for x in brains]
     for x, y in pairs:
         if x in acquired and y in acquired:
@@ -149,7 +165,10 @@ def main():
     p.add_argument("--batch-size", type=int, default=4)
     p.add_argument("--lr", type=float, default=2.5e-4)
     p.add_argument("--save-every", type=int, default=100)
-    p.add_argument("--sizes", nargs="+", default=["xxl"], choices=("xl", "xxl"))
+    p.add_argument("--sizes", nargs="+", default=["xxl"], choices=("large", "xl", "xxl"))
+    p.add_argument("--distill", type=Path, nargs="*", default=[], help="folders of older shards on which L first copies the recorder")
+    p.add_argument("--distill-steps", type=int, default=800)
+    p.add_argument("--first-seed", type=int, default=FIRST_SEED)
     p.add_argument("--try-workers", type=int, nargs="+", default=[4, 8, 16, 24, 32])
     p.add_argument("--bench-seconds", type=float, default=15)
     p.add_argument("--eval-islands", type=int, default=128)

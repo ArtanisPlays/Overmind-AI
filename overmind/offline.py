@@ -1407,6 +1407,7 @@ def train_xxl_awr(
     elif donor_ckpt is not None:
         donor = b.read_checkpoint(donor_ckpt, "cpu")
         rounds_base = int(donor.get("rounds", 0))
+        crawls = donor["crawl"]
         own_sd = brain.state_dict()
         copied = 0
         for k, v in donor["brain"].items():
