@@ -29,6 +29,7 @@ from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 import math
 import os
+from pathlib import Path
 import warnings
 
 import numpy as np
@@ -41,8 +42,8 @@ from . import world as w
 
 torch.set_float32_matmul_precision("high")  # plenty for this, and noticeably faster
 
-SAVE_VERSION = 24  # 24: Compact 34-float equivariant Brood Starter-Kits (13 Worker + 11 Fighter + 10 Cerebrate field, zero dead dims).
-LOADABLE_VERSIONS = (13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, SAVE_VERSION)
+SAVE_VERSION = 25  # 25: the Overmind sends Cerebrates places and their own minds crawl there. 24: Compact 34-float equivariant Brood Starter-Kits (13 Worker + 11 Fighter + 10 Cerebrate field, zero dead dims).
+LOADABLE_VERSIONS = (13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, SAVE_VERSION)
 # 7: 4 identical strains. 8: fixed 4 morphs. 9: continuous egg traits + micro.
 # 10: swarm awareness + human colonies + GRU guardrail. 11: topographic elevation + day/night rhythms.
 # 12: Darwinian human camp lineages + archipelago gene pool. 13: 256x256 continent + Cerebrate tactical sub-brains.
@@ -129,6 +130,17 @@ KIT_HIDDEN = 256  # Overmind per-node kit generator hidden width
 DRONE_POLICIES = ("kit", "legacy")  # which drones a checkpoint was trained for: Starter-Kits or per-morph template nets
 NODE_KIT_FEAT_DIM = 5 + w.CEREBRATE_BROODS  # is_core, hp_frac, age_frac, log1p_inflow/4, brood_pop/20, role_oh(3)
 GRADE_MEM_DIM = 14  # global(5) + regional(4) + local_pulse(2) + worth_now(2) + core_baseline(1)
+# Crawling: with every kit the Overmind orders a Cerebrate to a region (or to stay), and its own mind walks there.
+PLACE_WIDTH = 64
+PLACE_STAY = 3.0  # a newborn Overmind leaves Cerebrates where they hatched
+MIND_VIEW = 9  # fine cells (36 tiles) across that a Cerebrate considers
+MIND_WIDTH = 16
+MIND_HIDDEN = 48
+MIND_CHANNELS = (0, 1, 2, 3, 5, 6, w.NEST_CHANNEL, w.FIGHTER_CHANNEL, w.CASUALTY_CHANNEL, w.COMBAT_CHANNEL, w.COLONY_CHANNEL,
+                 w.ELEVATION_CHANNEL, w.N_CHANNELS, w.N_CHANNELS + 1, w.N_CHANNELS + 2)  # ...then freshness, rain, storm
+MIND_SCALARS = 9  # order (dy, dx, distance, any), hp, age, inflow, own drones, own fighters
+MIND_STEPS = ((0, 0), (-1, 0), (-1, 1), (0, 1), (1, 1), (1, 0), (1, -1), (0, -1), (-1, -1))  # stay, then clockwise
+MIND_TEMPLATE = Path(__file__).with_name("cerebrate_mind.pt")  # what every newborn Cerebrate mind starts from
 MOODS = 3
 DRONE_CALLS = 1 + 2 * w.STRAINS  # loaded workers, then empty workers and fighters by brood banner
 NODE_CALLS = w.CEREBRATE_BROODS  # migration vectors for Cerebrates of Brood I, II, III
@@ -494,6 +506,11 @@ class Overmind(nn.Module):
             nn.Linear(KIT_HIDDEN, KIT_DIM),
         )
         self.kit_logstd = nn.Parameter(torch.full((KIT_DIM,), KIT_LOGSTD_INIT))
+        self.place_query = nn.Sequential(nn.Linear(kit_in_dim - KIT_DIM, KIT_HIDDEN), nn.SiLU(), nn.Linear(KIT_HIDDEN, PLACE_WIDTH))
+        self.place_key = nn.Linear(width, PLACE_WIDTH)
+        self.place_stay = nn.Parameter(torch.tensor(PLACE_STAY))
+        nn.init.zeros_(self.place_query[-1].weight)
+        nn.init.zeros_(self.place_query[-1].bias)
         # A newborn Overmind has no preferences: it must earn its influence.
         nn.init.zeros_(self.kit_head[-1].weight)
         nn.init.zeros_(self.kit_head[-1].bias)
@@ -575,6 +592,18 @@ class Overmind(nn.Module):
         mu = self.kit_head(x)
         std = self.kit_logstd.clamp(*KIT_LOGSTD_RANGE).exp()
         return mu, std
+
+    def place_logp(self, whole, regions, node_feat, grade_mem, here, passable):
+        """Where to send each Cerebrate: log-probabilities over all regions. Its own region means stay.
+
+        whole: (N, W). regions: (N, R*R, W). here: (N,) own region. passable: (N, R*R) places it could settle.
+        """
+        rows = torch.arange(len(here), device=here.device)
+        query = self.place_query(torch.cat((whole, regions[rows, here], node_feat, grade_mem), -1))
+        logits = (query[:, None] * self.place_key(regions)).sum(-1) / PLACE_WIDTH ** 0.5
+        own = F.one_hot(here, regions.shape[1]).bool()
+        logits = logits.float() + self.place_stay * own
+        return logits.masked_fill(~(passable | own), -1e9).log_softmax(-1)
 
     def forward(self, views, recall, last=False, *, kv_cache=None, kv_valid=None, reset_mask=None, return_kv=False):
         """views: (time, batch, channels, R, R). recall: (batch, 1 + R*R, memory width).
@@ -787,6 +816,34 @@ class Cerebrate(nn.Module):
         return out / denom
 
 
+class CerebrateMind(nn.Module):
+    """One brood's own mind: it sees the land around the Cerebrate and its order, and decides to stay or crawl."""
+
+    def __init__(self):
+        super().__init__()
+        self.conv1 = nn.Conv2d(len(MIND_CHANNELS), MIND_WIDTH, 3)
+        self.conv2 = nn.Conv2d(MIND_WIDTH, MIND_WIDTH, 3, stride=2)
+        side = (MIND_VIEW - 2 - 3) // 2 + 1
+        self.body = nn.Linear(MIND_WIDTH * side * side + MIND_SCALARS, MIND_HIDDEN)
+        self.step = nn.Linear(MIND_HIDDEN, len(MIND_STEPS))
+        self.worth = nn.Linear(MIND_HIDDEN, 1)
+        nn.init.zeros_(self.step.weight)
+        nn.init.zeros_(self.worth.weight)
+        with torch.no_grad():
+            self.step.bias.zero_()
+            self.step.bias[0] = 1.0  # knows nothing yet, so it stays
+
+    def forward(self, land, body):
+        h = F.silu(self.conv2(F.silu(self.conv1(land)))).flatten(1)
+        h = F.silu(self.body(torch.cat((h, body), 1)))
+        return self.step(h).log_softmax(-1), self.worth(h)[:, 0]
+
+
+def passable_regions(near):
+    """Regions (..., R*R) the hive knows as land. near: (..., channels, R, R) in the Overmind's view."""
+    return ((near[..., 0, :, :] < 0.45) & (near[..., w.N_CHANNELS, :, :] > 0.005)).flatten(-2)
+
+
 class Brain(nn.Module):
     """Per-morph-template drone reflexes (W0, W1, F0, F1, F2), pure-macro Overmind, and 3 Brood Cerebrates."""
 
@@ -805,6 +862,8 @@ class Brain(nn.Module):
                                      nn.Linear(TEACHER, 2))
         self.overmind = Overmind(size)
         self.cerebrate = Cerebrate()
+        self.minds = nn.ModuleList([CerebrateMind() for _ in range(w.CEREBRATE_BROODS)])
+        self.cold_start_minds()
         self.cold_start_drones()
 
         # Each action needs one sense to be true; moving needs only the constant below.
@@ -831,6 +890,25 @@ class Brain(nn.Module):
                 nn.init.zeros_(self.t_act_b[k])
                 nn.init.orthogonal_(self.t_sig_w[k], 0.01)
                 nn.init.zeros_(self.t_sig_b[k])
+
+    def cold_start_minds(self):
+        """Give every brood the same basic instincts: walk where the Overmind says, and mind the soldiers."""
+        if MIND_TEMPLATE.exists():
+            template = torch.load(MIND_TEMPLATE, map_location="cpu", weights_only=True)
+            for mind in self.minds:
+                mind.load_state_dict(template)
+
+    def think_of_steps(self, land, body, brood):
+        """Step log-probabilities and worth for Cerebrates of mixed broods (0-based)."""
+        logp = torch.zeros((len(brood), len(MIND_STEPS)), device=land.device)
+        worth = torch.zeros(len(brood), device=land.device)
+        for b_idx, mind in enumerate(self.minds):
+            rows = (brood == b_idx).nonzero()[:, 0]
+            if len(rows):
+                own_logp, own_worth = mind(land[rows], body[rows])
+                logp = logp.index_copy(0, rows, own_logp.float())
+                worth = worth.index_copy(0, rows, own_worth.float())
+        return logp, worth
 
     def cold_start_cerebrates(self):
         """Re-initialize all 3 Brood Cerebrate nets with strictly silent zero-init heads."""
@@ -1498,7 +1576,7 @@ class _ThoughtGraph:
 NODE_KIT_STATE = (
     "node_kit_raw", "node_kit_active", "node_kit_birth_brood", "node_last_review",
     "node_grade_mem", "node_grade_raw", "node_prev_acq", "node_prev_worth", "node_prev_reg_worth",
-    "node_prev_pop", "node_reg_acq_acc", "node_reviews",
+    "node_prev_pop", "node_reg_acq_acc", "node_reviews", "node_dest",
 )
 
 
@@ -1613,7 +1691,10 @@ class Hive:
         self.use_starter_kits = USE_STARTER_KITS if use_starter_kits is None else bool(use_starter_kits)
         self.sample_kits = False
         self.kit_noise_scale = 1.0
+        self.crawl = False  # whether Cerebrates may move. Follows the checkpoint: older brains never learned to
+        self.place_explore = 0.0  # share of orders sent to a random region while recording
         self.freeze_overmind = False
+        self._mind_channels = torch.tensor(MIND_CHANNELS, device=self.device)
         self._cereb_w_ch = torch.tensor(CEREB_W_CHANNELS, device=self.device, dtype=torch.long)
         self._cereb_f_ch = torch.tensor(CEREB_F_CHANNELS, device=self.device, dtype=torch.long)
         centers = torch.arange(self.n_fine, device=self.device, dtype=torch.float32) * CEREBRATE_CELL + CEREBRATE_CELL * 0.5
@@ -1710,6 +1791,7 @@ class Hive:
         if override is None:
             override = self._starter_kits_override
         self.use_starter_kits = data["drone_policy"] == "kit" if override is None else bool(override)
+        self.crawl = bool(data["crawl"])
 
     def _init_node_kit_state(self, count: int):
         """Allocate per-world, per-node Starter-Kit DNA, Grade Memory, and local Cerebrate rally buffers."""
@@ -1730,6 +1812,8 @@ class Hive:
         self.node_rally = np.zeros((count, w.MAX_NODES, self.n_fine, self.n_fine, 4), dtype=np.float32)
         self.node_has_rally = np.zeros((count, w.MAX_NODES), dtype=np.bool_)
         self._last_kit_events = []
+        self.node_dest = np.full((count, w.MAX_NODES), -1, dtype=np.int64)  # ordered region, -1 = none
+        self.node_places = np.zeros((count, w.MAX_NODES, self.n_regions ** 2), dtype=np.bool_)  # what it could choose from
 
     def _reset_node_kit_world(self, k: int):
         self.node_kit_raw[k].fill(0.0)
@@ -1747,6 +1831,7 @@ class Hive:
         self.node_reviews[k].fill(0)
         self.node_rally[k].fill(0.0)
         self.node_has_rally[k].fill(False)
+        self.node_dest[k].fill(-1)
 
     def _retire_node_kits(self, n: int):
         """Drop kits that are not driving drones, so every living node gets a fresh one once kits act again."""
@@ -1952,6 +2037,7 @@ class Hive:
             self.node_kit_exec[wi, ni] = kit_exec_np[idx]
             self.node_last_review[wi, ni] = tick
             self._last_kit_events.append((wi, ni, reg_idx, nf, gm_copy, prev_k, kit_raw_np[idx].copy()))
+        self._order_places(pending, whole, thought_tok)
 
     @torch.no_grad()
     def _compute_kit_cereb_fields(self, n: int, fine_obs: torch.Tensor):
@@ -2376,6 +2462,10 @@ class Hive:
             s.n_pull.fill(0.0)
         if not self.overmind_on:
             return
+        if self.kits_live:
+            if self.crawl and self.cerebrates_on:
+                self._crawl(n)
+            return
         w_idx, n_idx, roles, coords = [], [], [], []
         for k, s in enumerate(worlds):
             for node in range(1, w.MAX_NODES):
@@ -2394,6 +2484,87 @@ class Hive:
                         torch.tensor(roles, dtype=torch.long, device=self.device)].cpu().numpy()
         for k, node, pull in zip(w_idx, n_idx, pulls):
             worlds[k].n_pull[node] = pull
+
+    def _mind_inputs(self, n):
+        """What every living Cerebrate sees and feels: (nodes, land, body, brood), or None without Cerebrates."""
+        nodes = [(k, i) for k, s in enumerate(self.worlds[:n]) if not s.clock[w.DEFEATED]
+                 for i in np.flatnonzero(s.n_alive[1:]) + 1]
+        if not nodes:
+            return None
+        body = np.zeros((len(nodes), MIND_SCALARS), np.float32)
+        cells, brood = np.zeros((len(nodes), 3), np.int64), np.zeros(len(nodes), np.int64)
+        for j, (k, i) in enumerate(nodes):
+            s = self.worlds[k]
+            y, x = int(s.n_y[i]), int(s.n_x[i])
+            dest = int(self.node_dest[k, i])
+            if dest >= 0 and dest != (y // REGION) * self.n_regions + x // REGION:
+                dy = (dest // self.n_regions + 0.5) * REGION - y
+                dx = (dest % self.n_regions + 0.5) * REGION - x
+                far = max(1e-6, math.hypot(dy, dx))
+                body[j, :4] = dy / far, dx / far, min(1.0, far / 64), 1.0
+            own = s.u_alive & (s.u_owner == i)
+            body[j, 4:] = (s.n_hp[i] / w.OUTPOST_HP, min(1.0, s.n_age[i] / w.YEAR), math.log1p(max(0.0, float(s.n_inflow[i]))) / 4,
+                           min(2.0, own.sum() / 20), min(2.0, (own & (s.u_kind == w.FIGHTER)).sum() / 10))
+            cells[j] = k, y // CEREBRATE_CELL, x // CEREBRATE_CELL
+            brood[j] = max(1, min(w.CEREBRATE_BROODS, int(s.n_role[i]))) - 1
+        margin = MIND_VIEW // 2
+        view = F.pad(self.fine_view[:n, self._mind_channels], (margin,) * 4)
+        view[:, 0] = 1.0  # beyond the edge counts as blocked
+        view[:, 0, margin:-margin, margin:-margin] = self.fine_view[:n, 0]
+        at = torch.from_numpy(cells).to(self.device)
+        span = torch.arange(MIND_VIEW, device=self.device)
+        land = view[at[:, 0, None, None], :, (at[:, 1, None] + span)[:, :, None], (at[:, 2, None] + span)[:, None, :]]
+        return nodes, land.permute(0, 3, 1, 2), torch.from_numpy(body).to(self.device), torch.from_numpy(brood).to(self.device)
+
+    def _choose_steps(self, logp, worth, inputs):
+        """The steps Cerebrates take, as indices into MIND_STEPS."""
+        return logp.argmax(-1)
+
+    def _crawl(self, n):
+        """Every Cerebrate looks around, remembers its order and decides on its next steps."""
+        inputs = self._mind_inputs(n)
+        if inputs is None:
+            return
+        nodes, land, body, brood = inputs
+        with torch.no_grad():
+            logp, worth = self.brain.think_of_steps(land, body, brood)
+        for (k, i), step in zip(nodes, self._choose_steps(logp, worth, inputs).tolist()):
+            dy, dx = MIND_STEPS[step]
+            far = max(1.0, math.hypot(dy, dx))
+            self.worlds[k].n_pull[i] = dy / far, dx / far
+
+    def _roomy_regions(self, wi, ni):
+        """Regions whose middle is far enough from every other nest for a Cerebrate to settle there."""
+        s = self.worlds[wi]
+        others = s.n_alive.copy()
+        others[ni] = False
+        middle = (np.arange(self.n_regions) + 0.5) * REGION
+        dy = middle[:, None, None] - s.n_y[others]
+        dx = middle[None, :, None] - s.n_x[others]
+        return (np.hypot(dy, dx) >= w.CEREBRATE_MIN_SEP).all(-1).ravel()
+
+    def _order_places(self, pending, whole, regions):
+        """With each new kit, tell the Cerebrate which region to live in."""
+        self.node_dest[[p[0] for p in pending], [p[1] for p in pending]] = -1
+        sent = [p for p in pending if p[1] > 0]
+        if not (self.crawl and sent):
+            return
+        worlds = torch.tensor([p[0] for p in sent], device=self.device)
+        here = torch.tensor([p[2] for p in sent], device=self.device)
+        feats, grades = (torch.from_numpy(np.stack([p[i] for p in sent])).to(self.device, whole.dtype) for i in (3, 4))
+        places = passable_regions(self.view[worlds]).cpu().numpy()
+        places &= np.stack([self._roomy_regions(p[0], p[1]) for p in sent])
+        self.node_places[[p[0] for p in sent], [p[1] for p in sent]] = places
+        logp = self.brain.overmind.place_logp(whole[worlds], regions[worlds], feats, grades, here,
+                                              torch.from_numpy(places).to(self.device))
+        dest = logp.argmax(-1)
+        if self.sample_kits:
+            dest = self._sample(logp)
+            if self.place_explore > 0.0:
+                anywhere = self._sample(torch.where(logp > -1e8, 0.0, -1e9))
+                dest = torch.where(torch.rand(len(dest), device=self.device) < self.place_explore, anywhere, dest)
+        for p, region in zip(sent, dest.tolist()):
+            self.node_dest[p[0], p[1]] = region
 
     @torch.no_grad()
     def tick(self):
@@ -3523,6 +3694,7 @@ class Hive:
             {
                 "version": SAVE_VERSION,
                 "drone_policy": self.drone_policy,
+                "crawl": self.crawl,
                 "map_size": self.map_size,
                 "episode_ticks": self.episode_ticks,
                 "brain": self.brain.state_dict(),
@@ -3562,7 +3734,8 @@ class Hive:
     def save_brain(self, path):
         path.parent.mkdir(parents=True, exist_ok=True)
         partial = path.with_suffix(".partial")
-        torch.save({"version": SAVE_VERSION, "drone_policy": self.drone_policy, "map_size": self.map_size,
+        torch.save({"version": SAVE_VERSION, "drone_policy": self.drone_policy, "crawl": self.crawl,
+                    "map_size": self.map_size,
                     "brain": self.brain.state_dict(), "rounds": self.rounds,
                     "lifetime_ticks": int(self.lifetime_ticks)}, partial)
         partial.replace(path)
@@ -3999,6 +4172,11 @@ def read_checkpoint(path, device):
             warnings.warn(f"{path} has Starter-Kits of an incompatible size: reset its kit generator and "
                           f"fell back to its template drones", RuntimeWarning)
             data["drone_policy"] = "legacy"
+    # v25 migration: brains that never crawled get untrained orders and newborn minds, and keep their Cerebrates still.
+    data.setdefault("crawl", False)
+    if "overmind.place_stay" not in b:
+        fresh = Brain(_brain_size(b)).to(device=dev, dtype=dtype).state_dict()
+        b.update({k: v for k, v in fresh.items() if k.startswith(("overmind.place_", "minds."))})
     return data
 
 

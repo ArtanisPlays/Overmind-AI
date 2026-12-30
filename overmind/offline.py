@@ -31,6 +31,7 @@ _FC_ALL_SLICE = slice(14, 14 + 2 * len(b.HORIZONS))
 COLD_START_PROB = 0.45  # share of replay chunks forced to start at the episode opening
 WARMUP_THOUGHTS = 12  # unscored thoughts that rebuild recall in chunks starting mid-episode
 KIT_IW_CAP = 40.0  # ceiling on one kit event's importance weight, relative to the archive mean
+PLACE_SHARE = 0.25  # weight of where Cerebrates are sent, next to the kits they carry
 
 
 def _warmup(chunk_len: int) -> int:
@@ -111,7 +112,7 @@ class _RecordingHive(b.Hive):
                  kit_noise_scale: float = 1.0, map_size: int = w.SIZE,
                  size: str = "standard", episode_ticks: int = b.EPISODE_TICKS,
                  voice_rho: float = 0.85, device: str | None = None,
-                 use_starter_kits: bool | None = None):
+                 use_starter_kits: bool | None = None, place_explore: float = 0.0):
         self.teacher_path = Path(teacher_path) if teacher_path is not None else None
         self.rec_mode = mode
         self.rec_scatter = float(scatter)
@@ -182,6 +183,7 @@ class _RecordingHive(b.Hive):
         self.set_learning(False)
         self.sample_kits = self.rec_sample_kit
         self.kit_noise_scale = self.rec_kit_noise_scale
+        self.place_explore = float(place_explore)
         self.brain.eval()
         self._last_rec_lay = None
         self._last_executed_raw = None
@@ -374,11 +376,13 @@ def record_shard(
     log_every: int = 250,
     use_starter_kits: bool | None = None,
     frontier_raids: bool = False,
+    place_explore: float = 0.0,
 ) -> dict:
     """Roll out a teacher (or fresh brain) over 5-year curriculum episodes and save a v23 replay shard.
 
     The teacher acts with its own saved drone policy. Pass use_starter_kits=True to bootstrap v23 Starter-Kits
     from a pre-v23 teacher. Set frontier_raids=True to allow funded infantry assaults after year one.
+    place_explore sends that share of Cerebrates to a random region, so the archive shows what other places are worth.
     """
     t0 = time.perf_counter()
     ep_ticks = thoughts * b.THOUGHT_EVERY
@@ -386,7 +390,7 @@ def record_shard(
                           sample_lay=sample_lay, sample_kit=sample_kit,
                           kit_noise_scale=kit_noise_scale, map_size=map_size, size=size,
                           episode_ticks=ep_ticks, voice_rho=voice_rho, device=device,
-                          use_starter_kits=use_starter_kits)
+                          use_starter_kits=use_starter_kits, place_explore=place_explore)
     n_w = len(hive.worlds)
     raids = FrontierRaids(hive.worlds) if frontier_raids else None
     n_reg = hive.n_regions
@@ -416,7 +420,7 @@ def record_shard(
     # kit_end_th is exclusive, in [1..T]: a kit issued at thought a and ended at b is credited with thoughts a..b-1.
     open_kit_event = np.full((n_w, w.MAX_NODES), -1, dtype=np.int64)
     kit_th_l, kit_w_l, kit_n_l, kit_reg_l, kit_end_l = [], [], [], [], []
-    kit_nf_l, kit_gm_l, kit_prev_l, kit_z_l = [], [], [], []
+    kit_nf_l, kit_gm_l, kit_prev_l, kit_z_l, kit_dest_l, kit_places_l = [], [], [], [], [], []
 
     try:
         for th in range(thoughts):
@@ -467,6 +471,8 @@ def record_shard(
                         kit_gm_l.append(gm)
                         kit_prev_l.append(prev_k)
                         kit_z_l.append(kit_raw)
+                        kit_dest_l.append(int(hive.node_dest[wi, ni]))
+                        kit_places_l.append(hive.node_places[wi, ni].copy())
                         open_kit_event[wi, ni] = new_ev
             for wi, s in enumerate(hive.worlds):
                 if not defeated_w[wi]:
@@ -506,6 +512,8 @@ def record_shard(
             "kit_grade_mem": torch.from_numpy(np.stack(kit_gm_l)).half(),
             "kit_prev": torch.from_numpy(np.stack(kit_prev_l)).half(),
             "kit_z": torch.from_numpy(np.stack(kit_z_l)).half(),
+            "kit_dest": torch.tensor(kit_dest_l, dtype=torch.int16),
+            "kit_places": torch.from_numpy(np.stack(kit_places_l)),
         }
     else:
         kit_tensors = {}
@@ -533,6 +541,8 @@ def record_shard(
         "sample_kit": bool(hive.sample_kits and hive.kit_noise_scale > 0.0),
         "kit_noise_scale": float(kit_noise_scale),
         "drone_policy": hive.drone_policy,
+        "crawl": hive.crawl,
+        "place_explore": float(place_explore),
         "gamma": gamma,
         "mean_pop": float(buf_pop.float().mean().item()),
         "end_pop": float(buf_pop[-32:].float().mean().item()),
@@ -717,6 +727,11 @@ class ReplayArchive:
         """True when kit events were recorded without exploration noise, so they carry no evidence about kit_logstd."""
         return any(d["kit_by_world"] is not None and d.get("meta", {}).get("sample_kit") is False for d in self.shards)
 
+    @property
+    def has_orders(self) -> bool:
+        """True when Cerebrates were sent places, so that the Overmind can learn where they do well."""
+        return any(d["kit_by_world"] is not None and "kit_dest" in d and bool((d["kit_dest"] >= 0).any()) for d in self.shards)
+
     def _weigh_kit_events(self, cold_start_prob: float):
         """Weigh kit events by inverse inclusion probability (mean 1), so replay favours no part of the episode.
 
@@ -768,7 +783,7 @@ class ReplayArchive:
         nears, globs, globs_t, raws = [], [], [], []
         act_l, knd_l, reg_l, stn_l, mph_l, tz_l, leg_l, mw_l = [], [], [], [], [], [], [], []
         rets, reg_rets, h_targs, advs, masks, v_elites = [], [], [], [], [], []
-        kt_l, kb_l, kn_l, kr_l, knf_l, kgm_l, kprev_l, kz_l, kadv_l, kiw_l = [], [], [], [], [], [], [], [], [], []
+        kt_l, kb_l, kn_l, kr_l, knf_l, kgm_l, kprev_l, kz_l, kadv_l, kiw_l, kd_l, kpl_l = [], [], [], [], [], [], [], [], [], [], [], []
         for bi, idx in enumerate(picks):
             si, wi, max_start, _ = self.windows[int(idx)]
             d = self.shards[si]
@@ -822,6 +837,8 @@ class ReplayArchive:
                             kz_l.append(d["kit_z"][ev_ids])
                             kadv_l.append(d["kit_adv"][ev_ids])
                             kiw_l.append(d["kit_iw"][ev_ids])
+                            kd_l.append(d["kit_dest"][ev_ids].long() if "kit_dest" in d else torch.full((len(ev_ids),), -1))
+                            kpl_l.append(d["kit_places"][ev_ids] if "kit_dest" in d else torch.zeros((len(ev_ids), target_reg ** 2), dtype=torch.bool))
 
         def _stack(lst, dtype=None):
             t = torch.stack(lst, dim=1)
@@ -859,6 +876,8 @@ class ReplayArchive:
             batch["kit_z"] = torch.cat(kz_l, dim=0).to(device, non_blocking=True).float()
             batch["kit_adv"] = torch.cat(kadv_l, dim=0).to(device, non_blocking=True).float()
             batch["kit_iw"] = torch.cat(kiw_l, dim=0).to(device, non_blocking=True).float()
+            batch["kit_dest"] = torch.cat(kd_l, dim=0).to(device, non_blocking=True)
+            batch["kit_places"] = torch.cat(kpl_l, dim=0).to(device, non_blocking=True)
         return batch
 
     def advantages(self) -> dict:
@@ -1254,6 +1273,7 @@ def awr_loss(
             kl_tstd = F.mse_loss(lay_act[5], t_act[5])
             kl_loss = kl_loss + kl_what + 0.5 * kl_where + 0.25 * kl_strain + 0.25 * kl_morph + 0.25 * kl_trait + 0.25 * kl_tstd
 
+    place_loss = torch.zeros((), device=device)
     # 5. Overmind Brood Starter-Kit head (512-tick AlphaZero-style 5-year-valued AWR + optional teacher KL).
     kit_loss = torch.zeros((), device=device)
     if "kit_z" in batch and len(batch["kit_z"]) > 0 and kit_weight > 0.0:
@@ -1279,6 +1299,14 @@ def awr_loss(
         if use_awr:
             kw = kw * torch.exp((beta * batch["kit_adv"]).clamp(-6.0, 6.0)).clamp(0.02, max_weight) / max(kit_w_mean, 1e-4)
         kit_loss = (kw * k_nll).mean() + kit_l2 * per_event(k_mu.square()).mean()
+        # Orders share the kit's grade: how the hive and its forecast did while the Cerebrate followed them.
+        sent = (batch["kit_dest"] >= 0).nonzero()[:, 0] if "kit_dest" in batch else ()
+        if len(sent):
+            st, sb = kt[sent], kb[sent]
+            place_lp = overmind.place_logp(whole_tb[st, sb], thought_tb[st, sb], batch["kit_node_feat"][sent],
+                                           batch["kit_grade_mem"][sent], kr[sent], batch["kit_places"][sent])
+            chosen = place_lp.gather(1, batch["kit_dest"][sent][:, None])[:, 0]
+            place_loss = -(kw[sent] * chosen.clamp_min(-20.0)).sum() / len(kw)
         if t_laying is not None and kl_weight > 0.0:
             t_whole_tb = t_laying[12].float().view(t_len, b_sz, -1)
             t_thought_tb = t_laying[13].float().view(t_len, b_sz, n_reg * n_reg, -1)
@@ -1292,11 +1320,11 @@ def awr_loss(
             kl_loss = kl_loss + 0.5 * (k_iw * k_kl).mean()
 
     critic_total = value_weight * val_loss + reg_value_weight * reg_loss + forecast_weight * fc_loss
-    total = critic_total + policy_scale * (voice_weight * voice_loss + lay_loss + kit_weight * kit_loss) + kl_weight * kl_loss
+    total = critic_total + policy_scale * (voice_weight * voice_loss + lay_loss + kit_weight * (kit_loss + PLACE_SHARE * place_loss)) + kl_weight * kl_loss
     values = torch.stack((total.detach(), val_loss.detach(), reg_loss.detach(), fc_loss.detach(),
                           voice_loss.detach(), lay_loss.detach(), kit_loss.detach(), kl_loss.detach(),
-                          w_norm.sum() / n_valid, w_norm.max()))
-    metrics = dict(zip(("total", "val", "reg_val", "fc", "voice", "lay", "kit", "kl", "w_mean", "w_max"), values.tolist()))
+                          w_norm.sum() / n_valid, w_norm.max(), place_loss.detach()))
+    metrics = dict(zip(("total", "val", "reg_val", "fc", "voice", "lay", "kit", "kl", "w_mean", "w_max", "place"), values.tolist()))
     return total, metrics
 
 
@@ -1369,10 +1397,12 @@ def train_xxl_awr(
 
     brain = b.Brain(size).to(dev)
     rounds_base = 0
+    crawls = False
     if resume_from is not None:
         res_data = b.read_checkpoint(resume_from, "cpu")
         brain.load_state_dict(res_data["brain"])
         rounds_base = int(res_data.get("rounds", 0))
+        crawls = res_data["crawl"]
         print(f"Warm-started full {size.upper()} brain from {resume_from}.", flush=True)
     elif donor_ckpt is not None:
         donor = b.read_checkpoint(donor_ckpt, "cpu")
@@ -1418,7 +1448,7 @@ def train_xxl_awr(
     recall_w = [p for n, p in om.named_parameters() if n.startswith("recall.weight")]
     think_w = [p for n, p in om.named_parameters()
                if n.startswith(("think.block.", "temporal.layers.")) and p.ndim >= 2]
-    kit_p = [p for n, p in om.named_parameters() if n.startswith("kit_")]
+    kit_p = [p for n, p in om.named_parameters() if n.startswith(("kit_", "place_"))]
     special_ids = {id(p) for p in recall_w} | {id(p) for p in think_w} | {id(p) for p in kit_p}
     other = [p for p in om.parameters() if id(p) not in special_ids]
     opt = torch.optim.AdamW([
@@ -1490,7 +1520,7 @@ def train_xxl_awr(
     if done[1] < phase1_steps:
         print(f"\n=== Phase 1: Critic Calibration + Warmup ({phase1_steps} steps x {grad_accum}x{chunk_len} thoughts) ===", flush=True)
         om.train()
-        acc = {"total": 0.0, "val": 0.0, "reg_val": 0.0, "fc": 0.0, "voice": 0.0, "lay": 0.0, "kit": 0.0}
+        acc = {"total": 0.0, "val": 0.0, "reg_val": 0.0, "fc": 0.0, "voice": 0.0, "lay": 0.0, "kit": 0.0, "place": 0.0}
         if done[1]:
             acc = acc_saved
         for step in range(done[1] + 1, phase1_steps + 1):
@@ -1519,7 +1549,7 @@ def train_xxl_awr(
                 row.update({"phase": 1, "step": step, "lr": round(sched.get_last_lr()[0], 6), "elapsed_s": round(dt, 1)})
                 history.append(row)
                 print(f"  [P1 {step:4d}/{phase1_steps}] total={row['total']:.4f} val={row['val']:.4f} "
-                      f"reg={row['reg_val']:.4f} fc={row['fc']:.4f} lay={row['lay']:.4f} kit={row['kit']:.4f} "
+                      f"reg={row['reg_val']:.4f} fc={row['fc']:.4f} lay={row['lay']:.4f} kit={row['kit']:.4f} place={row['place']:.4f} "
                       f"lr={row['lr']:.2e} | {dt:.0f}s vram={vram:.2f}GB", flush=True)
                 acc = {k: 0.0 for k in acc}
             done[1] = step
@@ -1548,7 +1578,7 @@ def train_xxl_awr(
           f"({phase2_steps} steps x {grad_accum}x{chunk_len}, beta={beta}, max_w={max_weight}, kl={kl_weight}, "
           f"kit_w={kit_weight:.1f}->{kw_end:.1f}, kit_lr_mult={kit_lr_mult:.1f}x) ===", flush=True)
     om.train()
-    acc = {"total": 0.0, "val": 0.0, "reg_val": 0.0, "fc": 0.0, "voice": 0.0, "lay": 0.0, "kit": 0.0, "kl": 0.0, "w_mean": 0.0, "w_max": 0.0}
+    acc = {"total": 0.0, "val": 0.0, "reg_val": 0.0, "fc": 0.0, "voice": 0.0, "lay": 0.0, "kit": 0.0, "kl": 0.0, "w_mean": 0.0, "w_max": 0.0, "place": 0.0}
     if done[2]:
         acc = acc_saved
     elif policy_scale > 0.0 and not calibrated:
@@ -1589,7 +1619,7 @@ def train_xxl_awr(
             row.update({"phase": 2, "step": step, "lr": round(sched.get_last_lr()[0], 6), "elapsed_s": round(dt, 1)})
             history.append(row)
             print(f"  [P2 {step:4d}/{phase2_steps}] total={row['total']:.4f} val={row['val']:.4f} "
-                  f"reg={row['reg_val']:.4f} fc={row['fc']:.4f} lay={row['lay']:.4f} kit={row['kit']:.4f} "
+                  f"reg={row['reg_val']:.4f} fc={row['fc']:.4f} lay={row['lay']:.4f} kit={row['kit']:.4f} place={row['place']:.4f} "
                   f"kl={row['kl']:.4f} w_avg={row['w_mean']:.2f} lr={row['lr']:.2e} | {dt:.0f}s vram={vram:.2f}GB",
                   flush=True)
             acc = {k: 0.0 for k in acc}
@@ -1606,6 +1636,7 @@ def train_xxl_awr(
     torch.save({
         "version": b.SAVE_VERSION,
         "drone_policy": "kit" if trains_kits else "legacy",
+        "crawl": bool(crawls or (trains_kits and archive.has_orders)),
         "map_size": max(d["n_reg"] * b.REGION for d in archive.shards),
         "brain": brain.state_dict(),
         "rounds": rounds_base,
