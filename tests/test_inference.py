@@ -75,3 +75,16 @@ def test_cuda_replay_reads_current_weights_and_recurrent_inputs():
     assert kv_valid.dtype == torch.bool
     assert tuple(kv_valid.shape) == (len(hive.view), actual[3].shape[4])
     assert bool(kv_valid.all())
+
+
+def test_regions_see_each_other_without_autocast():
+    """PyTorch's evaluation shortcut once turned the learned distance bias into a mask that cut every region off."""
+    import torch
+    from overmind import brain as b
+    torch.manual_seed(0)
+    think = b.LoopedThinker(b.WIDTH)
+    torch.nn.init.normal_(think.geometry.mix.weight)  # a newborn has no bias yet
+    x = torch.randn(3, 17, b.WIDTH)
+    with torch.no_grad():
+        trained_like, played_like = think.train()(x), think.eval()(x)
+    assert torch.allclose(trained_like, played_like, atol=1e-4)

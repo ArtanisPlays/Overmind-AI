@@ -33,6 +33,9 @@ def test_the_overmind_wants_what_pays_off_where_it_does(tmp_path, monkeypatch):
 
         def calibrate_advantages(self, *args, **kwargs):
             pass
+
+        def silence_echo(self):
+            pass
     monkeypatch.setattr(off, "ReplayArchive", NoArchive)
     monkeypatch.setattr(off, "load_shard", lambda *args, **kwargs: {"biomass": torch.zeros(8, 1)})
     monkeypatch.setattr(wishes, "situations", lambda *args: [sees, wish, torch.zeros(n, 6), grade, torch.arange(n) // 60])

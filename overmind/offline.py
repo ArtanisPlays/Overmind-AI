@@ -820,6 +820,12 @@ class ReplayArchive:
             d["voice_elite"] = ep_sc >= thr
         self._weigh_kit_events(self.cold_start_prob)
 
+    def silence_echo(self):
+        """Hide earlier forecasts and surprises from the student. A teacher that needs them still finds them in globals_orig."""
+        for d in self.shards:
+            d["globals"] = d["globals"].clone()
+            d["globals"][..., _FC_ALL_SLICE] = 0
+
     @property
     def has_kit_events(self) -> bool:
         return any(d["kit_by_world"] is not None for d in self.shards)
@@ -1588,6 +1594,7 @@ def train_xxl_awr(
     doesn't change the trained weights.
     state_path saves the whole run every save_every steps and after each calibration. Calling again with the same
     settings continues from there exactly. The file is removed once out_path is written.
+    Unless refresh_forecasts is on, the Overmind learns to do without its own earlier forecasts and won't hear them in play.
     The last step of the 5-year forecast is computed exactly before each grading and at the end (ReplayArchive.solve_worth).
     """
     settings = {key: str(value) if isinstance(value, Path) else value for key, value in locals().items()
@@ -1606,6 +1613,8 @@ def train_xxl_awr(
     archive = ReplayArchive(shard_paths, tail_guard=tail_guard, chunk_len=chunk_len,
                             return_gamma=return_gamma, tail_window=tail_window, mmap=mmap,
                             voice_top_frac=voice_top_frac)
+    if not refresh_forecasts:
+        archive.silence_echo()
     print(f"Archive ready: {len(archive.windows)} world-trajectories, "
           f"{archive.total_usable_thoughts:,} usable thoughts ({archive.total_usable_thoughts * b.THOUGHT_EVERY:,} world-ticks).",
           flush=True)
@@ -1861,6 +1870,7 @@ def train_xxl_awr(
         "drone_policy": "kit" if trains_kits else "legacy",
         "crawl": bool(crawls or (trains_kits and archive.has_orders)),
         "voice": bool(speaks),
+        "echo": bool(refresh_forecasts),
         "map_size": max(d["n_reg"] * b.REGION for d in archive.shards),
         "brain": brain.state_dict(),
         "rounds": rounds_base,

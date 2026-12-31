@@ -348,3 +348,35 @@ def test_last_step_of_the_forecast_is_computed_in_turns():
     assert float(om.worth.weight.abs().mean()) < 0.02 and abs(float(om.worth.bias) - 15.0) < 0.2
     archive.shards = [{"returns": returns[:, :8], "n_reg": 4}]
     assert archive.solve_worth(om, cpu, [(regions[:, :8], thoughts[:, :8], None)]) is None
+
+
+def test_overmind_does_not_hear_its_own_forecasts(tmp_path):
+    """Only brains from before v32 do. Training hides them from the student and keeps them for a teacher."""
+    shard, out = tmp_path / "s.pt", tmp_path / "o.pt"
+    off.record_shard(None, shard, seeds=[1, 2], thoughts=16, map_size=64, size="standard", device="cpu", log_every=0)
+    heard = slice(14, 14 + 2 * len(b.HORIZONS))
+    data = off.load_shard(shard)
+    assert not data["globals"][..., heard].any() and data["globals"][..., :14].any()
+    data["globals"][..., heard] = 1.0
+    off.save_shard(shard, data)
+    archive = off.ReplayArchive([shard], chunk_len=8)
+    archive.silence_echo()
+    assert not archive.shards[0]["globals"][..., heard].any() and archive.shards[0]["globals_orig"][..., heard].all()
+
+    off.train_xxl_awr([shard], None, out, size="standard", phase1_steps=1, phase2_steps=1, grad_accum=1, batch_size=1, chunk_len=8, device="cpu")
+    assert b.read_checkpoint(out, "cpu")["echo"] is False
+    old = torch.load(out, weights_only=True)
+    del old["echo"]
+    old["version"] = 31
+    torch.save(old, out)
+    assert b.read_checkpoint(out, "cpu")["echo"] is True
+    hive = b.Hive(1, dreams=0, size="standard", map_size=64, device="cpu")
+    try:
+        assert not hive.echo
+        hive.load(out, weights_only=True)
+        assert hive.echo
+        for _ in range(24):
+            hive.tick()
+        assert hive.view[:, b.KNOWN + 2:][:, heard].any()
+    finally:
+        hive.pool.shutdown()

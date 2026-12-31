@@ -93,6 +93,8 @@ def learn(shards, checkpoint, out, strength=STRENGTH, device=None):
     brain.load_state_dict(data["brain"])
     length = min(len(offline.load_shard(Path(p), mmap=True, names=("biomass",))["biomass"]) for p in shards)
     archive = offline.ReplayArchive([Path(p) for p in shards], chunk_len=min(64, length))
+    if not data["echo"]:
+        archive.silence_echo()
     archive.calibrate_advantages(brain.overmind, device, chunk_len=archive.chunk_len, solve_worth=True)
     found = situations(archive, brain.overmind, device)
     if found is None:

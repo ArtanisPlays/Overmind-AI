@@ -848,6 +848,8 @@ def test_looped_thinking_stays_steady_and_uses_every_part():
 
 
 def test_forecasts_feed_the_next_thought(hive):
+    """In brains from before v32, which learned to hear themselves."""
+    hive.echo = True
     for _ in range(3 * b.THOUGHT_EVERY):
         hive.tick()
     told, wrong = hive.forecast.copy(), hive.surprise.copy()

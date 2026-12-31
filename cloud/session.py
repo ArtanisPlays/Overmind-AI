@@ -105,7 +105,7 @@ def distill(args, size) -> Path:
         shards = sorted(p for folder in args.distill for p in folder.glob("*.pt"))
         offline.train_xxl_awr(
             shards, args.checkpoint, out, size=size, teacher_ckpt=args.checkpoint, kl_weight=1.0, policy_scale=0.0,
-            refresh_forecasts=True, phase1_steps=0, phase2_steps=args.distill_steps, grad_accum=4, batch_size=args.batch_size,
+            phase1_steps=0, phase2_steps=args.distill_steps, grad_accum=4, batch_size=args.batch_size,
             chunk_len=64, lr=3e-4, kit_lr_mult=2.0, freeze_kit_std=True, seed=2501, final_calibration=False)
     return out
 

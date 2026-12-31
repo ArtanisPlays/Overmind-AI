@@ -42,8 +42,12 @@ from . import world as w
 
 torch.set_float32_matmul_precision("high")  # plenty for this, and noticeably faster
 
-SAVE_VERSION = 31  # 31: the Overmind has usual kits that it finds in copied games. 30: fighters have a size, up to real ultralisks. 29: the Overmind senses how angry humans are. 28: Cerebrates give every drone its own order. 27: the Overmind sets what its Cerebrates are rewarded for. 26: Cerebrates have a voice of their own that calls their drones to places. 25: the Overmind sends Cerebrates places and their own minds crawl there. 24: Compact 34-float equivariant Brood Starter-Kits (13 Worker + 11 Fighter + 10 Cerebrate field, zero dead dims).
-LOADABLE_VERSIONS = (13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, SAVE_VERSION)
+# PyTorch's shortcut for evaluation takes the Geometry bias for a yes-or-no mask, so that no region could see another. It
+# is only taken without autocast, as on the CPU: play and recordings on the GPU never were affected.
+torch.backends.mha.set_fastpath_enabled(False)
+
+SAVE_VERSION = 32  # 32: the Overmind no longer hears its own earlier forecasts. 31: the Overmind has usual kits that it finds in copied games. 30: fighters have a size, up to real ultralisks. 29: the Overmind senses how angry humans are. 28: Cerebrates give every drone its own order. 27: the Overmind sets what its Cerebrates are rewarded for. 26: Cerebrates have a voice of their own that calls their drones to places. 25: the Overmind sends Cerebrates places and their own minds crawl there. 24: Compact 34-float equivariant Brood Starter-Kits (13 Worker + 11 Fighter + 10 Cerebrate field, zero dead dims).
+LOADABLE_VERSIONS = (13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, SAVE_VERSION)
 # 7: 4 identical strains. 8: fixed 4 morphs. 9: continuous egg traits + micro.
 # 10: swarm awareness + human colonies + GRU guardrail. 11: topographic elevation + day/night rhythms.
 # 12: Darwinian human camp lineages + archipelago gene pool. 13: 256x256 continent + Cerebrate tactical sub-brains.
@@ -394,8 +398,10 @@ class LoopedThinker(nn.Module):
     pass contributed (block-wise Attention Residuals, arXiv 2603.15031). The weights sum to
     one, and the input is always on the menu.
 
+    The paper also mixes before every attention and MLP inside a block. This does so only between passes.
+
     The first token stands for the hive as a whole. Before every pass, whatever all regions
-    have in common moves into it. Otherwise the shared part grows until the differences
+    have in common is taken out of them. Otherwise the shared part grows until the differences
     between regions, which are all that placing and speaking can use, drown in it.
     """
 
@@ -1850,6 +1856,7 @@ class Hive:
         self.sample_kits = False
         self.kit_noise_scale = 1.0
         self.kit_shift = None  # (worlds, Core or Cerebrate, KIT_DIM) added to every kit while something is tried in copied games
+        self.echo = False  # whether the Overmind hears its own earlier forecasts, as brains from before v32 learned to
         self.crawl = False  # whether Cerebrates may move. Follows the checkpoint: older brains never learned to
         self.voice = False  # whether Cerebrates call their drones to places. Follows the checkpoint too
         self.place_explore = 0.0  # share of orders sent to a random region while recording
@@ -1953,6 +1960,7 @@ class Hive:
         self.use_starter_kits = data["drone_policy"] == "kit" if override is None else bool(override)
         self.crawl = bool(data["crawl"])
         self.voice = bool(data["voice"])
+        self.echo = bool(data["echo"])
 
     def _init_node_kit_state(self, count: int):
         """Allocate per-world, per-node Starter-Kit DNA, Grade Memory, and local Cerebrate rally buffers."""
@@ -2562,7 +2570,9 @@ class Hive:
 
         situation = np.array([self._situation(s) for s in worlds], float)
         demographics = np.stack([self._demographics(s, self.last_losses[k]) for k, s in enumerate(worlds)])
-        globals_ = np.concatenate([situation, self.forecast[:n], self.surprise[:n],
+        # Hearing itself made the Overmind believe its own mistakes: a forecast that was a little too high raised the next one.
+        heard = np.concatenate([self.forecast[:n], self.surprise[:n]], 1) * self.echo
+        globals_ = np.concatenate([situation, heard,
                                    self._strains(worlds), self._mean_traits(worlds), demographics,
                                    np.array([[self._anger(s)] for s in worlds])], 1).astype(np.float32)
         v[:, KNOWN + 2:] = torch.from_numpy(globals_).to(self.device, non_blocking=True)[:, :, None, None]
@@ -3953,6 +3963,7 @@ class Hive:
                 "version": SAVE_VERSION,
                 "drone_policy": self.drone_policy,
                 "crawl": self.crawl,
+                "echo": self.echo,
                 "voice": self.voice,
                 "map_size": self.map_size,
                 "episode_ticks": self.episode_ticks,
@@ -3993,7 +4004,7 @@ class Hive:
     def save_brain(self, path):
         path.parent.mkdir(parents=True, exist_ok=True)
         partial = path.with_suffix(".partial")
-        torch.save({"version": SAVE_VERSION, "drone_policy": self.drone_policy, "crawl": self.crawl, "voice": self.voice,
+        torch.save({"version": SAVE_VERSION, "drone_policy": self.drone_policy, "crawl": self.crawl, "voice": self.voice, "echo": self.echo,
                     "map_size": self.map_size,
                     "brain": self.brain.state_dict(), "rounds": self.rounds,
                     "lifetime_ticks": int(self.lifetime_ticks)}, partial)
@@ -4434,6 +4445,7 @@ def read_checkpoint(path, device):
     b.setdefault("overmind.kit_usual", torch.zeros((2, KIT_DIM), dtype=dtype, device=dev))  # new in v31
     # v25 migration: brains that never crawled get untrained orders and newborn minds, and keep their Cerebrates still.
     data.setdefault("crawl", False)
+    data.setdefault("echo", version < 32)  # older brains rely on hearing their own forecasts
     if "overmind.place_stay" not in b:
         fresh = Brain(_brain_size(b)).to(device=dev, dtype=dtype).state_dict()
         b.update({k: v for k, v in fresh.items() if k.startswith(("overmind.place_", "minds."))})
