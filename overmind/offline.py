@@ -326,6 +326,8 @@ class _RecordingHive(b.Hive):
         if self.kits_live:
             for wi in live:
                 s = self.worlds[wi]
+                if self.luck is not None:  # drones that are boxed in on all sides roll dice of their own
+                    w.seed_rng(self._luck(wi, 4))
                 self.crowd[wi] += b._drone_act_kit_cpu(
                     wi, s.u_alive, s.u_y, s.u_x, self.stats,
                     self.node_kit_exec, self.node_rally, self.node_has_rally, self.unit_order,

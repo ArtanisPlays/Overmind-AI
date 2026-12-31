@@ -63,3 +63,24 @@ def test_older_saves_have_no_usual_kit(tmp_path):
     data["version"] = 30
     torch.save(data, path)
     assert not b.read_checkpoint(path, "cpu")["brain"]["overmind.kit_usual"].any()
+
+
+def test_boxed_in_drones_share_their_luck_too(tmp_path):
+    """A drone that cannot do anything rolls dice of its own. Copies differed because of it."""
+    from overmind import offline as off, world as w
+    hive = off._RecordingHive(_save(tmp_path), mode="fresh", seeds=[5], scatter=0.0, sample_lay=True, map_size=64, use_starter_kits=True, device="cpu")
+    try:
+        hive.tick()
+        hive.luck, acts = 7, []
+        hive._feel = lambda: None
+        s = hive.worlds[0]
+        hive.stats[0][:, w.AROUND:w.AROUND + 16:4] = 1.0  # walls all around
+        hive.stats[0][:, [w.CAN_EAT, w.CAN_ATTACK, w.CAN_GATHER]] = 0.0
+        hive._step = lambda: acts.append(hive.all_actions[0][s.u_alive].copy())
+        for noise in (1, 2):
+            w.seed_rng(noise)
+            hive.since_thought = 1
+            hive.tick()
+        assert len(set(acts[0].tolist())) > 1 and np.array_equal(acts[0], acts[1])
+    finally:
+        hive.pool.shutdown()
