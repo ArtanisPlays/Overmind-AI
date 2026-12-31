@@ -72,6 +72,7 @@ def bodies(s):
     """Where everything is, by sprite name, in drawing order."""
     drones, critters = s.u_alive, s.c_kind
     hauling, fighter = s.u_cargo >= 0.5, s.u_kind == w.FIGHTER
+    big = fighter & (s.u_traits[:, w.T_HAUL] >= w.ULTRALISK)
     places = {"egg": s.e_alive & (s.e_kind == w.WORKER), "fighter egg": s.e_alive & (s.e_kind == w.FIGHTER),
               "outpost egg": s.e_alive & (s.e_kind == w.OUTPOST)}
     out = {name: (s.e_y[mask], s.e_x[mask]) for name, mask in places.items()}
@@ -79,7 +80,7 @@ def bodies(s):
     outposts[0] = False
     out["outpost"] = s.n_y[outposts], s.n_x[outposts]
     for name, mask in (("worker", drones & ~fighter & ~hauling), ("hauler", drones & ~fighter & hauling),
-                       ("fighter", drones & fighter)):
+                       ("fighter", drones & fighter & ~big), ("ultralisk", drones & big)):
         out[name] = s.u_y[mask], s.u_x[mask]
     for name, kind in (("camp", w.CAMP), ("grazer", w.GRAZER), ("stalker", w.STALKER), ("guardian", w.GUARDIAN),
                        ("settler", w.SETTLER), ("soldier", w.SOLDIER), ("tank", w.TANK),

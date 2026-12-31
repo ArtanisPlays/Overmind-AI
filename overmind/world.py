@@ -555,6 +555,14 @@ def total_acquired(s) -> float:
     return float(s.total_acquired[0]) / 100.0
 
 
+@njit(cache=True)
+def _laid_mass(kinds, traits):
+    mass = 0.0
+    for i in range(len(kinds)):
+        mass += trait_egg_cost(kinds[i], traits[i, T_BITE], traits[i, T_SHELL], traits[i, T_HAUL], traits[i, T_SIGHT])
+    return mass
+
+
 def earned_biomass(s) -> float:
     """Exact conserved living earned biomass in food units (excludes free emergency spores)."""
     mass = 0.0
@@ -562,10 +570,7 @@ def earned_biomass(s) -> float:
     if paid_u.any():
         k = s.u_kind[paid_u]
         t = s.u_traits[paid_u]
-        base = np.where(k == FIGHTER, BASE_EGG_COST[FIGHTER], BASE_EGG_COST[WORKER])
-        load = (np.power(t, 1.6) * np.array((0.55, 0.50, 0.45, 0.10), dtype=np.float32)).sum(-1)
-        synergy = 0.12 * np.square(t[:, :3].sum(-1))
-        mass += float((base + load + synergy).sum())
+        mass += _laid_mass(k, t)
     paid_e = s.e_alive & (s.e_brood > 0)
     if paid_e.any():
         mass += float(s.e_mass[paid_e].sum())
@@ -758,14 +763,14 @@ def _sync_trait_cache(u_alive, u_kind, u_traits, snap_kind, snap_traits,
             snap_traits[i, 1] = sh
             snap_traits[i, 2] = h
             snap_traits[i, 3] = si
-            max_hp[i] = np.float32(trait_hp(k, sh))
+            max_hp[i] = np.float32(trait_hp(k, sh, h))
             max_energy[i] = np.float32(trait_max_energy(k, h))
             max_cargo[i] = np.float32(trait_cargo(k, h))
-            damage[i] = np.float32(trait_damage(k, b))
+            damage[i] = np.float32(trait_damage(k, b, h))
             gather[i] = np.float32(trait_gather(k, h))
-            upkeep[i] = np.float32(trait_upkeep(b, sh, h, si))
-            move_cost[i] = np.float32(trait_move_cost(b, sh, h))
-            pack_weight[i] = trait_pack_weight(k, b, sh)
+            upkeep[i] = np.float32(trait_upkeep(k, b, sh, h, si))
+            move_cost[i] = np.float32(trait_move_cost(k, b, sh, h))
+            pack_weight[i] = trait_pack_weight(k, b, sh, h)
 
 
 # ---------------------------------------------------------------------------
@@ -1038,14 +1043,26 @@ def _direction(k):
     return 0, 1
 
 
-@njit(cache=True)
-def trait_hp(kind, shell):
-    return (0.70 + 1.40 * shell) if kind == WORKER else (1.15 + 2.45 * shell)
+# Fighters carry nothing, so for them the third trait is size: from a zergling at 0 to an ultralisk at 1. Big ones are
+# dear to lay and slow to hatch, but strong, and they eat little for their strength.
+ULTRALISK = 0.6  # size from which people would call it one
+SIZE_HP, SIZE_DAMAGE, SIZE_EGG, SIZE_UPKEEP, SIZE_TICKS, SIZE_PACK = 3.0, 1.5, 3.0, 0.6, 1.0, 4.0
 
 
 @njit(cache=True)
-def trait_damage(kind, bite):
-    return (0.12 + 0.28 * bite) if kind == WORKER else (0.32 + 0.48 * bite)
+def _bulk_of(kind, size):
+    """0 for workers and the smallest fighters, 1 for a full-grown ultralisk."""
+    return size ** 1.5 if kind == FIGHTER else 0.0
+
+
+@njit(cache=True)
+def trait_hp(kind, shell, size=0.0):
+    return (0.70 + 1.40 * shell) if kind == WORKER else (1.15 + 2.45 * shell) * (1 + SIZE_HP * _bulk_of(kind, size))
+
+
+@njit(cache=True)
+def trait_damage(kind, bite, size=0.0):
+    return (0.12 + 0.28 * bite) if kind == WORKER else (0.32 + 0.48 * bite) * (1 + SIZE_DAMAGE * _bulk_of(kind, size))
 
 
 @njit(cache=True)
@@ -1069,29 +1086,37 @@ def trait_hatch_energy(kind, haul):
 
 
 @njit(cache=True)
-def trait_pack_weight(kind, bite, shell):
+def trait_pack_weight(kind, bite, shell, size=0.0):
     if kind == FIGHTER:
-        return 3 if shell >= 0.55 else 2
+        return (3 if shell >= 0.55 else 2) + int(SIZE_PACK * _bulk_of(kind, size))
     return 2 if bite + shell >= 1.2 else 1
 
 
 @njit(cache=True)
-def trait_upkeep(bite, shell, haul, sight):
-    return 0.0026 + 0.0018 * (bite ** 1.5) + 0.0018 * (shell ** 1.5) + 0.0010 * (haul ** 1.5) + 0.0003 * (sight ** 1.5)
+def trait_upkeep(kind, bite, shell, haul, sight):
+    cost = 0.0026 + 0.0018 * (bite ** 1.5) + 0.0018 * (shell ** 1.5) + 0.0003 * (sight ** 1.5)
+    return cost * (1 + SIZE_UPKEEP * _bulk_of(kind, haul)) if kind == FIGHTER else cost + 0.0010 * (haul ** 1.5)
 
 
 @njit(cache=True)
-def trait_move_cost(bite, shell, haul):
-    return 0.0005 + 0.0015 * (shell ** 1.5) + 0.0008 * (haul ** 1.5) + 0.0004 * (bite ** 1.5)
+def trait_move_cost(kind, bite, shell, haul):
+    cost = 0.0005 + 0.0015 * (shell ** 1.5) + 0.0004 * (bite ** 1.5)
+    return cost * (1 + SIZE_UPKEEP * _bulk_of(kind, haul)) if kind == FIGHTER else cost + 0.0008 * (haul ** 1.5)
 
 
 @njit(cache=True)
 def trait_egg_cost(kind, bite, shell, haul, sight):
     if kind == OUTPOST:
         return BASE_EGG_COST[OUTPOST]
-    load = 0.55 * (bite ** 1.6) + 0.50 * (shell ** 1.6) + 0.45 * (haul ** 1.6) + 0.10 * (sight ** 1.6)
-    synergy = 0.12 * (bite + shell + haul) ** 2
-    return BASE_EGG_COST[kind] + load + synergy
+    load = 0.55 * (bite ** 1.6) + 0.50 * (shell ** 1.6) + 0.10 * (sight ** 1.6)
+    if kind == FIGHTER:
+        return (BASE_EGG_COST[kind] + load + 0.12 * (bite + shell) ** 2) * (1 + SIZE_EGG * _bulk_of(kind, haul))
+    return BASE_EGG_COST[kind] + load + 0.45 * (haul ** 1.6) + 0.12 * (bite + shell + haul) ** 2
+
+
+@njit(cache=True)
+def trait_egg_ticks(kind, haul):
+    return EGG_TICKS[kind] * (1 + SIZE_TICKS * _bulk_of(kind, haul))
 
 
 @njit(cache=True)
@@ -1104,7 +1129,7 @@ def _pack_count(s, y, x):
             o = s.occ[yy, xx]
             if o > 0:
                 j = o - 1
-                n += trait_pack_weight(s.u_kind[j], s.u_traits[j, T_BITE], s.u_traits[j, T_SHELL])
+                n += trait_pack_weight(s.u_kind[j], s.u_traits[j, T_BITE], s.u_traits[j, T_SHELL], s.u_traits[j, T_HAUL])
     return n
 
 
@@ -1379,7 +1404,7 @@ def _place_unit(s, acted, y, x, kind, brood, strain, bite=DEFAULT_TRAIT, shell=D
             s.u_traits[i, T_HAUL] = haul
             s.u_traits[i, T_SIGHT] = sight
             s.u_energy[i] = trait_hatch_energy(kind, haul)
-            s.u_hp[i] = trait_hp(kind, shell)
+            s.u_hp[i] = trait_hp(kind, shell, haul)
             s.u_age[i] = 0
             s.u_max_age[i] = np.random.randint(MIN_DRONE_AGE, MAX_DRONE_AGE + 1)
             s.u_cargo[i] = 0
@@ -1713,7 +1738,7 @@ def lay(s, kind, ry, rx, region, seen, brood, strain=0, bite=DEFAULT_TRAIT, shel
             owner = node
             egg_strain = s.n_role[node] if node > 0 else 0
         egg_mass = base if brood > 0 else 0.0
-        if not _add_egg(s, kind, ty, tx, EGG_TICKS[kind], brood, egg_strain, bite, shell, haul, sight, owner, egg_mass, morph):
+        if not _add_egg(s, kind, ty, tx, trait_egg_ticks(kind, haul), brood, egg_strain, bite, shell, haul, sight, owner, egg_mass, morph):
             break
         s.store[0] -= paid
         # Conserved biomass delta: store paid `paid`, egg holds `egg_mass`, distance surcharge is lost food.
@@ -2113,7 +2138,7 @@ def _unit_act(s, i, action, signal, reward):
     shell = s.u_traits[i, T_SHELL]
     haul = s.u_traits[i, T_HAUL]
     sight = s.u_traits[i, T_SIGHT]
-    cost = trait_upkeep(bite, shell, haul, sight)
+    cost = trait_upkeep(kind, bite, shell, haul, sight)
 
     if action == EAT:
         max_e = trait_max_energy(kind, haul)
@@ -2146,7 +2171,7 @@ def _unit_act(s, i, action, signal, reward):
         s.u_energy[i] += gain
 
     elif action <= RIGHT:
-        cost += trait_move_cost(bite, shell, haul)
+        cost += trait_move_cost(kind, bite, shell, haul)
         dy, dx = _direction(action - 1)
         if _free(s, y + dy, x + dx):
             up = s.elevation[y + dy, x + dx] - s.elevation[y, x]
@@ -2168,7 +2193,7 @@ def _unit_act(s, i, action, signal, reward):
         if target >= 0:
             prey = s.c_kind[target]
             ty, tx = s.c_y[target], s.c_x[target]
-            raw_dmg = trait_damage(kind, bite) * elev_combat_mult(s, y, x, ty, tx)
+            raw_dmg = trait_damage(kind, bite, haul) * elev_combat_mult(s, y, x, ty, tx)
             if prey == TANK:
                 raw_dmg = max(TANK_MIN_DAMAGE, raw_dmg - TANK_ARMOR)
             damage = min(raw_dmg, s.c_hp[target])
@@ -5008,7 +5033,7 @@ def step(s, actions, signals, reward, done):
         if not s.u_alive[i] or not acted[i]:
             continue
         s.u_age[i] += 1
-        s.u_hp[i] = min(trait_hp(s.u_kind[i], s.u_traits[i, T_SHELL]), s.u_hp[i] + UNIT_REGEN)
+        s.u_hp[i] = min(trait_hp(s.u_kind[i], s.u_traits[i, T_SHELL], s.u_traits[i, T_HAUL]), s.u_hp[i] + UNIT_REGEN)
         if s.u_age[i] <= JUDGE_TICKS:
             _credit(s, s.u_brood[i], LIFE_VALUE / JUDGE_TICKS)
         if s.u_energy[i] <= 0:
@@ -5109,7 +5134,7 @@ def _survey_stamp_entities(s, maps, record_sparse, prev_y, prev_x, prev_n):
             continue
         py, px = y + VIEW, x + VIEW
         maps[EGG_CHANNEL, py, px] = 255
-        progress = 1.0 - e_left[i] / EGG_TICKS[e_kind[i]]
+        progress = 1.0 - e_left[i] / trait_egg_ticks(e_kind[i], s.e_traits[i, T_HAUL])
         if progress < 0.0:
             progress = 0.0
         elif progress > 1.0:
@@ -5133,7 +5158,7 @@ def _survey_stamp_entities(s, maps, record_sparse, prev_y, prev_x, prev_n):
             maps[FIGHTER_CHANNEL, py, px] = 255
         haul = u_traits[u, T_HAUL]
         max_e = trait_max_energy(kind, haul)
-        max_hp = trait_hp(kind, u_traits[u, T_SHELL])
+        max_hp = trait_hp(kind, u_traits[u, T_SHELL], haul)
         e_frac = min(1.0, max(0.0, u_energy[u] / max_e))
         hp_frac = min(1.0, max(0.0, u_hp[u] / max_hp))
         maps[4, py, px] = int(e_frac * 255.0)
@@ -5581,7 +5606,7 @@ def feel(s, stats):
         max_e = trait_max_energy(kind, haul)
         max_c = trait_cargo(kind, haul)
         stats[i, ENERGY] = en
-        stats[i, HEALTH] = u_hp[i] / trait_hp(kind, u_traits[i, T_SHELL])
+        stats[i, HEALTH] = u_hp[i] / trait_hp(kind, u_traits[i, T_SHELL], u_traits[i, T_HAUL])
         stats[i, LOAD] = (u_cargo[i] / max_c) if kind == WORKER else 0.0
         stats[i, KIND] = kind
         f_here = float(food[y, x])

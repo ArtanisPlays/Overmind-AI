@@ -273,7 +273,14 @@ def test_outpost_earns_local_discount_and_is_judged_after_active_service(hive):
     assert float(s.store[0]) <= before_store + 1e-6
 
 
-def hunt(workers, fighters, luck=0, ticks=120):
+def resize(s, size):
+    """Give all fighters a size, with the health that goes with it."""
+    for i in np.flatnonzero(s.u_alive & (s.u_kind == w.FIGHTER)):
+        s.u_traits[i, w.T_HAUL] = size
+        s.u_hp[i] = w.trait_hp(w.FIGHTER, s.u_traits[i, w.T_SHELL], size)
+
+
+def hunt(workers, fighters, luck=0, ticks=120, size=0.0):
     """Drones around one behemoth, all biting. Returns survivors and whether it fell."""
     s = empty_field()
     w.seed_rng(luck)  # making a world resets the dice
@@ -282,6 +289,7 @@ def hunt(workers, fighters, luck=0, ticks=120):
     ring = [(59, 60), (61, 60), (60, 59), (60, 61), (59, 59), (61, 61), (59, 61), (61, 59)]
     for k in range(workers + fighters):
         assert w.seed_drone(s, *ring[k], w.FIGHTER if k < fighters else w.WORKER)
+    resize(s, size)
     r, d = np.zeros(w.MAX_UNITS, np.float32), np.zeros(w.MAX_UNITS, np.bool_)
     for _ in range(ticks):
         for i in np.flatnonzero(s.u_alive):
@@ -296,6 +304,7 @@ def test_behemoths_need_a_pack_and_feed_a_hive():
     for workers, fighters, low, high in ((1, 0, 0, 0.05), (0, 1, 0, 0.6), (6, 0, 0.9, 1), (0, 3, 0.9, 1), (3, 1, 0.8, 1)):
         fell = np.mean([hunt(workers, fighters, luck)[1] for luck in range(30)])
         assert low <= fell <= high, (workers, fighters, fell)
+    assert np.mean([hunt(0, 1, luck, size=1.0)[1] for luck in range(30)]) > 0.9  # an ultralisk is a pack of its own
     left, fell, s = hunt(0, 4)
     assert fell and left == 4 and s.counters[w.KILLED_BEHEMOTHS] == 1
     assert s.meat.sum() * w.MEAT_VALUE > 15  # many loads, not one
@@ -592,7 +601,7 @@ def test_weather_changes_food_and_energy_and_can_be_disabled():
     assert w.seed_drone(s, mid, 100)
     initial = s.u_energy[0]
     act(s, 0, w.ATTACK)
-    upkeep = w.trait_upkeep(*s.u_traits[0])
+    upkeep = w.trait_upkeep(s.u_kind[0], *s.u_traits[0])
     assert initial - s.u_energy[0] == pytest.approx(upkeep + w.ATTACK_COST + w.STORM_COST, abs=1e-6)
     w.set_challenge(s, w.CLASSIC)
     assert not s.weather.any()
@@ -669,13 +678,14 @@ def test_fighters_live_on_meat_and_win_in_groups():
     act(s, 0, w.EAT)
     assert float(s.u_energy[0]) > e1 and s.meat[10, 10] < 1.0
 
-    def survivors(count, luck):
+    def survivors(count, luck, size=0.0):
         s = empty_field()
         w.seed_rng(luck)  # making a world resets the dice
         s.blooms[0, 0], s.blooms[0, 1] = 60, 60
         assert w.place_critter(s, w.GUARDIAN, 60, 60, 0.6, 6.0, 1.0, 1.0)
         for k in range(count):
             assert w.seed_drone(s, 59 + k // 3 * 2, 59 + k % 3, w.FIGHTER)
+        resize(s, size)
         r, d = np.zeros(w.MAX_UNITS, np.float32), np.zeros(w.MAX_UNITS, np.bool_)
         for _ in range(60):
             for i in np.flatnonzero(s.u_alive):
@@ -685,6 +695,7 @@ def test_fighters_live_on_meat_and_win_in_groups():
         return s.u_alive.sum(), s.c_kind[0] == w.NONE
 
     alone = [survivors(1, luck) for luck in range(20)]
+    assert sum(won for _, won in (survivors(1, luck, 1.0) for luck in range(20))) > 15
     pack = [survivors(4, luck) for luck in range(20)]
     assert sum(won for _, won in alone) < 5
     assert sum(won for _, won in pack) == 20 and np.mean([left for left, _ in pack]) > 3
@@ -1041,7 +1052,7 @@ def test_superlinear_trait_costs_and_micro_residuals(hive):
     lean = w.trait_egg_cost(w.WORKER, 0.0, 0.0, 0.1, 0.1)
     maxed = w.trait_egg_cost(w.WORKER, 1.0, 1.0, 1.0, 1.0)
     assert maxed > 3 * lean
-    assert w.trait_upkeep(1.0, 1.0, 1.0, 1.0) > 2 * w.trait_upkeep(0.0, 0.0, 0.1, 0.1)
+    assert w.trait_upkeep(w.WORKER, 1.0, 1.0, 1.0, 1.0) > 2 * w.trait_upkeep(w.WORKER, 0.0, 0.0, 0.1, 0.1)
     # Sharp local micro residual acts per-region even when appeal = 0
     om = hive.brain.overmind
     with torch.no_grad():

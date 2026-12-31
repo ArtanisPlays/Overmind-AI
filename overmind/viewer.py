@@ -46,6 +46,7 @@ SPRITES = {
     "worker": (HIVE, DRONE),
     "hauler": (HIVE, ["..oo..", ".oooo.", "##oo##", "######", ".####.", ".#..#."]),
     "fighter": (FIGHTER, ["#.##.#", "######", "##..##", ".####.", "######", "#.##.#"]),
+    "ultralisk": (FIGHTER, ["#....#", "##..##", "######", "#o##o#", "######", "##..##"]),
     "grazer": (GRAZER, ["......", ".###.#", "######", "#####.", "#..#..", "#..#.."]),
     "stalker": (STALKER, ["#....#", "##..##", "######", "#.##.#", ".####.", ".#..#."]),
     "guardian": (GUARDIAN, ["##..##", "######", "#.##.#", "######", "######", "#.##.#"]),
@@ -56,7 +57,7 @@ SPRITES = {
     "behemoth": (BEHEMOTH, ["#....#", "######", "#.##.#", "######", "######", "##..##"]),
     "overmind": ((226, 190, 255), [".####.", "##.###", "#.##.#", "###.##", ".####.", "#.##.#"]),
 }
-BIG = {"outpost": 2, "camp": 3, "guardian": 2, "behemoth": 3, "tank": 3, "overmind": 4}  # drawn larger than their one tile
+BIG = {"outpost": 2, "ultralisk": 2, "camp": 3, "guardian": 2, "behemoth": 3, "tank": 3, "overmind": 4}  # drawn larger than their one tile
 FORETOLD = (104, 88, 140)  # what the Overmind expects, behind what happens
 BROOD_COLORS = np.array([HIVE, FIGHTER, MINT], float)
 
@@ -189,7 +190,7 @@ class Viewer:
 
     def census(self):
         n = {name: len(ys) for name, (ys, _) in self.frame.bodies.items()}
-        return n["worker"] + n["hauler"] + n["fighter"], n["grazer"], n["stalker"]
+        return n["worker"] + n["hauler"] + n["fighter"] + n["ultralisk"], n["grazer"], n["stalker"]
 
     def observe_events(self, events):
         for event in events:
@@ -768,7 +769,7 @@ class Viewer:
         if o > 0:
             i = o - 1
             tr = s.u_traits[i]
-            max_hp = w.trait_hp(s.u_kind[i], tr[w.T_SHELL])
+            max_hp = w.trait_hp(s.u_kind[i], tr[w.T_SHELL], tr[w.T_HAUL])
             cap = w.trait_cargo(s.u_kind[i], tr[w.T_HAUL])
             act, signal = self.hive.explain(i)
             wants = sorted(zip(act, w.ACTION_NAMES), reverse=True)[:3]
@@ -785,7 +786,7 @@ class Viewer:
                 f"Age {s.u_age[i]:,} / {s.u_max_age[i]:,}    {remaining:,} tick{'s' if remaining != 1 else ''} left",
                 f"Energy {s.u_energy[i]:.2f}    Health {s.u_hp[i] / max_hp:.0%}"
                 + (f"    Carrying {s.u_cargo[i]:.2f}/{cap:.1f}" if s.u_kind[i] == w.WORKER else ""),
-                f"Genome   Bite {tr[0]:.2f}   Shell {tr[1]:.2f}   Haul {tr[2]:.2f}   Sight {tr[3]:.2f}",
+                f"Genome   Bite {tr[0]:.2f}   Shell {tr[1]:.2f}   {'Size' if s.u_kind[i] == w.FIGHTER else 'Haul'} {tr[2]:.2f}   Sight {tr[3]:.2f}",
                 "Intent    " + "    ".join(f"{n} {p:.0%}" for p, n in wants),
                 "Signal    " + "    ".join(f"{n} {p:.0%}" for p, n in zip(signal, ("quiet", "R", "G", "B"))),
             ]
@@ -1069,7 +1070,7 @@ class Viewer:
         y += 20
         eggs = sum(len(n[k][0]) for k in ("egg", "fighter egg", "outpost egg"))
         cells = (("egg", eggs, "eggs"), ("hauler", len(n["hauler"][0]), "hauling"),
-                 ("fighter", len(n["fighter"][0]), "fighters"), ("outpost", len(n["outpost"][0]), "cereb"))
+                 ("fighter", len(n["fighter"][0]) + len(n["ultralisk"][0]), "fighters"), ("outpost", len(n["outpost"][0]), "cereb"))
         for k, (art, count, name) in enumerate(cells):
             cx = x + k * width // 4
             self.screen.blit(self.sprite(art, 16), (cx, y + 1))

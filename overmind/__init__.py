@@ -1,5 +1,6 @@
 import ctypes
 import sys
+from pathlib import Path
 
 
 class _PowerThrottling(ctypes.Structure):
@@ -21,3 +22,22 @@ def forbid_efficiency_mode() -> bool:
 
 
 forbid_efficiency_mode()
+
+
+def forget_old_rules(folder=Path(__file__).parent):
+    """Drop compiled code of other modules that is older than the rules in world.py.
+
+    Numba only notices when a function's own file changes. But compiled code contains the rules it was built with, so
+    after a change it would go on with the old ones.
+    """
+    changed = (folder / "world.py").stat().st_mtime
+    for place in (folder / "__pycache__", folder.parent / "__pycache__"):
+        for index in place.glob("*.nbi"):
+            try:
+                if not index.name.startswith("world.") and index.stat().st_mtime < changed:
+                    index.unlink()
+            except OSError:
+                pass  # another process was faster
+
+
+forget_old_rules()

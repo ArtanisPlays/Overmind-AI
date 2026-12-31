@@ -42,8 +42,8 @@ from . import world as w
 
 torch.set_float32_matmul_precision("high")  # plenty for this, and noticeably faster
 
-SAVE_VERSION = 29  # 29: the Overmind senses how angry humans are. 28: Cerebrates give every drone its own order. 27: the Overmind sets what its Cerebrates are rewarded for. 26: Cerebrates have a voice of their own that calls their drones to places. 25: the Overmind sends Cerebrates places and their own minds crawl there. 24: Compact 34-float equivariant Brood Starter-Kits (13 Worker + 11 Fighter + 10 Cerebrate field, zero dead dims).
-LOADABLE_VERSIONS = (13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, SAVE_VERSION)
+SAVE_VERSION = 30  # 30: fighters have a size, up to real ultralisks. 29: the Overmind senses how angry humans are. 28: Cerebrates give every drone its own order. 27: the Overmind sets what its Cerebrates are rewarded for. 26: Cerebrates have a voice of their own that calls their drones to places. 25: the Overmind sends Cerebrates places and their own minds crawl there. 24: Compact 34-float equivariant Brood Starter-Kits (13 Worker + 11 Fighter + 10 Cerebrate field, zero dead dims).
+LOADABLE_VERSIONS = (13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, SAVE_VERSION)
 # 7: 4 identical strains. 8: fixed 4 morphs. 9: continuous egg traits + micro.
 # 10: swarm awareness + human colonies + GRU guardrail. 11: topographic elevation + day/night rhythms.
 # 12: Darwinian human camp lineages + archipelago gene pool. 13: 256x256 continent + Cerebrate tactical sub-brains.
@@ -235,7 +235,7 @@ TEMPLATE_INIT_BIAS = (
     (-1.5, -0.4,  0.5,  0.2),  # W-1: heavy armored Hauler (~0.18/0.40/0.62/0.55)
     (-1.8, -1.2, -1.8,  1.5),  # F-0: fast eagle-eyed Zergling (~0.14/0.23/0.14/0.82)
     ( 0.0,  0.0, -1.0,  0.2),  # F-1: balanced medium Bruiser (~0.50/0.50/0.27/0.55)
-    ( 1.4,  1.4, -1.8,  0.2),  # F-2: heavy armor-piercing Ultralisk (~0.80/0.80/0.14/0.55)
+    ( 1.4,  1.4,  1.5,  0.2),  # F-2: heavy armor-piercing Ultralisk (~0.80/0.80/0.82/0.55). The third trait of fighters is size
 )
 CROWD = 100  # forecasts are in hundreds of drones
 SEER_YEARS = 3  # how much of every world's past the Seer keeps studying
@@ -1835,7 +1835,6 @@ class Hive:
         self._cpu_has_cereb = False
         self.all_known = torch.zeros(count, KNOWN, self.map_size, self.map_size, device=self.device)
         self._singles = torch.tensor(SINGLES, device=self.device)
-        self._cost_weights = torch.tensor([0.55, 0.50, 0.45, 0.10], device=self.device)
         self.view = torch.zeros(count, OVERMIND_CHANNELS, self.n_regions, self.n_regions, device=self.device)
         self.fine_view = torch.zeros(count, KNOWN + 2, self.n_fine, self.n_fine, device=self.device)
         self.aura = torch.zeros(count, 1, self.n_fine, self.n_fine, device=self.device)
@@ -3034,16 +3033,17 @@ class Hive:
         n_t = trait_mu.shape[-2]
         n_reg = self.n_regions
         t = trait_mu.sigmoid().view(-1, n_reg, n_reg, n_t, w.N_TRAITS)
-        load = (t.pow(1.6) * self._cost_weights).sum(-1)
-        synergy = 0.12 * t[..., :3].sum(-1).square()
-        extra = load + synergy
+        bite, shell, haul, sight = t.unbind(-1)
+        load = 0.55 * bite.pow(1.6) + 0.50 * shell.pow(1.6) + 0.10 * sight.pow(1.6)
+        worker = w.BASE_EGG_COST[w.WORKER] + load + 0.45 * haul.pow(1.6) + 0.12 * (bite + shell + haul).square()
+        fighter = (w.BASE_EGG_COST[w.FIGHTER] + load + 0.12 * (bite + shell).square()) * (1 + w.SIZE_EGG * haul.pow(1.5))
         out = torch.empty((t.shape[0], w.N_BROODS, n_reg, n_reg), device=t.device, dtype=torch.float32)
         if n_t == 2:
-            out[:, w.WORKER] = w.BASE_EGG_COST[w.WORKER] + extra[..., 0]
-            out[:, w.FIGHTER] = w.BASE_EGG_COST[w.FIGHTER] + extra[..., 1]
+            out[:, w.WORKER] = worker[..., 0]
+            out[:, w.FIGHTER] = fighter[..., 1]
         else:
-            out[:, w.WORKER] = w.BASE_EGG_COST[w.WORKER] + extra[..., :WORKER_TEMPLATES].amin(-1)
-            out[:, w.FIGHTER] = w.BASE_EGG_COST[w.FIGHTER] + extra[..., WORKER_TEMPLATES:].amin(-1)
+            out[:, w.WORKER] = worker[..., :WORKER_TEMPLATES].amin(-1)
+            out[:, w.FIGHTER] = fighter[..., WORKER_TEMPLATES:].amin(-1)
         out[:, w.OUTPOST] = w.BASE_EGG_COST[w.OUTPOST]
         return out.detach().cpu().numpy()
 
@@ -4428,6 +4428,11 @@ def read_checkpoint(path, device):
     if "overmind.place_stay" not in b:
         fresh = Brain(_brain_size(b)).to(device=dev, dtype=dtype).state_dict()
         b.update({k: v for k, v in fresh.items() if k.startswith(("overmind.place_", "minds."))})
+    # v30 migration: haul meant next to nothing for fighters. Now it is size, and the third kind starts as an ultralisk.
+    if version < 30:
+        row = (N_TEMPLATES - 1) * w.N_TRAITS + w.T_HAUL
+        b["overmind.traits_mu.weight"][row] = 0.0
+        b["overmind.traits_mu.bias"][row] = TEMPLATE_INIT_BIAS[-1][w.T_HAUL]
     # v29 migration: a new sense that older brains don't listen to yet.
     hive = b["overmind.embed_hive.weight"]
     if hive.shape[1] == GLOBALS - SENSES_LATER:
