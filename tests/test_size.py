@@ -83,3 +83,29 @@ def test_new_rules_replace_old_compiled_code(tmp_path):
         os.utime(path, (1e9 - age, 1e9 - age))
     overmind.forget_old_rules(tmp_path / "overmind")
     assert sorted(p.name for p in cache.iterdir()) == ["brain.new.nbi", "world.step.nbi"]
+
+
+def test_play_lays_every_fighter_kind_the_overmind_likes():
+    """A slight favourite must not become the whole army: play used to take only the likeliest kind."""
+    hive = b.Hive(3, dreams=0, size="standard", map_size=64, device="cpu", use_starter_kits=True)
+    try:
+        hive.set_learning(False)
+        om = hive.brain.overmind
+        with torch.no_grad():
+            om.what.bias[w.FIGHTER] = 20.0
+            om.morph_f.weight.zero_()
+            om.morph_f.bias.copy_(torch.tensor([0.1, 0.0, 0.0]))
+        kinds, place = set(), hive._place
+
+        def noting(k, kind, *args, morph=-1, **kwargs):
+            if kind == w.FIGHTER:
+                kinds.add(int(morph))
+            return place(k, kind, *args, morph=morph, **kwargs)
+
+        hive._place = noting
+        for _ in range(400):
+            hive.world.store[0] = w.STORE_CAP
+            hive.tick()
+        assert len(kinds) == 3, kinds
+    finally:
+        hive.pool.shutdown()

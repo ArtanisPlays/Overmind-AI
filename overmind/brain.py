@@ -3058,8 +3058,10 @@ class Hive:
         if self.overmind_on:
             mw_logp = F.log_softmax(laying[6], 1)
             mf_logp = F.log_softmax(laying[7], 1)
-            w_morph = self._sample(mw_logp) if self.learning else mw_logp.argmax(1)
-            f_morph = self._sample(mf_logp) if self.learning else mf_logp.argmax(1)
+            # Drawn in play as in recordings, like everything else about an egg: always taking the likeliest kind would let
+            # a tiny change of mind replace the whole army.
+            w_morph = self._sample(mw_logp)
+            f_morph = self._sample(mf_logp)
             w_slot = w_morph
             f_slot = WORKER_TEMPLATES + f_morph
             sel_mu = torch.stack((
