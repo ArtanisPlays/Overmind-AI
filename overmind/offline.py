@@ -79,13 +79,17 @@ def _warmup(chunk_len: int) -> int:
 
 
 def kit_inclusion_prob(th: torch.Tensor, max_start: int, chunk_len: int,
-                       cold_start_prob: float = COLD_START_PROB) -> torch.Tensor:
-    """Exact probability that `ReplayArchive.sample_batch` scores a kit event at thought `th` of a drawn world."""
+                       cold_start_prob: float = COLD_START_PROB, mean_starts: float | None = None) -> torch.Tensor:
+    """How likely `ReplayArchive.sample_batch` scores a kit event at thought `th` of a world, up to a common factor.
+
+    Chunks from the middle of games are drawn evenly from all of them, so a world gets more the longer it lived.
+    mean_starts: how many places a chunk can start at in the average world. Default: this world is the average.
+    """
     th = th.long()
     inside_first = (th >= 0) & (th < chunk_len)
+    p_each = (1.0 - cold_start_prob) / (mean_starts or max(0, max_start) + 1)
     if max_start <= 0:
-        return inside_first.double()
-    p_each = (1.0 - cold_start_prob) / (max_start + 1)
+        return inside_first.double() * (cold_start_prob + p_each)
     s_lo = (th - chunk_len + 1).clamp_min(1)
     s_hi = (th - _warmup(chunk_len)).clamp_max(max_start)
     interior = (s_hi - s_lo + 1).clamp_min(0)
@@ -789,6 +793,12 @@ class ReplayArchive:
                 self.windows.append((si, wi, w_max_start, w_live))
             total_thoughts += usable * n_w
         self.total_usable_thoughts = total_thoughts
+        # Per map size: its windows, and how many chunk starts they offer in total up to each of them, and on average.
+        self.same_size = {}
+        for n_reg in {d["n_reg"] for d in self.shards}:
+            mine = np.array([i for i, (si, *_) in enumerate(self.windows) if self.shards[si]["n_reg"] == n_reg])
+            starts = np.array([self.windows[i][2] + 1 for i in mine], dtype=np.float64)
+            self.same_size[n_reg] = mine, starts.cumsum(), float(starts.mean())
         # Mark elite top-K% 5-year episodes per map size so voice_loss learns only from top winners.
         scores_by_reg: dict[int, list[float]] = {}
         for d in self.shards:
@@ -834,7 +844,7 @@ class ReplayArchive:
             d = self.shards[si]
             if d["kit_by_world"] is not None:
                 d["kit_p_inc"][d["kit_by_world"][wi]] = kit_inclusion_prob(
-                    d["kit_th_by_world"][wi], max_start, self.chunk_len, cold_start_prob)
+                    d["kit_th_by_world"][wi], max_start, self.chunk_len, cold_start_prob, self.same_size[d["n_reg"]][2])
         for d in self.shards:
             if d["kit_by_world"] is not None:
                 # Events no chunk can ever score (inside the tail guard) get no weight and don't skew the mean.
@@ -862,11 +872,20 @@ class ReplayArchive:
         target_reg = self.shards[self.windows[first_idx][0]]["n_reg"]
         if batch_size is None:
             batch_size = 8 if target_reg <= 4 else (4 if target_reg <= 8 else (2 if target_reg <= 12 else 1))
-        if batch_size == 1:
-            picks = [first_idx]
-        else:
-            same = [i for i, (si, _, _, _) in enumerate(self.windows) if self.shards[si]["n_reg"] == target_reg]
-            picks = [first_idx] + [same[int(rng.integers(0, len(same)))] for _ in range(batch_size - 1)]
+        # Openings are drawn evenly from all games. Every other moment is as likely as any other, so long lives count for
+        # more than short ones. Drawing games evenly there too would show the early years almost only through hives that
+        # were about to die, and the Overmind used to expect half of what really came.
+        mine, up_to, _ = self.same_size[target_reg]
+        picks, starts = [], []
+        for _ in range(batch_size):
+            if rng.random() < cold_start_prob:
+                picks.append(int(mine[int(rng.integers(0, len(mine)))]))
+                starts.append(0)
+            else:
+                place = rng.random() * up_to[-1]
+                k = min(int(np.searchsorted(up_to, place, side="right")), len(mine) - 1)
+                picks.append(int(mine[k]))
+                starts.append(int(rng.integers(0, self.windows[picks[-1]][2] + 1)))
 
         nears, globs, globs_t, raws = [], [], [], []
         act_l, knd_l, reg_l, stn_l, mph_l, tz_l, leg_l, mw_l = [], [], [], [], [], [], [], []
@@ -875,10 +894,7 @@ class ReplayArchive:
         for bi, idx in enumerate(picks):
             si, wi, max_start, _ = self.windows[int(idx)]
             d = self.shards[si]
-            if max_start == 0 or rng.random() < cold_start_prob:
-                start = 0
-            else:
-                start = int(rng.integers(0, max_start + 1))
+            start = starts[bi]
             sl = slice(start, start + t_len)
             nears.append(d["near"][sl, wi])
             globs.append(d["globals"][sl, wi])

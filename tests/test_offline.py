@@ -2,6 +2,7 @@
 
 import json
 
+import numpy as np
 import pytest
 import torch
 
@@ -285,3 +286,30 @@ def test_interrupted_training_continues_exactly(tmp_path, monkeypatch, request, 
     rows = [json.loads((tmp_path / f"{name}.history.json").read_text())["history"] for name in ("whole", "resumed")]
     for one, other in zip(*rows, strict=True):
         assert {**one, "elapsed_s": 0} == {**other, "elapsed_s": 0}
+
+
+def test_training_sees_moments_as_often_as_they_happen(tmp_path):
+    """Short lives must not crowd the early years, and kits of long and short lives count alike in the end."""
+    shard = tmp_path / "s.pt"
+    off.record_shard(None, shard, seeds=[1, 2, 3, 4], thoughts=240, map_size=64, size="standard", device="cpu", log_every=0, use_starter_kits=True)
+    data = off.load_shard(shard)
+    lived = [240, 240, 60, 40]
+    for k, end in enumerate(lived):
+        data["valid_ep"][:, k] = torch.arange(240) < end
+        data["returns"][:, k] = 100.0 + k
+    off.save_shard(shard, data)
+    archive = off.ReplayArchive([shard], chunk_len=16)
+    archive.shards[0]["returns"][:] = 100.0 + torch.arange(4)
+    rng, seen, kits = np.random.default_rng(0), np.zeros(4), {}
+    for _ in range(3000):
+        x = archive.sample_batch(4, rng, torch.device("cpu"), cold_start_prob=0.0)
+        who = (x["returns"][0] - 100).long().tolist()
+        for i, k in enumerate(who):
+            seen[k] += int(x["valid"][:, i].sum())
+        for i, w in zip(x["kit_b"].tolist(), x["kit_iw"].tolist()) if "kit_b" in x else ():
+            kits[who[i]] = kits.get(who[i], 0.0) + w
+    per_moment = seen / np.array(lived)
+    assert per_moment.max() < 1.8 * per_moment.min()  # it was 6 to 1 with games drawn evenly. Chunks fit less well at the end of a life
+    events = np.bincount(archive.shards[0]["kit_world"].numpy()[archive.shards[0]["kit_p_inc"].numpy() > 0], minlength=4)
+    per_kit = np.array([kits.get(k, 0.0) for k in range(4)]) / np.maximum(1, events)
+    assert per_kit[events > 0].max() < 1.4 * per_kit[events > 0].min()
