@@ -37,6 +37,7 @@ WISH_SHARE = 0.25  # weight of what Cerebrates are rewarded for, next to their k
 PLACE_SHARE = 0.25  # weight of where Cerebrates are sent, next to the kits they carry
 WORTH_TURNS = 5  # groups of games that take turns at being judged by a forecast computed from the others
 WORTH_EVERY = 8  # solve_worth reads every eighth thought. Neighbours are nearly the same
+WORTH_PULL = 1.0  # size of the forecast's last step beyond which it pulls no harder on the Overmind's thoughts
 WORTH_CAUTION = (1e1, 1e2, 1e3, 1e4, 1e5)  # the games choose how far the forecast may lean on single thoughts
 
 
@@ -1303,6 +1304,29 @@ class ReplayArchive:
                 "forecast_test": forecast_test}
 
 
+class _Softer(torch.autograd.Function):
+    """Passes thoughts on as they are, but their lesson back with less force."""
+
+    @staticmethod
+    def forward(ctx, x, force):
+        ctx.force = force
+        return x.view_as(x)
+
+    @staticmethod
+    def backward(ctx, lesson):
+        return lesson * ctx.force, None
+
+
+def _calm_worth(overmind: b.Overmind, laying) -> torch.Tensor:
+    """The 5-year forecast, which may not shout down everything else that the Overmind learns.
+
+    solve_worth gives its last step weights over a hundred times larger than training did. They pull as much harder on the
+    thoughts that all decisions come from: 3 times as hard as those decisions became 300 times within two generations.
+    """
+    force = min(1.0, WORTH_PULL / max(1e-9, float(overmind.worth.weight.detach().norm())))
+    return overmind.worth(_Softer.apply(laying[12], force))[:, 0].float() + laying[8].float().sum(dim=(1, 2))
+
+
 def awr_loss(
     overmind: b.Overmind,
     batch: dict[str, torch.Tensor],
@@ -1357,7 +1381,7 @@ def awr_loss(
         t_raw = t_raw.float()
 
     raw = raw.float()
-    worth = laying[2].float()
+    worth = _calm_worth(overmind, laying)
     reg_worth = laying[8].float()
     fc_pred = laying[9].float()
     valid = batch["valid"].flatten()

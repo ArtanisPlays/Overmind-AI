@@ -380,3 +380,21 @@ def test_overmind_does_not_hear_its_own_forecasts(tmp_path):
         assert hive.view[:, b.KNOWN + 2:][:, heard].any()
     finally:
         hive.pool.shutdown()
+
+
+def test_forecast_does_not_shout_down_decisions():
+    """However large its last step is, the 5-year forecast stays the same but pulls on the thoughts only so hard."""
+    torch.manual_seed(0)
+    om = b.Overmind("standard")
+    views = torch.randn(3, 2, b.OVERMIND_CHANNELS, 4, 4)
+    pulls = []
+    for size in (0.5, 1.0, 100.0):
+        with torch.no_grad():
+            om.worth.weight.mul_(size / om.worth.weight.norm())
+        _, laying, _ = om(views, torch.zeros((2, 17, om.recall.hidden_size)))
+        calm = off._calm_worth(om, laying)
+        assert torch.allclose(calm, laying[2], atol=1e-3)
+        thought, weight = torch.autograd.grad(om.worth(off._Softer.apply(laying[12], min(1.0, off.WORTH_PULL / size))).sum(), (laying[12], om.worth.weight), retain_graph=True)
+        pulls.append(float(thought.norm(dim=1).mean()))
+        assert torch.allclose(weight[0], laying[12].sum(0), rtol=1e-3)  # the last step itself learns as before
+    assert abs(pulls[0] - 0.5) < 1e-3 and abs(pulls[1] - 1.0) < 1e-3 and abs(pulls[2] - 1.0) < 1e-3
