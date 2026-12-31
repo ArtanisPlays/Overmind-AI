@@ -185,11 +185,17 @@ def compare(args, workers, brains):
         partial = path.with_suffix(".partial")
         partial.write_text(json.dumps(dict(zip(names, results))))
         partial.replace(path)
-    acquired = {name: np.array([row["acquired_biomass"] for row in result["islands"]])
-                for name, result in json.loads(path.read_text()).items()}
+    evaluation = json.loads(path.read_text())
+    acquired = {name: np.array([row["acquired_biomass"] for row in result["islands"]]) for name, result in evaluation.items()}
     rng = np.random.default_rng(0)
     for name, a in acquired.items():
         print(f"  {name:18s} mean {a.mean():6.0f} +- {1.96 * a.std(ddof=1) / len(a) ** 0.5:4.0f}  median {np.median(a):6.0f}  n={len(a)}")
+    for name, result in evaluation.items():
+        if result.get("forecast") and name.endswith(" kits") and not name.endswith("no kits"):
+            f = result["forecast"]
+            print(f"  {name:18s} foresaw {100 * f['explained']:.0f}% of what came on these new islands (knowing only the year: "
+                  f"{100 * f['year_only']:.0f}%). Per year it expected {[round(x) if x is not None else None for x in f['expected']]}, "
+                  f"real {[round(x) if x is not None else None for x in f['real']]}")
     pairs = [(f"{x} {m} kits", f"{y} {m} kits") for m in (64, 96, 128) for x, y in (("large", "gen1"), ("xl", "gen1"), ("xxl", "gen1"), ("xxl", "xl"))]
     pairs += [(f"{x} 64 kits", f"{x} 64 {y}") for x in brains for y in ("no kits", "silent")]
     for x, y in pairs:

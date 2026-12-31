@@ -313,3 +313,38 @@ def test_training_sees_moments_as_often_as_they_happen(tmp_path):
     events = np.bincount(archive.shards[0]["kit_world"].numpy()[archive.shards[0]["kit_p_inc"].numpy() > 0], minlength=4)
     per_kit = np.array([kits.get(k, 0.0) for k in range(4)]) / np.maximum(1, events)
     assert per_kit[events > 0].max() < 1.4 * per_kit[events > 0].min()
+
+
+
+def test_last_step_of_the_forecast_is_computed_in_turns():
+    """It must find what the Overmind's thoughts hold, and no game may be graded by a forecast that knows its ending."""
+    torch.manual_seed(0)
+    om = b.Overmind("standard").eval()
+    t_len, n_w = 400, 40
+    width = om.worth.in_features
+    thoughts = torch.randn(t_len, n_w, width).half()
+    regions = 0.3 * torch.randn(t_len, n_w)
+    secret = torch.randn(width) / width ** 0.5
+    returns = regions + 15.0 + 5.0 * thoughts.float() @ secret + torch.randn(t_len, n_w)
+    archive = object.__new__(off.ReplayArchive)
+    archive.tail_guard, archive.chunk_len = 0, 8
+    archive.shards = [{"returns": returns, "n_reg": 4}]
+    cpu, reading = torch.device("cpu"), [(regions, thoughts, None)]
+    report = archive.solve_worth(om, cpu, reading)
+    assert report["games"] == n_w and report["before"] < 0.1 < 0.6 < report["after"]
+    guess = regions + om.worth(thoughts.float())[..., 0]
+    assert float((guess.detach() - returns).square().mean() / returns.var()) < 0.4
+
+    # Another ending for one group changes the weights that judge the others, never its own.
+    before = [weight.clone() for weight, _ in archive.worth_turns]
+    archive.shards[0]["returns"] = returns + 3.0 * thoughts[..., 0].float() * (torch.arange(n_w) % off.WORTH_TURNS == 2)
+    archive.solve_worth(om, cpu, reading)
+    same = [torch.allclose(old, new, atol=1e-9) for old, (new, _) in zip(before, archive.worth_turns)]
+    assert same == [k == 2 for k in range(off.WORTH_TURNS)]
+
+    # Pure luck teaches nothing but the usual result.
+    archive.shards[0]["returns"] = regions + 15.0 + torch.randn(t_len, n_w)
+    assert archive.solve_worth(om, cpu, reading)["after"] >= -0.05
+    assert float(om.worth.weight.abs().mean()) < 0.02 and abs(float(om.worth.bias) - 15.0) < 0.2
+    archive.shards = [{"returns": returns[:, :8], "n_reg": 4}]
+    assert archive.solve_worth(om, cpu, [(regions[:, :8], thoughts[:, :8], None)]) is None

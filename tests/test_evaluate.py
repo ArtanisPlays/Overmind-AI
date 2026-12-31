@@ -105,3 +105,15 @@ def test_trial_retains_forecaster_without_copying_worlds(tmp_path):
     control = evaluate(path, ticks=96, islands=[100], seed=5, reveal=True)
     assert control["reveal_at_start"]
     assert control["regional_saturation_96"] == control["regional_saturation_final"]
+
+
+def test_forecasts_are_compared_with_what_really_came():
+    from evaluate import judge_forecasts
+    rows = [dict(acquired_biomass=total, forecasts=[(tick, total * (1 - tick / 20000), total * tick / 20000) for tick in range(0, 20000, 512)])
+            for total in (500.0, 2000.0, 4000.0)]
+    perfect = judge_forecasts(rows)
+    assert abs(perfect["explained"] - 1.0) < 1e-9 and 0.0 < perfect["year_only"] < 0.9
+    assert perfect["real"][0] > perfect["real"][4] > 0.0
+    fixed = [dict(row, forecasts=[(tick, 1000.0, so_far) for tick, _, so_far in row["forecasts"]]) for row in rows]
+    assert judge_forecasts(fixed)["explained"] < 0.05
+    assert judge_forecasts([dict(acquired_biomass=1.0)]) is None

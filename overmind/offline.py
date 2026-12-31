@@ -35,6 +35,9 @@ WARMUP_THOUGHTS = 12  # unscored thoughts that rebuild recall in chunks starting
 KIT_IW_CAP = 40.0  # ceiling on one kit event's importance weight, relative to the archive mean
 WISH_SHARE = 0.25  # weight of what Cerebrates are rewarded for, next to their kits. wishes.learn has the last word
 PLACE_SHARE = 0.25  # weight of where Cerebrates are sent, next to the kits they carry
+WORTH_TURNS = 5  # groups of games that take turns at being judged by a forecast computed from the others
+WORTH_EVERY = 8  # solve_worth reads every eighth thought. Neighbours are nearly the same
+WORTH_CAUTION = (1e1, 1e2, 1e3, 1e4, 1e5)  # the games choose how far the forecast may lean on single thoughts
 
 
 def _pack(tensor: torch.Tensor) -> torch.Tensor:
@@ -704,6 +707,7 @@ class ReplayArchive:
         self.cold_start_prob = float(cold_start_prob)
         self.global_w_mean = 1.0
         self.kit_w_mean = 1.0
+        self.worth_turns = None  # see solve_worth
         self.windows = []  # (shard_idx, world_idx, max_start, live_len)
         if not shard_paths:
             raise ValueError("ReplayArchive requires at least one shard path")
@@ -998,75 +1002,169 @@ class ReplayArchive:
             d.update(own)
 
     @torch.no_grad()
+    def _read_through(self, overmind: b.Overmind, d: dict, device: torch.device, chunk_len: int, refresh_forecasts: bool = False):
+        """Let the Overmind live through every game of a recording once, with its memory running all along.
+
+        Returns what its regions expect together (T, W), its thoughts (T, W, width) and, if asked for, its forecasts.
+        Adding `overmind.worth` of the thoughts to the first gives how much biomass it still expects.
+        """
+        t_len, n_w = d["biomass"].shape
+        n_reg = d["n_reg"]
+        n_tok = 1 + n_reg * n_reg
+        recall_size = overmind.recall.hidden_size
+        regions = torch.zeros((t_len, n_w), dtype=torch.float32)
+        thoughts = torch.zeros((t_len, n_w, overmind.worth.in_features), dtype=torch.float16)
+        fc_pred = torch.zeros((t_len, n_w, len(b.HORIZONS)), dtype=torch.float32) if refresh_forecasts else None
+        # Smaller maps fit more worlds per pass cleanly within VRAM (keep XXL <= 4.2GB even at chunk_len=128).
+        if n_reg <= 4:
+            step_w = 16 if chunk_len > 64 else 32
+        elif n_reg <= 8:
+            step_w = 4 if chunk_len > 64 else 8
+        else:
+            step_w = 2
+        v_ep = d.get("valid_ep")
+        if v_ep is not None:
+            # Group worlds by survival length so early-defeat batches stop early (exact, 2-4x faster).
+            w_lens = torch.tensor([
+                int(v_ep[:, wi].nonzero()[-1].item()) + 1 if bool(v_ep[:, wi].any()) else 0
+                for wi in range(n_w)
+            ], dtype=torch.long)
+            w_order = torch.argsort(w_lens).tolist()
+        else:
+            w_lens = torch.full((n_w,), t_len, dtype=torch.long)
+            w_order = list(range(n_w))
+        for i0 in range(0, n_w, step_w):
+            idx_w = w_order[i0:i0 + step_w]
+            t_stop = int(max(int(w_lens[wi].item()) for wi in idx_w))
+            if t_stop <= 0:
+                continue
+            bw = len(idx_w)
+            idx_t = torch.tensor(idx_w, dtype=torch.long)
+            rec = torch.zeros((bw, n_tok, recall_size), device=device)
+            kv = None
+            for t0 in range(0, t_stop, chunk_len):
+                t1 = min(t_stop, t0 + chunk_len)
+                near = d["near"][t0:t1, idx_t].to(device, non_blocking=True).float()
+                glob = d["globals"][t0:t1, idx_t].to(device, non_blocking=True).float()
+                views = reconstruct_views(near, glob)
+                with torch.autocast(device.type, torch.bfloat16, enabled=device.type == "cuda"):
+                    _, lay, rec, kv = overmind(views, rec, kv_cache=kv, return_kv=True)
+                regions[t0:t1, idx_t] = lay[8].float().sum(dim=(1, 2)).view(t1 - t0, bw).cpu()
+                thoughts[t0:t1, idx_t] = lay[12].half().view(t1 - t0, bw, -1).cpu()
+                if fc_pred is not None:
+                    fc_pred[t0:t1, idx_t] = lay[9].float().view(t1 - t0, bw, len(b.HORIZONS)).cpu()
+                rec = rec.float()
+                if kv is not None:
+                    kv = kv.float()
+        return regions, thoughts, fc_pred
+
+    @torch.no_grad()
+    def solve_worth(self, overmind: b.Overmind, device: torch.device, readings: list | None = None, every: int = 1) -> dict | None:
+        """Set the last step of the 5-year forecast exactly.
+
+        Training moves each weight a tiny bit at a time, and the noise of 5-year results keeps pushing them back and forth.
+        After six generations the forecast was still worse than just knowing the year, although the Overmind's thoughts
+        held all it needed. This last step is linear, so its best weights can simply be computed.
+
+        The games take turns: each group is judged by weights computed from the other groups, as a game's own ending would
+        give its forecast away. These weights also grade it (`worth_turns`), while the Overmind keeps those from all games.
+        Returns how much of the results is explained: before (flattered if it trained on these games), after, and by the
+        year alone. None with too few games.
+        """
+        self.worth_turns = None
+        shards = self.shards[::every]
+        rows, n_games = [], 0
+        for i, d in enumerate(shards):
+            regions, thoughts, _ = readings[i] if readings is not None else self._read_through(overmind, d, device, self.chunk_len)
+            t_len, n_w = regions.shape
+            d["turn"] = (n_games + torch.arange(n_w)) % WORTH_TURNS
+            n_games += n_w
+            alive = d["valid_ep"].clone() if "valid_ep" in d else torch.ones((t_len, n_w), dtype=torch.bool)
+            alive[t_len - self.tail_guard:] = False
+            alive = alive[::WORTH_EVERY]
+            when = (torch.arange(0, t_len, WORTH_EVERY) * 5 // t_len)[:, None].expand(-1, n_w)
+            rows.append([x[::WORTH_EVERY][alive] for x in (thoughts, regions, d["returns"])]
+                        + [when[alive], torch.full((int(alive.sum()),), d["n_reg"]), d["turn"].expand(len(alive), -1)[alive]])
+        x, regions, real, year, n_reg, turn = (torch.cat(part).to(device) for part in zip(*rows))
+        x, regions, real = x.double(), regions.double(), real.double()
+        width = x.shape[1]
+        if n_games < 4 * WORTH_TURNS or len(x) < 2 * width:
+            return None
+
+        def explained(guess, where=slice(None)):
+            return float(1.0 - (real[where] - guess[where]).square().mean() / real[where].var().clamp_min(1e-9))
+
+        def solve(where, caution):
+            middle, usual = x[where].mean(0), owed[where].mean()
+            lean = x[where] - middle
+            weight = torch.linalg.solve(lean.T @ lean + caution * torch.eye(width, device=device, dtype=lean.dtype),
+                                        lean.T @ (owed[where] - usual))
+            return weight, usual - middle @ weight
+
+        owed = real - regions  # what the hive-wide thoughts must add to the regions' own forecasts
+        before = explained(regions + x @ overmind.worth.weight[0].double() + overmind.worth.bias.double())
+        best = -math.inf
+        for caution in WORTH_CAUTION:
+            turns = [solve(turn != k, caution) for k in range(WORTH_TURNS)]
+            guess = regions.clone()
+            for k, (weight, bias) in enumerate(turns):
+                guess[turn == k] += x[turn == k] @ weight + bias
+            if explained(guess) > best:
+                best, self.worth_turns, chosen = explained(guess), turns, caution
+        # The old weights may have learned from these very games, so their score is no reason to keep them.
+        weight, bias = solve(slice(None), chosen)
+        overmind.worth.weight.copy_(weight[None].to(overmind.worth.weight))
+        overmind.worth.bias.fill_(float(bias))
+        by_year = torch.zeros_like(real)
+        for size in n_reg.unique():
+            for part in range(5):
+                here = (n_reg == size) & (year == part)
+                for k in range(WORTH_TURNS):
+                    if bool((here & (turn != k)).any()):
+                        by_year[here & (turn == k)] = real[here & (turn != k)].mean()
+        report = {"games": n_games, "before": before, "after": best, "year_only": explained(by_year)}
+        print(f"  The 5-year forecast explains {100 * before:.0f}% of the results before and {100 * best:.0f}% after solving its last "
+              f"step, just knowing the year {100 * report['year_only']:.0f}% ({n_games} games, judged in turns)", flush=True)
+        return report
+
+    @torch.no_grad()
     def calibrate_advantages(self, overmind: b.Overmind, device: torch.device,
                              chunk_len: int = b.TEMPORAL_WINDOW,
                              beta: float = 2.0, max_weight: float = 20.0,
-                             refresh_forecasts: bool = False) -> dict:
+                             refresh_forecasts: bool = False, solve_worth: bool = False) -> dict:
         """Compute unbiased V_ref(t), normalized A_t, and global partition Z across all curriculum shards.
 
         When refresh_forecasts=True, runs a fast one-pass forecast refresh over the recorded
         archive inputs and replaces each shard's student globals[14:20] with shifted predicted
         forecasts & surprises (preserving globals_orig for any frozen teacher) so offline training
         aligns with the student's forecast scale.
+        solve_worth=True first sets the last step of the forecast exactly (see there).
         """
         was_train = overmind.training
         overmind.eval()
         if device.type == "cuda":
             torch.cuda.empty_cache()
-        recall_size = overmind.recall.hidden_size
         patience = torch.tensor(1.0 - b.THOUGHT_EVERY / np.array(b.HORIZONS, dtype=np.float64), dtype=torch.float32)
         all_adv = []
         all_adv_open = []
         all_adv_late = []
         all_kit_adv = []
         per_shard = {}
-        for d in self.shards:
+        readings = [self._read_through(overmind, d, device, chunk_len, refresh_forecasts) for d in self.shards]
+        forecast_test = self.solve_worth(overmind, device, readings) if solve_worth else None
+        for i, d in enumerate(self.shards):
+            regions, thoughts, fc_pred = readings[i]
+            readings[i] = None
             t_len, n_w = d["biomass"].shape
             n_reg = d["n_reg"]
-            n_tok = 1 + n_reg * n_reg
             usable = max(1, t_len - self.tail_guard)
-            v_pred = torch.zeros((t_len, n_w), dtype=torch.float32)
-            fc_pred = torch.zeros((t_len, n_w, len(b.HORIZONS)), dtype=torch.float32) if refresh_forecasts else None
-            # Smaller maps fit more worlds per pass cleanly within VRAM (keep XXL <= 4.2GB even at chunk_len=128).
-            if n_reg <= 4:
-                step_w = 16 if chunk_len > 64 else 32
-            elif n_reg <= 8:
-                step_w = 4 if chunk_len > 64 else 8
+            if solve_worth and self.worth_turns is not None:  # no game is graded by a forecast that knows how it ended
+                weight, bias = (torch.stack(part)[d["turn"]].float() for part in zip(*self.worth_turns))
+                v_pred = regions + ((thoughts.to(device).float() * weight).sum(-1) + bias).cpu()
             else:
-                step_w = 2
-            v_ep = d.get("valid_ep")
-            if v_ep is not None:
-                # Group worlds by survival length so early-defeat batches stop early (exact, 2-4x faster).
-                w_lens = torch.tensor([
-                    int(v_ep[:, wi].nonzero()[-1].item()) + 1 if bool(v_ep[:, wi].any()) else 0
-                    for wi in range(n_w)
-                ], dtype=torch.long)
-                w_order = torch.argsort(w_lens).tolist()
-            else:
-                w_lens = torch.full((n_w,), t_len, dtype=torch.long)
-                w_order = list(range(n_w))
-            for i0 in range(0, n_w, step_w):
-                idx_w = w_order[i0:i0 + step_w]
-                t_stop = int(max(int(w_lens[wi].item()) for wi in idx_w))
-                if t_stop <= 0:
-                    continue
-                bw = len(idx_w)
-                idx_t = torch.tensor(idx_w, dtype=torch.long)
-                rec = torch.zeros((bw, n_tok, recall_size), device=device)
-                kv = None
-                for t0 in range(0, t_stop, chunk_len):
-                    t1 = min(t_stop, t0 + chunk_len)
-                    near = d["near"][t0:t1, idx_t].to(device, non_blocking=True).float()
-                    glob = d["globals"][t0:t1, idx_t].to(device, non_blocking=True).float()
-                    views = reconstruct_views(near, glob)
-                    with torch.autocast(device.type, torch.bfloat16, enabled=device.type == "cuda"):
-                        _, lay, rec, kv = overmind(views, rec, kv_cache=kv, return_kv=True)
-                    v_pred[t0:t1, idx_t] = lay[2].float().view(t1 - t0, bw).cpu()
-                    if fc_pred is not None:
-                        fc_pred[t0:t1, idx_t] = lay[9].float().view(t1 - t0, bw, len(b.HORIZONS)).cpu()
-                    rec = rec.float()
-                    if kv is not None:
-                        kv = kv.float()
+                v_pred = regions + F.linear(thoughts.to(device).float(), overmind.worth.weight.float(), overmind.worth.bias.float())[..., 0].cpu()
+            if "valid_ep" in d:  # nothing was thought after the last living moment
+                v_pred[(d["valid_ep"].flip(0).cumsum(0) == 0).flip(0)] = 0.0
             if refresh_forecasts and fc_pred is not None and "acquired" in d and d["globals"].shape[-1] >= _FC_ALL_SLICE.stop:
                 fc_clean = fc_pred.clamp(-2.0, 80.0)
                 new_fc = torch.zeros_like(fc_clean)
@@ -1195,7 +1293,8 @@ class ReplayArchive:
             overmind.train()
         if device.type == "cuda":
             torch.cuda.empty_cache()
-        return {"adv_mean": mean_a, "adv_std": std_a, "global_w_mean": self.global_w_mean, "shards": per_shard}
+        return {"adv_mean": mean_a, "adv_std": std_a, "global_w_mean": self.global_w_mean, "shards": per_shard,
+                "forecast_test": forecast_test}
 
 
 def awr_loss(
@@ -1489,6 +1588,7 @@ def train_xxl_awr(
     doesn't change the trained weights.
     state_path saves the whole run every save_every steps and after each calibration. Calling again with the same
     settings continues from there exactly. The file is removed once out_path is written.
+    The last step of the 5-year forecast is computed exactly before each grading and at the end (ReplayArchive.solve_worth).
     """
     settings = {key: str(value) if isinstance(value, Path) else value for key, value in locals().items()
                 if key not in ("shard_paths", "donor_ckpt", "resume_from", "teacher_ckpt", "out_path", "device", "mmap",
@@ -1682,7 +1782,8 @@ def train_xxl_awr(
     if policy_scale > 0.0 and not calibrated:
         print("\n=== Computing Unbiased 5-Year Episodic Advantages A_t = (G_5yr - V_ref) / std ===", flush=True)
         cal = archive.calibrate_advantages(om, dev, chunk_len=chunk_len, beta=beta, max_weight=max_weight,
-                                           refresh_forecasts=refresh_forecasts)
+                                           refresh_forecasts=refresh_forecasts, solve_worth=True)
+        history.append({"phase": 1, "step": phase1_steps, "forecast_test": cal["forecast_test"]})
         print(f"  Global adv_mean={cal['adv_mean'] * 100:+.2f}, adv_std={cal['adv_std'] * 100:.2f}, Z={cal['global_w_mean']:.3f}", flush=True)
         for sname, sinfo in cal["shards"].items():
             print(f"    {sname:32s} ({sinfo['map_size']:3d}): G={sinfo['mean_G']:5.1f} V={sinfo['mean_V']:5.1f} "
@@ -1725,7 +1826,8 @@ def train_xxl_awr(
         if recalibrate:
             print("  [Mid-Phase-2 Advantage Recalibration]", flush=True)
             cal = archive.calibrate_advantages(om, dev, chunk_len=chunk_len, beta=beta, max_weight=max_weight,
-                                               refresh_forecasts=refresh_forecasts)
+                                               refresh_forecasts=refresh_forecasts, solve_worth=True)
+            history.append({"phase": 2, "step": step, "forecast_test": cal["forecast_test"]})
             om.train()
         if step % log_every == 0 or step == phase2_steps:
             denom = log_every if step % log_every == 0 else (step % log_every)
@@ -1746,6 +1848,11 @@ def train_xxl_awr(
     for pname, p in om.named_parameters():
         if not bool(torch.isfinite(p).all()):
             raise RuntimeError(f"Non-finite parameter before saving checkpoint: {pname}")
+    forecast_test = None
+    if policy_scale > 0.0:
+        om.eval()
+        forecast_test = archive.solve_worth(om, dev, every=2 if len(archive.shards) >= 8 else 1)
+        history.append({"phase": 2, "step": phase2_steps, "forecast_test": forecast_test})
     final_cal = archive.calibrate_advantages(om, dev, chunk_len=chunk_len, beta=beta, max_weight=max_weight) if final_calibration and policy_scale > 0.0 else {}
     out_path.parent.mkdir(parents=True, exist_ok=True)
     partial = out_path.with_suffix(".partial")
@@ -1783,6 +1890,7 @@ def train_xxl_awr(
             "beta": beta,
             "max_weight": max_weight,
             "final_cal": final_cal,
+            "forecast_test": forecast_test,
             "elapsed_s": round(time.perf_counter() - t_start, 1),
         },
     }, partial)
@@ -1792,4 +1900,4 @@ def train_xxl_awr(
     if state_path is not None:
         state_path.unlink(missing_ok=True)
     print(f"\nSaved {size.upper()} AWR checkpoint -> {out_path} ({time.perf_counter() - t_start:.1f}s)", flush=True)
-    return {"out_path": str(out_path), "final_cal": final_cal, "elapsed_s": round(time.perf_counter() - t_start, 1)}
+    return {"out_path": str(out_path), "final_cal": final_cal, "forecast_test": forecast_test, "elapsed_s": round(time.perf_counter() - t_start, 1)}

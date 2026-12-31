@@ -15,6 +15,7 @@ from overmind.raids import FrontierRaids
 
 
 ISLANDS = (*range(1500, 1505), *range(2500, 2505))
+FORECAST_EVERY = 512  # ticks between two notes of what the Overmind expects
 
 
 @njit(cache=True)
@@ -91,6 +92,8 @@ class Trial(Hive):
         self.below_cost = np.zeros(len(self.islands))
         self.thought_counts = np.zeros(len(self.islands), np.int64)
         self.defeat_tick = [None] * len(self.islands)
+        self.noted_at = [-FORECAST_EVERY] * len(self.islands)
+        self.notes = [[] for _ in self.islands]  # (tick, biomass still expected, biomass so far)
         torch.manual_seed(seed)  # model initialization consumes different amounts per size
         w.seed_rng(seed)
 
@@ -123,10 +126,20 @@ class Trial(Hive):
             for wi, ni, *_ in pending:
                 self.node_wishes[wi, ni] = self.fixed_wishes
 
-    def _review_node_kits(self, n, *args):
-        super()._review_node_kits(n, *args)
+    def _review_node_kits(self, n, whole, thought_tok, worth, reg_worth):
+        super()._review_node_kits(n, whole, thought_tok, worth, reg_worth)
+        self._note_forecasts(worth[:n])
         if self.kit_scale != 1.0:
             self.node_kit_exec[:n] = KIT_BOUND * np.tanh(self.node_kit_raw[:n] * self.kit_scale)
+
+    def _note_forecasts(self, worth):
+        """Write down now and then how much biomass the Overmind still expects, to compare it with what really comes."""
+        worth = worth.detach().float().cpu().numpy()
+        for k, s in enumerate(self.worlds[:len(worth)]):
+            tick = int(s.clock[w.TICK])
+            if tick - self.noted_at[k] >= FORECAST_EVERY and not self._is_defeated(k):
+                self.noted_at[k] = tick
+                self.notes[k].append((tick, 100.0 * float(worth[k]), float(s.total_acquired[0])))
 
     def reveal_at_start(self):
         """Diagnostic control: initialize map memory once, then use normal visibility."""
@@ -232,7 +245,7 @@ def _run_trial(path, ticks=EPISODE_TICKS, islands=ISLANDS, seed=7, device=None, 
                             below_worker_cost=float(trial.below_cost[k] / max(1, int(trial.thought_counts[k]))),
                             egg_spend=float(trial.egg_spend[k]), gathered=float(s.gathered.sum()),
                             meat=float(s.gathered[1]), delivered=float(s.delivered[0]),
-                            feral_ticks=int(trial.feral_ticks[k]), squads=squads,
+                            feral_ticks=int(trial.feral_ticks[k]), squads=squads, forecasts=trial.notes[k],
                             **dict(zip(w.COUNTER_NAMES, s.counters.tolist()))))
     # The last third of PyTorch's GRU recurrent weights drives the candidate state.
     candidate = trial.brain.overmind.recall.weight_hh_l0.detach().chunk(3)[2]
@@ -245,6 +258,25 @@ def _run_trial(path, ticks=EPISODE_TICKS, islands=ISLANDS, seed=7, device=None, 
     }
     return dict(about=about, islands=results, genomes=trial.genomes,
                 saturation_96=saturation_96, saturation_final=trial.regional_saturation())
+
+
+def judge_forecasts(islands, episode_ticks=EPISODE_TICKS):
+    """How much of what still came the Overmind foresaw, on games it never saw. 0 is no better than one fixed guess.
+
+    `year_only` is the same for someone who knows only the year and what usually comes from then on.
+    """
+    notes = [(tick, expected, row["acquired_biomass"] - so_far) for row in islands for tick, expected, so_far in row.get("forecasts", ())]
+    if len(notes) < 2:
+        return None
+    tick, expected, real = np.array(notes).T
+    if real.var() < 1e-9:
+        return None
+    year = np.minimum(tick * 5 // max(1, episode_ticks), 4).astype(int)
+    usual = np.array([real[year == y].mean() if (year == y).any() else 0.0 for y in range(5)])
+    return dict(explained=float(1 - ((real - expected) ** 2).mean() / real.var()),
+                year_only=float(1 - ((real - usual[year]) ** 2).mean() / real.var()),
+                expected=[float(expected[year == y].mean()) if (year == y).any() else None for y in range(5)],
+                real=[float(real[year == y].mean()) if (year == y).any() else None for y in range(5)])
 
 
 def _summarise(parts):
@@ -267,6 +299,7 @@ def _summarise(parts):
         "median_acquired_biomass": float(np.median(acqs)),
         "std_acquired_biomass": float(np.std(acqs)),
         "mean_net_biomass": float(np.mean([r["net_biomass"] for r in results])),
+        "forecast": judge_forecasts(results, parts[0]["about"]["episode_ticks"]),
         "defeat_rate": float(np.mean([r["defeated"] for r in results])),
         "egg_traits": {name: np.mean(eggs, axis=0).tolist() if eggs else None
                        for name, eggs in zip(w.BROOD_NAMES, genomes)},
