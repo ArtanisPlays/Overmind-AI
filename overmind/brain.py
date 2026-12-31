@@ -42,8 +42,8 @@ from . import world as w
 
 torch.set_float32_matmul_precision("high")  # plenty for this, and noticeably faster
 
-SAVE_VERSION = 30  # 30: fighters have a size, up to real ultralisks. 29: the Overmind senses how angry humans are. 28: Cerebrates give every drone its own order. 27: the Overmind sets what its Cerebrates are rewarded for. 26: Cerebrates have a voice of their own that calls their drones to places. 25: the Overmind sends Cerebrates places and their own minds crawl there. 24: Compact 34-float equivariant Brood Starter-Kits (13 Worker + 11 Fighter + 10 Cerebrate field, zero dead dims).
-LOADABLE_VERSIONS = (13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, SAVE_VERSION)
+SAVE_VERSION = 31  # 31: the Overmind has usual kits that it finds in copied games. 30: fighters have a size, up to real ultralisks. 29: the Overmind senses how angry humans are. 28: Cerebrates give every drone its own order. 27: the Overmind sets what its Cerebrates are rewarded for. 26: Cerebrates have a voice of their own that calls their drones to places. 25: the Overmind sends Cerebrates places and their own minds crawl there. 24: Compact 34-float equivariant Brood Starter-Kits (13 Worker + 11 Fighter + 10 Cerebrate field, zero dead dims).
+LOADABLE_VERSIONS = (13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, SAVE_VERSION)
 # 7: 4 identical strains. 8: fixed 4 morphs. 9: continuous egg traits + micro.
 # 10: swarm awareness + human colonies + GRU guardrail. 11: topographic elevation + day/night rhythms.
 # 12: Darwinian human camp lineages + archipelago gene pool. 13: 256x256 continent + Cerebrate tactical sub-brains.
@@ -530,6 +530,9 @@ class Overmind(nn.Module):
             nn.Linear(KIT_HIDDEN, KIT_DIM),
         )
         self.kit_logstd = nn.Parameter(torch.full((KIT_DIM,), KIT_LOGSTD_INIT))
+        # The usual kit of the Core and of Cerebrates, before tanh, which the net above adapts to each situation. The
+        # Overmind finds it by trying kits in copied games (instincts.py).
+        self.register_buffer("kit_usual", torch.zeros((2, KIT_DIM)))
         self.wish_head = nn.Sequential(nn.Linear(kit_in_dim - KIT_DIM, KIT_HIDDEN), nn.SiLU(), nn.Linear(KIT_HIDDEN, len(REWARDS)))
         nn.init.zeros_(self.wish_head[-1].weight)
         nn.init.zeros_(self.wish_head[-1].bias)
@@ -616,7 +619,7 @@ class Overmind(nn.Module):
     def generate_kit(self, whole, region_tok, node_feat, grade_mem, prev_kit):
         """Generate Gaussian (mu, std) over a node's KIT_DIM-float Brood Starter-Kit DNA."""
         x = torch.cat((whole, region_tok, node_feat, grade_mem, prev_kit), dim=-1)
-        mu = self.kit_head(x)
+        mu = self.kit_head(x) + self.kit_usual[(node_feat[..., 0] < 0.5).long()]
         std = self.kit_logstd.clamp(*KIT_LOGSTD_RANGE).exp()
         return mu, std
 
@@ -1846,6 +1849,7 @@ class Hive:
         self.use_starter_kits = USE_STARTER_KITS if use_starter_kits is None else bool(use_starter_kits)
         self.sample_kits = False
         self.kit_noise_scale = 1.0
+        self.kit_shift = None  # (worlds, Core or Cerebrate, KIT_DIM) added to every kit while something is tried in copied games
         self.crawl = False  # whether Cerebrates may move. Follows the checkpoint: older brains never learned to
         self.voice = False  # whether Cerebrates call their drones to places. Follows the checkpoint too
         self.place_explore = 0.0  # share of orders sent to a random region while recording
@@ -2193,6 +2197,8 @@ class Hive:
         else:
             kit_raw = mu
         kit_raw_np = kit_raw.detach().float().cpu().numpy()
+        if self.kit_shift is not None:
+            kit_raw_np = kit_raw_np + self.kit_shift[[p[0] for p in pending], [int(p[1] > 0) for p in pending]]
         kit_exec_np = (KIT_BOUND * np.tanh(kit_raw_np)).astype(np.float32)
 
         for idx, (wi, ni, reg_idx, nf, gm_copy, prev_k, tick) in enumerate(pending):
@@ -4425,6 +4431,7 @@ def read_checkpoint(path, device):
             warnings.warn(f"{path} has Starter-Kits of an incompatible size: reset its kit generator and "
                           f"fell back to its template drones", RuntimeWarning)
             data["drone_policy"] = "legacy"
+    b.setdefault("overmind.kit_usual", torch.zeros((2, KIT_DIM), dtype=dtype, device=dev))  # new in v31
     # v25 migration: brains that never crawled get untrained orders and newborn minds, and keep their Cerebrates still.
     data.setdefault("crawl", False)
     if "overmind.place_stay" not in b:
