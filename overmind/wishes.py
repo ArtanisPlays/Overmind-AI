@@ -64,11 +64,11 @@ def _surprise(wish, usual):
     return wish.tanh() - mean
 
 
-def _solve(terms, grade, caution):
-    """What each wish is worth: a base value, and how it changes with facts and patterns."""
+def _solve(terms, grade, caution, count=len(b.REWARDS)):
+    """What each of `count` wishes is worth: a base value, and how it changes with facts and patterns."""
     def fit(keep, shy):
         x = terms[:, keep]
-        shrink = torch.where(keep < len(b.REWARDS), 1.0, shy)
+        shrink = torch.where(keep < count, 1.0, shy)
         inverse = torch.linalg.inv(x.T @ x + torch.diag(shrink.to(x.dtype)))
         found = inverse @ (x.T @ grade)
         return found, found / (inverse.diagonal() * (grade - x @ found).square().mean()).sqrt()
@@ -77,7 +77,7 @@ def _solve(terms, grade, caution):
     if way == "shrink":
         return fit(keep, much)[0]
     clear = fit(keep, 1.0)[1].abs() >= much
-    clear[:len(b.REWARDS)] = True
+    clear[:count] = True
     out = torch.zeros(terms.shape[1], dtype=terms.dtype, device=terms.device)
     out[clear] = fit(keep[clear], 1.0)[0]
     return out

@@ -18,7 +18,7 @@ import numpy as np
 import torch
 
 import evaluate as ev
-from overmind import brain, choir, offline, parallel, wishes
+from overmind import brain, choir, instincts, offline, parallel, wishes
 
 FIRST_SEED = 30000  # recordings must never share islands with an evaluation
 
@@ -71,8 +71,9 @@ def record(args, workers) -> tuple[list[Path], Path]:
             jobs.append(dict(teacher_path=args.checkpoint, out_path=args.shards / f"g2_{map_size}_{i:03d}.pt",
                              seeds=list(range(seed, seed + size)), map_size=map_size, thoughts=args.thoughts,
                              kit_noise_scale=0.7, sample_kit=True, frontier_raids=i % 4 == 3, log_every=0,
-                             # 64x64 rarely has a second place where a Cerebrate could live
-                             place_explore=0.0 if map_size == 64 else 0.25))
+                             # 64x64 rarely has a second place where a Cerebrate could live, and moving at random costs
+                             # biomass, so it is better tried in copies
+                             place_explore=0.0 if map_size == 64 or args.clones else 0.25, clones=args.clones))
             seed += size
     # With --voice the Cerebrates speak, and learn from all their calls so far after every round of games. So the
     # recording is their school as well, and the Overmind sees what they do once they know how to follow its wishes.
@@ -147,6 +148,16 @@ def want(args, size, shards, trained) -> Path:
     return out
 
 
+def study(args, size, shards, trained) -> Path:
+    """The Overmind learns from the copied games what its drones need and what to lean towards in which situation."""
+    out = args.out / f"{size}_clones.pt"
+    if not out.exists():
+        torch.cuda.empty_cache()
+        lesson = instincts.study([p for p in shards if p.with_suffix(".clones").exists()], trained, out)
+        (args.out / f"{size}_clones.json").write_text(json.dumps(lesson))
+    return out
+
+
 def _los(difference, rng) -> float:
     means = difference[rng.integers(0, len(difference), (20000, len(difference)))].mean(1)
     return float(((means > 0).mean() + 0.5 * (means == 0).mean()) * 100)
@@ -165,11 +176,11 @@ def compare(args, workers, brains):
         names, jobs = [], []
         islands = range(args.eval_seed, args.eval_seed + args.eval_islands)
         for name, checkpoint in brains.items():
-            for kits in (1.0, 0.0):
+            for kits in (1.0,) if args.brief else (1.0, 0.0):
                 names.append(f"{name} 64 {'kits' if kits else 'no kits'}")
                 jobs.append(dict(path=checkpoint, islands=islands[:args.eval_islands], map_size=64, ticks=args.eval_ticks,
                                  use_starter_kits=True, kit_scale=kits))
-            if args.voice and name != "gen1":
+            if args.voice and name != "gen1" and not args.brief:
                 names.append(f"{name} 64 silent")
                 jobs.append(dict(path=checkpoint, islands=islands[:args.eval_islands], map_size=64, ticks=args.eval_ticks,
                                  use_starter_kits=True, voice=False))
@@ -213,6 +224,8 @@ def main():
     p.add_argument("--mix", type=float, nargs=3, default=(0.6, 0.2, 0.2), help="shares of 64x64, 96x96 and 128x128 islands")
     p.add_argument("--pool", nargs="*", default=[], help="older recordings to train on as well, such as saves/v25_l_gen1/shards/g2_64_*.pt")
     p.add_argument("--voice", type=int, default=0, metavar="ROUNDS", help="let Cerebrates speak, and learn after each of this many rounds of recording")
+    p.add_argument("--clones", type=int, default=0, help="copies of every game, two at a time, in which hives live a year in opposite ways")
+    p.add_argument("--brief", action="store_true", help="only compare whole brains in the evaluation, not what kits and voices do")
     p.add_argument("--thoughts", type=int, default=2500)
     p.add_argument("--epochs", type=float, default=2.5)
     p.add_argument("--batch-size", type=int, default=4)
@@ -252,6 +265,9 @@ def main():
             if args.voice:
                 status(f"{size} learns what to want")
                 brains[size] = want(args, size, shards, brains[size])
+            if args.clones:
+                status(f"{size} learns from copied games")
+                brains[size] = study(args, size, shards, brains[size])
         status("evaluating")
         torch.cuda.empty_cache()
         compare(args, workers, brains)

@@ -456,16 +456,22 @@ def record_shard(
     use_starter_kits: bool | None = None,
     frontier_raids: bool = False,
     place_explore: float = 0.0,
+    clones: int = 0,
 ) -> dict:
     """Roll out a teacher (or fresh brain) over 5-year curriculum episodes and save a v23 replay shard.
 
     The teacher acts with its own saved drone policy. Pass use_starter_kits=True to bootstrap v23 Starter-Kits
     from a pre-v23 teacher. Set frontier_raids=True to allow funded infantry assaults after year one.
     place_explore sends that share of Cerebrates to a random region, so the archive shows what other places are worth.
+    clones copies every game that many times for a year, in which hives live in opposite ways (instincts.Clones).
     """
     t0 = time.perf_counter()
     ep_ticks = thoughts * b.THOUGHT_EVERY
-    hive = _RecordingHive(teacher_path, mode=mode, seeds=seeds, scatter=scatter,
+    kind = _RecordingHive
+    if clones:
+        from .instincts import Clones, Explorer
+        kind = Explorer
+    hive = kind(teacher_path, mode=mode, seeds=seeds, scatter=scatter,
                           sample_lay=sample_lay, sample_kit=sample_kit,
                           kit_noise_scale=kit_noise_scale, map_size=map_size, size=size,
                           episode_ticks=ep_ticks, voice_rho=voice_rho, device=device,
@@ -475,6 +481,8 @@ def record_shard(
         from .choir import Lessons
         lessons = Lessons(hive, seed=(seeds or [0])[0])
     taught = bool(hive.brain.voice_scale.any())
+    if clones:
+        copies = Clones(hive, thoughts, clones, seed=(seeds or [0])[0])
     raids = FrontierRaids(hive.worlds) if frontier_raids else None
     n_reg = hive.n_regions
     near_c = b.KNOWN + 2
@@ -565,6 +573,8 @@ def record_shard(
                         open_kit_event[wi, ni] = new_ev
             if hive.voice:
                 lessons.maybe(th)
+            if clones:
+                copies.maybe(th)
             for wi, s in enumerate(hive.worlds):
                 if not defeated_w[wi]:
                     buf_bio_acquired[th, wi].copy_(torch.from_numpy(s.bio_acquired / 100.0).half())
@@ -637,6 +647,7 @@ def record_shard(
         "crawl": hive.crawl,
         "voice": hive.voice,
         "place_explore": float(place_explore),
+        "clones": int(clones),
         "gamma": gamma,
         "mean_pop": float(buf_pop.float().mean().item()),
         "end_pop": float(buf_pop[-32:].float().mean().item()),
@@ -664,6 +675,8 @@ def record_shard(
     out_path.parent.mkdir(parents=True, exist_ok=True)
     if hive.voice:
         save_shard(out_path.with_suffix(".calls"), lessons.finish())
+    if clones:
+        save_shard(out_path.with_suffix(".clones"), copies.finish())
     save_shard(out_path, {
         "version": b.SAVE_VERSION,
         "map_size": hive.map_size,

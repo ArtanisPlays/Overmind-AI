@@ -46,8 +46,8 @@ torch.set_float32_matmul_precision("high")  # plenty for this, and noticeably fa
 # is only taken without autocast, as on the CPU: play and recordings on the GPU never were affected.
 torch.backends.mha.set_fastpath_enabled(False)
 
-SAVE_VERSION = 32  # 32: the Overmind no longer hears its own earlier forecasts. 31: the Overmind has usual kits that it finds in copied games. 30: fighters have a size, up to real ultralisks. 29: the Overmind senses how angry humans are. 28: Cerebrates give every drone its own order. 27: the Overmind sets what its Cerebrates are rewarded for. 26: Cerebrates have a voice of their own that calls their drones to places. 25: the Overmind sends Cerebrates places and their own minds crawl there. 24: Compact 34-float equivariant Brood Starter-Kits (13 Worker + 11 Fighter + 10 Cerebrate field, zero dead dims).
-LOADABLE_VERSIONS = (13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, SAVE_VERSION)
+SAVE_VERSION = 33  # 33: the Overmind leans towards eggs and places that paid off in copied games. 32: the Overmind no longer hears its own earlier forecasts. 31: the Overmind has usual kits that it finds in copied games. 30: fighters have a size, up to real ultralisks. 29: the Overmind senses how angry humans are. 28: Cerebrates give every drone its own order. 27: the Overmind sets what its Cerebrates are rewarded for. 26: Cerebrates have a voice of their own that calls their drones to places. 25: the Overmind sends Cerebrates places and their own minds crawl there. 24: Compact 34-float equivariant Brood Starter-Kits (13 Worker + 11 Fighter + 10 Cerebrate field, zero dead dims).
+LOADABLE_VERSIONS = (13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, SAVE_VERSION)
 # 7: 4 identical strains. 8: fixed 4 morphs. 9: continuous egg traits + micro.
 # 10: swarm awareness + human colonies + GRU guardrail. 11: topographic elevation + day/night rhythms.
 # 12: Darwinian human camp lineages + archipelago gene pool. 13: 256x256 continent + Cerebrate tactical sub-brains.
@@ -194,6 +194,10 @@ SIZE_SPECS = {
     "xxl": (3, 10, 2, True),
 }
 TEMPORAL_WINDOW = 64  # thoughts of causal KV-cached executive memory (64 * 8 = 512 ticks)
+# What the Overmind can lean towards, on top of what it learned from whole games: kinds of eggs (or saving up), kinds of
+# fighters, new nests far from the others, and Cerebrates that stay where they are.
+LEANS = ("workers", "fighters", "cerebrates", "saving", "small fighters", "medium fighters", "ultralisks", "far nests", "staying")
+LEAN_LIMIT = 3.0
 KNOWN = w.N_CHANNELS + 1  # the remembered map plus how fresh each memory is
 # Things that fill one tile (or a small carcass). Averaged over a region they would fade to nothing, so they are counted.
 SINGLES = [2, 3, 4, 5, 6, 7, 8, w.EGG_CHANNEL, w.NEST_CHANNEL, w.FIGHTER_CHANNEL, w.FLESH_CHANNEL,
@@ -390,6 +394,25 @@ class TemporalMemory(nn.Module):
         return self.to_whole(out), self.to_region(out), torch.stack(new_kvs, dim=0), new_valid
 
 
+def far_from_nests(nests):
+    """How far each region is from the nearest nest, from 0 to 1 (4 regions or more). nests: (N, R*R)."""
+    side = math.isqrt(nests.shape[1])
+    axis = torch.arange(side, device=nests.device, dtype=torch.float32)
+    spots = torch.stack(torch.meshgrid(axis, axis, indexing="ij"), -1).view(-1, 2)
+    away = (spots[:, None] - spots[None]).norm(dim=-1)
+    nearest = (away[None] + 1e3 * (nests[:, None] <= 0)).amin(-1)
+    return torch.where(nearest < 1e3, nearest.clamp(max=4.0) / 4.0, 0.0)
+
+
+def add_leans(laying, lean, nests):
+    """Tilt egg choices. laying: what Overmind.forward returns. lean: (N, LEANS)."""
+    what, where, *rest = laying
+    where = where.clone()
+    where[:, w.OUTPOST] = where[:, w.OUTPOST] + lean[:, 7:8] * far_from_nests(nests).to(where.dtype)
+    rest[5] = rest[5] + lean[:, 4:7]
+    return (what + lean[:, :4], where, *rest)
+
+
 class LoopedThinker(nn.Module):
     """A small transformer block applied over and over: longer thinking, no extra weights.
 
@@ -539,6 +562,9 @@ class Overmind(nn.Module):
         # The usual kit of the Core and of Cerebrates, before tanh, which the net above adapts to each situation. The
         # Overmind finds it by trying kits in copied games (instincts.py).
         self.register_buffer("kit_usual", torch.zeros((2, KIT_DIM)))
+        # What it leans towards in which situation, also found in copied games.
+        self.register_buffer("lean_weight", torch.zeros((len(LEANS), width)))
+        self.register_buffer("lean_bias", torch.zeros(len(LEANS)))
         self.wish_head = nn.Sequential(nn.Linear(kit_in_dim - KIT_DIM, KIT_HIDDEN), nn.SiLU(), nn.Linear(KIT_HIDDEN, len(REWARDS)))
         nn.init.zeros_(self.wish_head[-1].weight)
         nn.init.zeros_(self.wish_head[-1].bias)
@@ -629,20 +655,25 @@ class Overmind(nn.Module):
         std = self.kit_logstd.clamp(*KIT_LOGSTD_RANGE).exp()
         return mu, std
 
+    def leans(self, whole):
+        """What to lean towards, given the Overmind's thoughts (N, width)."""
+        return F.linear(whole.detach().float(), self.lean_weight, self.lean_bias).clamp(-LEAN_LIMIT, LEAN_LIMIT)
+
     def wishes(self, whole, region_tok, node_feat, grade_mem):
         """How much each reward should be worth to a Cerebrate, before tanh. Nothing at birth."""
         return self.wish_head(torch.cat((whole, region_tok, node_feat, grade_mem), -1))
 
-    def place_logp(self, whole, regions, node_feat, grade_mem, here, passable):
+    def place_logp(self, whole, regions, node_feat, grade_mem, here, passable, urge=0.0):
         """Where to send each Cerebrate: log-probabilities over all regions. Its own region means stay.
 
         whole: (N, W). regions: (N, R*R, W). here: (N,) own region. passable: (N, R*R) places it could settle.
+        urge: extra will to stay, while that is tried in copied games.
         """
         rows = torch.arange(len(here), device=here.device)
         query = self.place_query(torch.cat((whole, regions[rows, here], node_feat, grade_mem), -1))
         logits = (query[:, None] * self.place_key(regions)).sum(-1) / PLACE_WIDTH ** 0.5
         own = F.one_hot(here, regions.shape[1]).bool()
-        logits = logits.float() + self.place_stay * own
+        logits = logits.float() + (self.place_stay + self.leans(whole)[:, 8:9] + urge) * own
         return logits.masked_fill(~(passable | own), -1e9).log_softmax(-1)
 
     def forward(self, views, recall, last=False, *, kv_cache=None, kv_valid=None, reset_mask=None, return_kv=False):
@@ -776,6 +807,7 @@ class Overmind(nn.Module):
         laying = (self.what(whole), self.where(thought).transpose(1, 2), worth,
                   self.strain(whole), trait_mu, trait_std, self.morph_w(whole), self.morph_f(whole),
                   reg_worth, forecast, ctx_g, ctx_s, whole, thought)
+        laying = add_leans(laying, self.leans(whole), nest[..., 0])
         recall_out = recall.view(batch, n_tokens, self.recall.hidden_size)
         if return_kv:
             return raw, laying, recall_out, new_kv
@@ -1855,6 +1887,7 @@ class Hive:
         self.use_starter_kits = USE_STARTER_KITS if use_starter_kits is None else bool(use_starter_kits)
         self.sample_kits = False
         self.kit_noise_scale = 1.0
+        self.lean_shift = None  # (worlds, LEANS) added to what the Overmind leans towards, likewise
         self.kit_shift = None  # (worlds, Core or Cerebrate, KIT_DIM) added to every kit while something is tried in copied games
         self.echo = False  # whether the Overmind hears its own earlier forecasts, as brains from before v32 learned to
         self.crawl = False  # whether Cerebrates may move. Follows the checkpoint: older brains never learned to
@@ -2601,6 +2634,8 @@ class Hive:
             self.temporal_kv = new_kv.float().detach()
             self.temporal_kv_valid = new_kv_valid.detach().clone()
         laying = tuple(t.float() for t in laying)
+        if self.lean_shift is not None:
+            laying = add_leans(laying, torch.from_numpy(self.lean_shift[:n]).to(self.device), v[:, w.NEST_CHANNEL].flatten(1))
         self.last_hive_value[:n] = laying[2]
         self.last_reg_value[:n] = laying[8]
         self.last_forecast[:n] = laying[9]
@@ -2809,8 +2844,9 @@ class Hive:
         places = passable_regions(self.view[worlds]).cpu().numpy()
         places &= np.stack([self._roomy_regions(p[0], p[1]) for p in sent])
         self.node_places[[p[0] for p in sent], [p[1] for p in sent]] = places
+        urge = 0.0 if self.lean_shift is None else torch.from_numpy(self.lean_shift[[p[0] for p in sent], 8:9]).to(self.device)
         logp = self.brain.overmind.place_logp(whole[worlds], regions[worlds], feats, grades, here,
-                                              torch.from_numpy(places).to(self.device))
+                                              torch.from_numpy(places).to(self.device), urge)
         dest = logp.argmax(-1)
         if self.sample_kits:
             dest = self._sample(logp)
@@ -4442,6 +4478,8 @@ def read_checkpoint(path, device):
             warnings.warn(f"{path} has Starter-Kits of an incompatible size: reset its kit generator and "
                           f"fell back to its template drones", RuntimeWarning)
             data["drone_policy"] = "legacy"
+    b.setdefault("overmind.lean_weight", torch.zeros((len(LEANS), width), dtype=dtype, device=dev))  # new in v33
+    b.setdefault("overmind.lean_bias", torch.zeros(len(LEANS), dtype=dtype, device=dev))
     b.setdefault("overmind.kit_usual", torch.zeros((2, KIT_DIM), dtype=dtype, device=dev))  # new in v31
     # v25 migration: brains that never crawled get untrained orders and newborn minds, and keep their Cerebrates still.
     data.setdefault("crawl", False)

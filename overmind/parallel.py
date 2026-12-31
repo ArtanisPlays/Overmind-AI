@@ -72,7 +72,7 @@ def _recipe(job: dict) -> dict:
     call.apply_defaults()
     a = call.arguments
     recipe = {key: a[key] for key in ("mode", "thoughts", "scatter", "gamma", "sample_lay", "kit_noise_scale", "frontier_raids",
-                                    "place_explore")}
+                                    "place_explore", "clones")}
     explores = a["sample_lay"] if a["sample_kit"] is None else a["sample_kit"]
     recipe["sample_kit"] = bool(explores and a["kit_noise_scale"] > 0.0)
     recipe["teacher"] = _short_name(a["teacher_path"])
@@ -89,7 +89,7 @@ def _short_name(teacher) -> str:
 def _existing_meta(job: dict) -> dict:
     """Metadata of a shard that is already on disk, or an error if it was recorded with other settings."""
     meta = offline.load_shard(job["out_path"], mmap=True, names=("meta",))["meta"]
-    saved = {"place_explore": 0.0, **meta, "teacher": _short_name(meta["teacher"])}
+    saved = {"place_explore": 0.0, "clones": 0, **meta, "teacher": _short_name(meta["teacher"])}
     different = {key: (saved.get(key), want) for key, want in _recipe(job).items() if saved.get(key) != want}
     if different:
         raise ValueError(f"{job['out_path']} was already recorded with other settings (saved, wanted): {different}")
